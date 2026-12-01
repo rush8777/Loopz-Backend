@@ -68,13 +68,13 @@ export async function skillStillEligible(db, scope, skill, access) {
     const result = await checkEligibility(db, scope, [skill], access);
     return result.has(skill.id) && !result.get(skill.id);
 }
-export async function retrieveSkills(db, scope, ids, question, access, embedder, signal) {
+export async function retrieveSkills(db, scope, ids, question, access, embedder, signal, expectedRevision) {
     const started = performance.now();
-    const where = ids.length ? availableBase(db, scope, ids) : undefined;
+    const where = ids.length ? and(availableBase(db, scope, ids), expectedRevision ? eq(agentSkills.revision, expectedRevision) : undefined) : undefined;
     let embeddingTokens = 0;
     let degraded = false;
     let vector;
-    if (where && embedder && access.permitted !== false) {
+    if (where && embedder && !expectedRevision && access.permitted !== false) {
         try {
             const [modelMatch] = await db.select({ id: agentSkills.id }).from(agentSkills)
                 .where(and(where, eq(agentSkills.embeddingKey, embedder.key))).limit(1);
@@ -129,6 +129,6 @@ export async function retrieveSkills(db, scope, ids, question, access, embedder,
                 });
         }
     }
-    return { selected, recommendation, clarificationSkills, candidates, eligibleCount: eligible.length, retrievalMs: Math.round(performance.now() - started), embeddingTokens, degraded };
+    return { selected, recommendation, clarificationSkills, candidates, availableCount: matches.length, shortlistCount: shortlist.length, eligibleCount: eligible.length, retrievalMs: Math.round(performance.now() - started), embeddingTokens, degraded };
 }
 //# sourceMappingURL=retrieval.js.map

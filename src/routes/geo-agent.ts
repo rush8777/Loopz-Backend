@@ -132,6 +132,7 @@ export function registerGeoAgentRoutes(
       const runtime = await authorize(request);
       const { conversationId } = request.params as PublicParams;
       const conversation = await loadConversation(db, runtime, conversationId!);
+      if (conversation.guidanceRevokedAt && runtime.claims.identity) throw new GeoError(404, "conversation_not_found");
       const messages = await db.select({ messageId: turns.id, question: turns.question, answer: turns.answer, feedback: turns.feedback })
         .from(turns).where(and(eq(turns.conversationId, conversation.id), eq(turns.status, "completed"))).orderBy(turns.createdAt).limit(MAX_TURNS);
       const guidance = runtime.agent.definition.geoAgent.guidance?.enabled ? await latestGuidance(db, runtime, conversation.id) : null;
@@ -184,10 +185,16 @@ export function registerGeoAgentRoutes(
         const runtime = await authorize(request, true, tx);
         const conversation = await loadConversation(tx, runtime, conversationId!);
         const now = new Date();
+        if (conversation.guidanceRevokedAt) return;
         await tx.update(conversations).set({ guidanceRevokedAt: now }).where(eq(conversations.id, conversation.id));
+        await tx.update(turns).set({ skillDiagnostics: null }).where(eq(turns.conversationId, conversation.id));
+        await tx.update(turns).set({ status: "cancelled", updatedAt: now }).where(and(
+          eq(turns.conversationId, conversation.id), eq(turns.status, "running"),
+        ));
         await tx.update(guidanceSessions).set({ state: "cancelled", updatedAt: now }).where(and(sessionScope(runtime, conversation.id),
           inArray(guidanceSessions.state, liveGuidanceStates)));
       });
+      for (const [key, controller] of active) if (key.startsWith(`${conversationId}/`)) controller.abort();
       return reply.code(204).send();
     });
 
@@ -261,16 +268,18 @@ export function registerGeoAgentRoutes(
       const { agent } = runtime;
       const now = new Date();
       const usageDay = day(now);
-      const turn = await runEntitlementTransaction(db, async tx => {
-        const [conversation] = await tx.select({ id: conversations.id }).from(conversations).where(conversationScope(runtime, conversationId!, now));
-        if (!conversation) throw new GeoError(404, "conversation_not_found");
+      const { turn, revoked } = await runEntitlementTransaction(db, async tx => {
+        const [conversation] = await tx.select({ id: conversations.id, revokedAt: conversations.guidanceRevokedAt })
+          .from(conversations).where(conversationScope(runtime, conversationId!, now));
+        const revoked = !!conversation?.revokedAt;
+        if (!conversation || revoked && runtime.claims.identity) throw new GeoError(404, "conversation_not_found");
         await tx.update(turns).set({ status: "failed", updatedAt: now }).where(and(
           eq(turns.conversationId, conversation.id), eq(turns.status, "running"),
           lt(turns.updatedAt, new Date(now.getTime() - TIMEOUT * 2)),
         ));
         const [previous] = await tx.select().from(turns).where(and(eq(turns.conversationId, conversation.id), eq(turns.requestId, requestId)));
         if (previous?.question !== undefined && previous.question !== question) throw new GeoError(409, "request_id_conflict");
-        if (previous?.status === "completed") return previous;
+        if (previous?.status === "completed") return { turn: previous, revoked };
         const [running] = await tx.select({ id: turns.id }).from(turns).where(and(eq(turns.conversationId, conversation.id), eq(turns.status, "running")));
         if (running) throw new GeoError(409, "response_in_progress");
         const [{ total }] = await tx.select({ total: count() }).from(turns).where(eq(turns.conversationId, conversation.id));
@@ -285,13 +294,13 @@ export function registerGeoAgentRoutes(
         if (previous) {
           const [retry] = await tx.update(turns).set({ status: "running", attempt: previous.attempt + 1, reservedTokens: RESERVATION, updatedAt: now })
             .where(eq(turns.id, previous.id)).returning();
-          return retry;
+          return { turn: retry, revoked };
         }
         const [added] = await tx.insert(turns).values({
           conversationId: conversation.id, siteId: agent.site.id, requestId, question, status: "running",
           reservedTokens: RESERVATION, createdAt: now, updatedAt: now,
         }).returning();
-        return added;
+        return { turn: added, revoked };
       });
 
       reply.header("X-Accel-Buffering", "no");
@@ -319,20 +328,27 @@ export function registerGeoAgentRoutes(
       void (async () => {
         try {
           await event(runtime, "geo_agent_message_sent", turn.id).catch(() => {});
-          const recent = await db.select({ question: turns.question, answer: turns.answer }).from(turns).where(and(
+          const recent = revoked ? [] : await db.select({ question: turns.question, answer: turns.answer, createdAt: turns.createdAt, diagnostics: turns.skillDiagnostics }).from(turns).where(and(
             eq(turns.conversationId, turn.conversationId), eq(turns.status, "completed"),
           )).orderBy(desc(turns.createdAt)).limit(4);
-          const history = recent.reverse().map(row => ({ question: row.question, message: (row.answer as GeoAgentAnswer).message }));
-          const workflow = agent.definition.geoAgent.guidance?.enabled ? await latestGuidance(db, runtime, turn.conversationId, true) : null;
-          const currentGuide = workflow?.claimedAt ? await guideForRuntime(db, runtime, workflow) : null;
-          const productContext = currentGuide && workflow && currentGuide.version.id === workflow.guideVersionId ? {
+          const history = recent.reverse().map(row => ({
+            question: row.question, message: (row.answer as GeoAgentAnswer).message,
+            createdAt: row.createdAt, context: row.diagnostics?.conversation,
+          }));
+          const workflow = !revoked && agent.definition.geoAgent.guidance?.enabled ? await latestGuidance(db, runtime, turn.conversationId, true) : null;
+          const currentGuide = workflow?.claimedAt && workflow.conversationId === turn.conversationId ? await guideForRuntime(db, runtime, workflow) : null;
+          const stepIndex = currentGuide?.definition.steps.findIndex(step => step.id === workflow?.stepId) ?? -1;
+          const body = currentGuide?.definition.steps[stepIndex]?.content.body.trim();
+          const instruction = body && body.length <= 400 && !/[<>\[\]\r\n]|https?:|mailto:|\{\{/i.test(body) ? body : undefined;
+          const productContext = currentGuide && workflow && stepIndex >= 0 && currentGuide.version.id === workflow.guideVersionId ? {
             schemaVersion: 1 as const, workflow: currentGuide.skill.metadata.name,
-            step: Math.max(0, currentGuide.definition.steps.findIndex(step => step.id === workflow.stepId)) + 1,
+            step: stepIndex + 1, instruction,
             total: currentGuide.definition.steps.length, state: workflow.state === "waiting" ? "waiting" as const : "in_progress" as const,
           } : undefined;
           const result = await answerFromKnowledge({
             db, scope: { orgId: agent.site.orgId, siteId: agent.site.id }, config: agent.definition.geoAgent, provider, embedder,
-            publicOnly: true, question, history, ...(productContext ? { productContext } : {}), signal, skillAccess: { origin: agent.origin, verifiedIdentity: runtime.claims.identity }, onDelta(text) {
+            publicOnly: true, question, history, ...(productContext ? { productContext } : {}), signal,
+            skillAccess: { origin: agent.origin, verifiedIdentity: runtime.claims.identity, permitted: !revoked }, onDelta(text) {
               signal.throwIfAborted();
               firstDeltaMs ??= Math.round(performance.now() - started);
               streamItem(stream, { type: "delta", text });
@@ -363,7 +379,7 @@ export function registerGeoAgentRoutes(
               }
             }
             const [updated] = await tx.update(turns).set({
-              status: "completed", answer, usedTokens: result.tokens, retrievedCount: result.retrievedCount, skillDiagnostics: result.diagnostics,
+              status: "completed", answer, usedTokens: result.tokens, retrievedCount: result.retrievedCount, skillDiagnostics: revoked ? null : result.diagnostics,
               provider: result.provider, model: result.model, latencyMs: Math.round(performance.now() - started),
               firstDeltaMs, updatedAt: new Date(),
             }).where(stillRunning).returning({ id: turns.id });
@@ -492,7 +508,7 @@ export function registerGeoAgentRoutes(
       guidance = entry ? { available: true, label: "Guide me", entry } : { available: false, reason: "guidance_entry_unavailable" };
     }
     return { message: result.message, citations: result.citations, decision: recommendation, guidance,
-      candidates: result.candidates, documentation: result.documentation, retrievalMs: result.retrievalMs, permitted };
+      candidates: result.candidates, documentation: result.documentation, retrievalMs: result.retrievalMs, reasoning: result.reasoning, permitted };
   });
   app.get(`${adminPath}/metrics`, { preHandler: admin, errorHandler: respondError }, async request => {
     const params = request.params as AdminParams;

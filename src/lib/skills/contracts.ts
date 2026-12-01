@@ -30,4 +30,5 @@ export type SkillDiagnostics = {
   eligibleCount: number;
   embeddingTokens: number;
   degraded: boolean;
+  conversation?: import("../geoAgent/conversation.js").GeoConversationContext;
 };
