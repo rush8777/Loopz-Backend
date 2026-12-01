@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const MAX_ELEMENTS = 60;
+export const MAX_ELEMENTS = 160;
 export const MAX_OBSERVATIONS = 32;
 export const MAX_SCREEN_BYTES = 6000;
 export const interfaceRoles = [
@@ -47,10 +47,14 @@ export function routeOverlaps(first: string, second: string) {
 export const staticLocator = z.string().max(58)
   .refine(value => /^\[data-(?:qa|testid|movcues-target)="[a-z][a-z-]{0,29}"\]$/i.test(value) && !deniedText.test(value.replace(/\[.*?="/, "").replace(/"\]$/, "")));
 const recordId = z.string().min(1).max(80).regex(/^[\w-]+$/);
+export const interfacePosition = z.enum(["top-left", "top-center", "top-right", "sidebar", "footer", "dialog", "center"]);
 export const interfaceElement = z.object({
   id: z.uuid(), role: interfaceRole, category: z.enum(categories), label: approvedText(100),
   description: approvedText(360, 0), readable: z.boolean(), selectors: z.array(staticLocator).max(3).default([]),
   container: z.enum(["nav", "main", "aside", "header", "footer", "form", "fieldset", "section"]).optional(),
+  region: interfacePosition.optional(),
+  parentLabel: approvedText(100).optional(),
+  destination: interfaceRoute.refine(path => !path.includes(":")).optional(),
   lastObservedAt: z.iso.datetime().optional(),
 }).strict();
 export const interfaceDefinition = z.object({
@@ -80,9 +84,10 @@ export const approvedStructure = z.enum(["navigation", "dialog", "menu", "form",
 export const observationInput = z.object({
   schemaVersion: z.literal(1), ticket: z.uuid(), revision: z.uuid(), page: interfaceRoute,
   capturedAt: z.number().int().positive(),
+  complete: z.literal(false).optional(),
   structure: z.array(approvedStructure).max(5).optional(),
   elements: z.array(z.object({
-    id: z.string().regex(/^[a-f0-9]{32}$/), enabled: z.boolean().optional(), expanded: z.boolean().optional(), required: z.boolean().optional(),
+    id: z.string().regex(/^[a-f0-9]{32}$/), position: interfacePosition.optional(), enabled: z.boolean().optional(), expanded: z.boolean().optional(), required: z.boolean().optional(),
   }).strict()).max(MAX_OBSERVATIONS),
 }).strict();
 export type InterfaceObservation = z.infer<typeof observationInput>;

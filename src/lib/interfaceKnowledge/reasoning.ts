@@ -1,7 +1,9 @@
 import type { GeoEvidence } from "../geoAgent/evidence.js";
 import type { InterfaceDefinition, InterfaceObservation } from "./contracts.js";
 
-export type ApprovedInterface = { name: string; definition: InterfaceDefinition; observation?: InterfaceObservation["elements"]; structure?: InterfaceObservation["structure"] };
+export type ApprovedInterface = { name: string; definition: InterfaceDefinition; observation?: InterfaceObservation["elements"]; structure?: InterfaceObservation["structure"];
+  related?: { name: string; route: string; definition: InterfaceDefinition }[];
+};
 const ignored = new Set("can i how do does where what is the a an my your please look find use need this that to in on from me for button screen page open now current here why".split(" "));
 function words(text: string) {
   return [...new Set((text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
@@ -9,46 +11,66 @@ function words(text: string) {
 }
 
 export function interfaceEvidence(context: ApprovedInterface, question: string) {
-  const terms = words(question);
+  const [request, priorGoal] = question.split("\n", 2);
+  const terms = words(request);
+  const supportingTerms = words(priorGoal ?? "").filter(term => !terms.includes(term));
   const observations = new Map(context.observation?.map(element => [element.id, element]));
-  const ranked = context.definition.elements.filter(element => element.readable).map(element => {
-    const label = words(element.label);
-    const description = words(element.description);
-    const score = terms.reduce((total, term) => total + (label.includes(term) ? 3 : description.includes(term) ? 1 : 0), 0);
-    return { element, score, live: observations.get(element.id) };
-  }).filter(match => match.score >= 3).sort((a, b) => b.score - a.score).slice(0, 4);
+  const pages = [context, ...(context.related ?? [])];
+  const ranked = pages.flatMap(page => {
+    const readable = page.definition.elements.filter(element => element.readable);
+    return readable.map(element => {
+      const label = words(element.label);
+      const description = words(element.description);
+      const parents = readable.filter(parent => parent.label === element.parentLabel && parent.id !== element.id);
+      const parent = parents.length === 1 ? parents[0].label : undefined;
+      const grouping = words([parent, page.name, element.container].filter(Boolean).join(" "));
+      const scoreTerm = (term: string) => label.includes(term) ? 4 : description.includes(term) ? 2 : grouping.includes(term) ? 1 : 0;
+      const score = terms.reduce((total, term) => total + scoreTerm(term), 0)
+        + supportingTerms.reduce((total, term) => total + scoreTerm(term) * 0.5, 0);
+      const destination = context.related?.find(related => related.route === element.destination)?.name;
+      return { element, page: page.name, parent, destination, score, live: page === context ? observations.get(element.id) : undefined };
+    });
+  }).filter(match => match.score >= 4).sort((a, b) => b.score - a.score).slice(0, 4);
   const evidence: GeoEvidence[] = [];
   let direct: string | undefined;
   let fallback: string | undefined;
-  const stateQuestion = /\b(open|closed|expanded|collapsed|disabled|enabled|required|available|visible|on my screen)\b/i.test(question)
-    && /^(?:is|are|why|which|what)\b/i.test(question.trim());
-  for (const [i, { element, live, score }] of ranked.entries()) {
+  const stateQuestion = /\b(open|closed|expanded|collapsed|disabled|enabled|required|available|visible|on my screen)\b/i.test(request)
+    && /^(?:is|are|why|which|what)\b/i.test(request.trim());
+  for (const [i, { element, live, score, page, parent, destination }] of ranked.entries()) {
     const label = element.label;
-    const about = [`${context.name} has a control labeled “${label}”.`, element.description].filter(Boolean).join(" ");
-    evidence.push({ schemaVersion: 1, kind: "interface", id: `I${i + 1}`, excerpt: about, label, role: element.role });
+    const region = element.region?.replace(/^top-/, "upper ");
+    const location = region ? ` in the ${region}` : "";
+    const about = [
+      `On the ${page} page, look for “${label}”${parent ? ` under “${parent}”` : ""}${location}.`,
+      destination ? `“${label}” links to the ${destination} page.` : undefined,
+      element.description,
+    ].filter(Boolean).join(" ");
+    evidence.push({ schemaVersion: 1, kind: "interface", id: `I${i + 1}`, excerpt: about, label, role: element.role,
+      context: { page, parent, region: element.region, destination } });
     const states = live ? [
       `“${label}” appears on the current screen.`,
+      ...(live.position ? [`“${label}” is currently in the ${live.position.replace(/^top-/, "upper ")}.`] : []),
       ...(live.expanded === undefined ? [] : [`“${label}” appears ${live.expanded ? "open" : "closed"}.`]),
       ...(live.enabled === undefined ? [] : [`“${label}” appears ${live.enabled ? "enabled" : "disabled"}.`]),
       ...(live.required ? [`“${label}” appears to be required.`] : []),
     ] : [];
-    if (states.length) evidence.push({ schemaVersion: 1, kind: "observation", id: `L${i + 1}`, label, role: element.role, excerpt: states.join(" ") });
+    if (states.length) evidence.push({ schemaVersion: 1, kind: "observation", id: `L${i + 1}`, label, role: element.role, excerpt: states.join(" "), context: { page, position: live?.position } });
     if (i !== 0 || ranked[1]?.score === score) continue;
     if (stateQuestion) {
-      const observation = /\b(open|closed|expanded|collapsed)\b/i.test(question) ? states.find(text => /appears (open|closed)/.test(text))
-        : /\b(enabled|disabled|available)\b/i.test(question) ? states.find(text => /appears (enabled|disabled)/.test(text))
-        : /\brequired\b/i.test(question) ? states.find(text => /required/.test(text))
+      const observation = /\b(open|closed|expanded|collapsed)\b/i.test(request) ? states.find(text => /appears (open|closed)/.test(text))
+        : /\b(enabled|disabled|available)\b/i.test(request) ? states.find(text => /appears (enabled|disabled)/.test(text))
+        : /\brequired\b/i.test(request) ? states.find(text => /required/.test(text))
         : states[0];
-      if (observation) direct = /\bwhy\b/i.test(question) ? observation + " I can’t verify the reason from the interface." : observation;
+      if (observation) direct = /\bwhy\b/i.test(request) ? observation + " I can’t verify the reason from the interface." : observation;
       else fallback = `${about} I can’t verify its current state.`;
     } else {
       fallback = about;
     }
   }
-  if (!ranked.length && /\b(?:this|that) (?:button|menu|field|filter|control)\b/i.test(question)) {
+  if (!ranked.length && /\b(?:this|that) (?:button|menu|field|filter|control)\b/i.test(request)) {
     fallback = "Which control do you mean? Share its label so I can help.";
   }
-  if (!ranked.length && context.structure?.includes("dialog") && /\b(?:is|what)\b.*\bdialog\b.*\bopen\b/i.test(question)) {
+  if (!ranked.length && context.structure?.includes("dialog") && /\b(?:is|what)\b.*\bdialog\b.*\bopen\b/i.test(request)) {
     direct = "A dialog appears open on the current screen.";
   }
   const immutable = evidence.filter(item => item.kind === "interface");

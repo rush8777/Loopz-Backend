@@ -25,9 +25,9 @@ Jimo’s dashboard provides a functional reference for placing the interface reg
 | `/knowledge/interface/:pageId` | Review controls, associate existing skills, and edit page policy |
 
 1. Choose a tagged page to prefill its name, application URL, and approved route. The picker uses a valid exact tag path or a matching path recorded by the SDK. You can edit these fields or enter them manually. The scan URL must be a safe same-origin sample such as `/projects/example`, and the route can be a pattern such as `/projects/:projectId`. The registry rejects overlapping rules and launch URLs with query strings or fragments.
-2. Prepare a rescan and open **Edit on site**. **Scan** lists local candidates without reading their unreviewed labels into metadata. **Interact** lets you open menus and dialogs in the host app. Use **Select element** to select a control without activating it.
-3. Enter a reviewed static label that matches the visible control. **Save draft** sends the approved text and structural metadata. A rescan preserves IDs and descriptions when the reviewed role and identity match. It records new, missing, changed, and unchanged counts. Ambiguous matches are skipped. Material changes need review.
-4. Back in Knowledge, reload the page. Inspect element role, category, description, readability, last observed time, and optional selectors. Advanced selectors accept only reviewed exact `data-testid`, `data-qa`, and `data-movcues-target` attributes. Unambiguous approved labels can resolve without a selector. Names and descriptions are editable, and suggestions can be requested in batches of up to eight reviewed controls.
+2. Prepare a rescan and open **Edit on site**. **Scan** progressively discovers controls and suggests names from declared metadata, accessible names, associated labels and bounded static text. The dock shows candidate names, suggested descriptions and reviewed locator options. **Interact** collects newly visible controls as you open menus and dialogs. Previously observed controls stay in the local review panel when they collapse.
+3. In **Review**, check which labels and descriptions are safe to share. You can select named controls in bulk and uncheck individual items. Ambiguous and unnamed candidates are ineligible for bulk inclusion. **Finish** posts only explicitly selected metadata. A rescan retains IDs when identity is unambiguous, preserves existing descriptions against generated defaults, and reports ambiguous matches and entries beyond the catalog limit.
+4. Back in Knowledge, reload the page and review the grouped draft. Use the filters and selection controls to allow or exclude groups. The UI shows observed parent and region metadata. Advanced selectors accept only reviewed exact `data-testid`, `data-qa` and `data-movcues-target` attributes. The optional description suggestions still operate on small batches of reviewed metadata.
 5. **Save draft** persists the curation. **Approve revision** makes it available to Geo. The existing approved snapshot remains active during a rescan. Changing readability to excluded, disabling live access, tightening the audience, archiving, and disabling take effect on save. The page can be restored from archive or removed.
 
 The **Skills** tab associates existing guide-backed skills as registry metadata. Widget selection, visitor eligibility, publication checks, and explicit navigation consent still govern whether an interaction can start. Pages show a rescan suggestion after 30 days by default. The period is editable, and age alone does not change permissions.
@@ -121,7 +121,7 @@ No package dependency was added. Unit and browser tests used local synthetic pro
 
 ## Local validation
 
-Check out `dev/geo-agent-interface-intelligence` in sibling SDK, backend, and dashboard directories. Run `npm ci` and the build and test scripts in each. Apply the backend migration to an isolated database using `npm run db:migrate` before testing with a persistent local database. The test backend fixture applies migrations automatically.
+Check out `dev/geo-agent-intelligent-interface` in sibling SDK, backend, and dashboard directories. Run `npm ci` and the build and test scripts in each. Apply the backend migration to an isolated database using `npm run db:migrate` before testing with a persistent local database. The test backend fixture applies migrations automatically.
 
 After building the SDK, run:
 
@@ -133,3 +133,13 @@ npm pack --dry-run
 ```
 
 The three repositories use the same phase branch. Delivery stays on that branch.
+
+## Intelligent scanner and semantic reading
+
+The scan starts with a bounded local walk and yields between slices. It handles up to 12,000 visited nodes and 160 catalog candidates per scan session. **Interact** runs a throttled observer on the host document only during that mode. Review is local until you explicitly select and save controls. If a safe, verifiable name or unique target is unavailable, a row needs additional curation. Shadow roots open to page code can be walked, with locators omitted when document-level resolution is unavailable. Closed shadow roots, frames, private regions and native select option contents are excluded. Menus that open and close between scan slices can require another interaction.
+
+The registry stores optional parent labels, coarse scan regions and declared destinations in the existing revision JSON. Positional capture distinguishes stored placement from current viewport intersection. A destination requires a same-origin anchor with a matching static `data-movcues-interface-route` attribute. Geo verifies that the destination is registered, enabled and eligible for both the current visitor and published widget before including related facts. No page is fetched or traversed through a navigation link. Missing, ambiguous or ineligible targets provide no related evidence.
+
+Live screen access still uses the conversation's opt-in, current route, approved revision and single-use ticket. The reader tries explicit locators before bounded DOM traversal. An incomplete observation carries `complete: false` and reports only independently resolved catalog controls and safe structural signals. Missing observations are not interpreted as absence. Read live additionally permits generic landmark observations within developer-marked `data-movcues-readable="true"` scopes. Dynamic labels and values remain outside that policy. Provider evidence includes only bounded approved excerpts and structured facts. Locators, raw routes and DOM content stay out of provider evidence.
+
+These phases use existing registry storage, scanner authorization, SDK loader and optional enrichment endpoints. No dependency or database migration is required. Deterministic scan suggestions and simple observed-state responses use zero model calls.

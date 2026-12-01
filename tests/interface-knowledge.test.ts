@@ -108,7 +108,7 @@ describe("approved interface registry", () => {
       expect((await save(1, [{ ...button, label: "jane@example.test" }])).statusCode).toBe(400);
       const saved = await save(1, [button]);
       expect(saved.statusCode, saved.body).toBe(200);
-      expect(saved.json().differences).toEqual({ unchanged: 0, added: 1, missing: 0, changed: 0 });
+      expect(saved.json().differences).toMatchObject({ unchanged: 0, added: 1, missing: 0, changed: 0 });
       expect(await currentInterfacePage(ctx.db, ctx.scope, new URL(origin + "/projects/customer-id"), false)).toBeNull();
       const load = async () => (await ctx.app.inject({ url, headers: ctx.headers })).json().page;
       const details = await load();
@@ -127,7 +127,7 @@ describe("approved interface registry", () => {
       expect(about.direct).toBeUndefined();
 
       const rescanned = await save(4, [{ ...button, description: "" }]);
-      expect(rescanned.json().differences).toEqual({ unchanged: 1, added: 0, missing: 0, changed: 0 });
+      expect(rescanned.json().differences).toMatchObject({ unchanged: 1, added: 0, missing: 0, changed: 0 });
       expect((await load()).draft.elements[0]).toMatchObject({ id, description: button.description, readable: true });
       const { draft } = await load();
       const withdrawn = await update({ version: 5, draft: { ...draft, elements: [{ ...draft.elements[0], readable: false }] } });
@@ -156,6 +156,21 @@ describe("approved interface registry", () => {
     expect(current.direct).toBe("“Project filter” appears open.");
     expect(supportsClaim("“Project filter” appears open.", current.evidence.filter(item => item.kind === "observation"))).toBe(true);
     expect(supportsClaim("The project was archived.", current.evidence.filter(item => item.kind === "observation"))).toBe(false);
+  });
+
+  it("uses bounded matching on related approved pages without forwarding locators", () => {
+    const create = { ...button, id: randomUUID(), readable: true, parentLabel: "Project tools", region: "top-right" as const,
+      selectors: ['[data-testid="create-project"]'] };
+    const parent = { ...button, id: randomUUID(), readable: true, role: "navigation" as const, label: "Project tools" };
+    const definition = { schemaVersion: 1 as const, mode: "curated" as const, audience: "all" as const, liveEnabled: false,
+      staleDays: 30, skillIds: [], description: "", elements: [] };
+    const result = interfaceEvidence({ name: "Dashboard", definition,
+      related: [{ name: "Projects", route: "/projects", definition: { ...definition, elements: [create, parent] } }],
+    }, "How do I create one?\nWhere do I manage projects?");
+    expect(result.fallback).toContain("upper right");
+    expect(result.evidence[0]).toMatchObject({ kind: "interface", context: { page: "Projects", parent: "Project tools", region: "top-right" } });
+    expect(JSON.stringify(result.evidence)).not.toContain("data-testid");
+    expect(result.evidence.some(item => item.kind === "observation")).toBe(false);
   });
 });
 

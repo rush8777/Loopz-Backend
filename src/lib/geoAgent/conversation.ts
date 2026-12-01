@@ -78,7 +78,7 @@ export function resolveGeoTurn(question: string, history: GeoHistoryTurn[], now 
 
   const goal = previous?.goal ?? (previous?.response !== "redirect" ? prior?.question : undefined);
   const followUp = contextualSkillQuery(question, goal);
-  const referential = /^(?:(?:and |but )?(?:how|what|where|why|can|could|does|will|should)\b)[^.!?]{0,75}\b(?:it|them|that|this|these)(?:\s+(?:work|works|next|mean|matter|not working|failing|again|here|now|cost|costs))?[?!. ]*$/i.test(question)
+  const referential = /^(?:(?:and |but )?(?:how|what|where|why|can|could|does|will|should)\b)[^.!?]{0,75}\b(?:it|them|that|this|these|one)(?:\s+(?:work|works|next|mean|matter|not working|failing|again|here|now|cost|costs))?[?!. ]*$/i.test(question)
     && !/\b(?:instead|different|actually|new topic)\b/i.test(question);
   if (recent && followUp !== question) return { query: followUp, goal: followUp, selected: previous?.selected };
   if (referential) {
