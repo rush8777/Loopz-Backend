@@ -1,0 +1,77 @@
+import { randomUUID } from "node:crypto";
+import { and, eq, isNotNull, sql } from "drizzle-orm";
+import type { DbExecutor } from "../../db/client.js";
+import { interfacePages as pages } from "../../db/schema.js";
+import { interfaceDefinition, matchInterfaceRoute, scanElements, type InterfaceDefinition } from "./contracts.js";
+
+export type InterfacePage = typeof pages.$inferSelect;
+export const pageScope = (scope: { orgId: string; siteId: string }) => and(eq(pages.orgId, scope.orgId), eq(pages.siteId, scope.siteId));
+
+export async function currentInterfacePage(db: DbExecutor, scope: { orgId: string; siteId: string }, pathname: string, verified: boolean) {
+  const available = and(pageScope(scope), eq(pages.enabled, true), eq(pages.archived, false), isNotNull(pages.revision),
+    verified ? undefined : sql`json_extract(${pages.active}, '$.audience') = 'all'`);
+  const rows = await db.select({ id: pages.id, route: pages.route }).from(pages).where(available).limit(100);
+  const matches = rows.filter(page => matchInterfaceRoute(page.route, pathname));
+  if (matches.length !== 1) return null;
+  const page = await db.query.interfacePages.findFirst({ where: and(available, eq(pages.id, matches[0].id)) });
+  const checked = interfaceDefinition.safeParse(page?.active);
+  return page?.revision && checked.success ? { ...page, active: checked.data, revision: page.revision } : null;
+}
+
+export function pageStatus(page: InterfacePage) {
+  if (page.archived) return "archived";
+  if (!page.enabled) return "disabled";
+  if (!page.active) return "draft";
+  return page.lastScannedAt && Date.now() - page.lastScannedAt.getTime() > page.active.staleDays * 86_400_000 ? "outdated" : "ready";
+}
+
+export function summarizePage(page: InterfacePage) {
+  const { id, name, route, launchUrl, version, enabled, archived, revision, lastScannedAt, updatedAt } = page;
+  return { id, name, route, launchUrl, version, enabled, archived, revision, lastScannedAt, updatedAt, status: pageStatus(page),
+    mode: page.active?.mode ?? page.draft.mode, liveEnabled: !!page.active?.liveEnabled && enabled && !archived,
+    elementCount: page.active?.elements.filter(element => element.readable).length ?? 0, skillCount: page.active?.skillIds.length ?? 0 };
+}
+
+export function restrictActive(active: InterfaceDefinition | null, draft: InterfaceDefinition) {
+  if (!active) return null;
+  const next = new Map(draft.elements.map(element => [element.id, element]));
+  const elements = active.elements.map(element => {
+    const updated = next.get(element.id);
+    return element.readable && (!updated?.readable) ? { ...element, readable: false } : element;
+  });
+  return { ...active, elements, liveEnabled: active.liveEnabled && draft.liveEnabled,
+    audience: draft.audience === "verified" ? "verified" as const : active.audience };
+}
+
+export function rescan(page: InterfacePage, input: typeof scanElements._output, now: Date) {
+  const elements = [...page.draft.elements];
+  const differences = { unchanged: 0, added: 0, missing: 0, changed: 0 };
+  const seen = new Set<string>();
+  for (const candidate of input.elements) {
+    const selectors = new Set(candidate.selectors);
+    const matches = elements.filter(element => element.role === candidate.role && (
+      element.label === candidate.label && element.container === candidate.container
+      || element.selectors.some(selector => selectors.has(selector))
+    ));
+    if (matches.length > 1) continue;
+    const previous = matches[0];
+    if (previous) {
+      if (seen.has(previous.id)) continue;
+      seen.add(previous.id);
+      const changed = previous.label !== candidate.label || previous.container !== candidate.container
+        || JSON.stringify(previous.selectors) !== JSON.stringify(candidate.selectors);
+      const index = elements.indexOf(previous);
+      elements[index] = { ...previous, ...candidate, description: candidate.description || previous.description,
+        readable: !changed && previous.readable, lastObservedAt: now.toISOString() };
+      differences[changed ? "changed" : "unchanged"]++;
+    } else if (elements.length < 60) {
+      const id = randomUUID();
+      seen.add(id);
+      elements.push({ ...candidate, id, readable: false, lastObservedAt: now.toISOString() });
+      differences.added++;
+    }
+  }
+  // Missing elements stay available in the previous revision until curated.
+  differences.missing = page.draft.elements.filter(element => !seen.has(element.id)).length;
+  return { draft: interfaceDefinition.parse({ ...page.draft, elements }), differences };
+}

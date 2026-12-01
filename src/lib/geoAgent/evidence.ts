@@ -7,6 +7,8 @@ export type WalkthroughContext = {
 export type GeoEvidence =
   | { schemaVersion: 1; kind: "document"; id: `K${number}`; citation: Citation; section: string | null; excerpt: string; score: number }
   | { schemaVersion: 1; kind: "skill"; id: `S${number}`; name: string; excerpt: string; intentExamples: string[]; revision: string; eligible: true }
+  | { schemaVersion: 1; kind: "interface"; id: `I${number}`; label: string; role: string; excerpt: string }
+  | { schemaVersion: 1; kind: "observation"; id: `L${number}`; label: string; role: string; excerpt: string }
   | { schemaVersion: 1; kind: "walkthrough"; id: `W${number}`; context: WalkthroughContext; excerpt: string };
 
 export function walkthroughStatus(context: WalkthroughContext) {
@@ -19,6 +21,8 @@ export function providerEvidence(evidence: GeoEvidence) {
   switch (evidence.kind) {
     case "document": return { ...base, title: evidence.citation.title, section: evidence.section };
     case "skill": return { ...base, name: evidence.name, intentExamples: evidence.intentExamples };
+    case "interface":
+    case "observation": return { ...base, label: evidence.label, role: evidence.role };
     case "walkthrough": return { ...base, ...evidence.context };
   }
 }

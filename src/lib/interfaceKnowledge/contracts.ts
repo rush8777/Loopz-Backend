@@ -1,0 +1,79 @@
+import { z } from "zod";
+
+export const MAX_ELEMENTS = 60;
+export const MAX_OBSERVATIONS = 32;
+export const MAX_SCREEN_BYTES = 6000;
+export const interfaceRoles = [
+  "link", "navigation", "tab", "button", "menu", "menuitem", "combobox", "textbox",
+  "form", "checkbox", "radio", "switch", "dialog", "heading", "table", "note", "option",
+] as const;
+export const interfaceRole = z.enum(interfaceRoles);
+export const categories = ["Navigation", "Forms", "Controls", "Content", "Data displays"] as const;
+const deniedText = /[@<>{}\[\]=\u0000-\u001f\u007f]|(?:https?|mailto|tel|javascript|data):|\b(?:bearer|token|api[ _-]?key|password|passcode|secret|credential|otp)\b|\d{4,}|(?:\+?\d[\s().-]*){7,}|[\p{L}\p{N}_-]{28,}/iu;
+export const approvedText = (max: number, min = 1) => z.string().trim().min(min).max(max)
+  .transform(text => text.normalize("NFKC").replace(/\s+/g, " "))
+  .refine(text => text.length <= max && !deniedText.test(text));
+
+const staticSegment = /^[a-z][a-z-]{0,29}$/i;
+const parameterSegment = /^:[a-z][a-zA-Z]{0,23}$/;
+const sensitiveSegment = /(?:^|-)(?:auth|token|password|otp|secret|credential|session)(?:-|$)/i;
+const segments = (path: string) => path === "/" ? [] : path.slice(1).split("/");
+export const interfaceRoute = z.string().max(180).refine(path => path === "/" || path.startsWith("/") && segments(path).every(segment =>
+  (staticSegment.test(segment) || parameterSegment.test(segment)) && !sensitiveSegment.test(segment.replace(/^:/, ""))));
+
+export function matchInterfaceRoute(pattern: string, pathname: string) {
+  const actual = pathname.replace(/\/$/, "") || "/";
+  if (!actual.startsWith("/") || actual.includes("//")) return false;
+  const wanted = segments(pattern);
+  const current = segments(actual);
+  return wanted.length === current.length && wanted.every((part, i) => part.startsWith(":")
+    ? /^[a-z\d][a-z\d_.~-]{0,79}$/i.test(current[i]) && current[i] !== "." && current[i] !== ".."
+    : part === current[i]);
+}
+
+export function routeOverlaps(first: string, second: string) {
+  const left = segments(first);
+  const right = segments(second);
+  return left.length === right.length && left.every((part, i) => part === right[i] || part.startsWith(":") || right[i].startsWith(":"));
+}
+
+export const staticLocator = z.string().max(58)
+  .refine(value => /^\[data-(?:qa|testid|movcues-target)="[a-z][a-z-]{0,29}"\]$/i.test(value) && !deniedText.test(value.replace(/\[.*?="/, "").replace(/"\]$/, "")));
+const recordId = z.string().min(1).max(80).regex(/^[\w-]+$/);
+export const interfaceElement = z.object({
+  id: z.uuid(), role: interfaceRole, category: z.enum(categories), label: approvedText(100),
+  description: approvedText(360, 0), readable: z.boolean(), selectors: z.array(staticLocator).max(3).default([]),
+  container: z.enum(["nav", "main", "aside", "header", "footer", "form", "fieldset", "section"]).optional(),
+  lastObservedAt: z.iso.datetime().optional(),
+}).strict();
+export const interfaceDefinition = z.object({
+  schemaVersion: z.literal(1), description: approvedText(360, 0), mode: z.enum(["curated", "live"]),
+  liveEnabled: z.boolean(), audience: z.enum(["all", "verified"]),
+  staleDays: z.number().int().min(1).max(365), skillIds: z.array(recordId).max(25),
+  elements: z.array(interfaceElement).max(MAX_ELEMENTS),
+}).strict().superRefine((definition, ctx) => {
+  const keys = new Set<string>();
+  const ids = new Set<string>();
+  for (const element of definition.elements) {
+    const key = [element.role, element.label.toLowerCase(), ...element.selectors].join("\n");
+    if (keys.has(key) || ids.has(element.id)) ctx.addIssue({ code: "custom", message: "duplicate_interface_element" });
+    keys.add(key);
+    ids.add(element.id);
+  }
+});
+export type InterfaceDefinition = z.infer<typeof interfaceDefinition>;
+export type InterfaceElement = z.infer<typeof interfaceElement>;
+
+export const scanElements = z.object({
+  version: z.number().int().positive(),
+  elements: z.array(interfaceElement.omit({ id: true, readable: true, lastObservedAt: true })).max(MAX_ELEMENTS),
+}).strict();
+
+export const observationInput = z.object({
+  schemaVersion: z.literal(1), ticket: z.uuid(), revision: z.uuid(), page: interfaceRoute,
+  capturedAt: z.number().int().positive(),
+  elements: z.array(z.object({
+    id: z.uuid(), enabled: z.boolean().optional(), expanded: z.boolean().optional(), required: z.boolean().optional(),
+  }).strict()).max(MAX_OBSERVATIONS),
+}).strict();
+export type InterfaceObservation = z.infer<typeof observationInput>;

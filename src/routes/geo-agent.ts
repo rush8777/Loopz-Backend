@@ -1,3 +1,4 @@
+import { currentInterfacePage } from "../lib/interfaceKnowledge/registry.js";
 import { acceptGuidance, guidanceAction, guidanceClaim, guidanceEvent, liveGuidanceStates, recommendationDurationMs } from "../lib/geoAgent/guidanceContract.js";
 import { createGuidance, entryDecision, guidanceDelivery, guidanceStatus, guideForRuntime, latestGuidance, resolveGuidanceGuide, sessionLive, sessionScope } from "../lib/geoAgent/guidance.js";
 import { matchesRules } from "../lib/pages/pageMatcher.js";
@@ -345,9 +346,12 @@ export function registerGeoAgentRoutes(
             step: stepIndex + 1, instruction,
             total: currentGuide.definition.steps.length, state: workflow.state === "waiting" ? "waiting" as const : "in_progress" as const,
           } : undefined;
+          const pathname = new URL((request.query as { url: string }).url).pathname;
+          const interfacePage = !revoked && await currentInterfacePage(db, { orgId: agent.site.orgId, siteId: agent.site.id }, pathname, !!runtime.claims.identity);
+          const interfaceContext = interfacePage ? { name: interfacePage.name, definition: interfacePage.active } : undefined;
           const result = await answerFromKnowledge({
             db, scope: { orgId: agent.site.orgId, siteId: agent.site.id }, config: agent.definition.geoAgent, provider, embedder,
-            publicOnly: true, question, history, ...(productContext ? { productContext } : {}), signal,
+            publicOnly: true, question, history, productContext, interfaceContext, signal,
             skillAccess: { origin: agent.origin, verifiedIdentity: runtime.claims.identity, permitted: !revoked }, onDelta(text) {
               signal.throwIfAborted();
               firstDeltaMs ??= Math.round(performance.now() - started);

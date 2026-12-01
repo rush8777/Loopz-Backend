@@ -330,6 +330,13 @@
       "when": 1795860000000,
       "tag": "0046_geo_agent_guidance",
       "breakpoints": true
+    },
+    {
+      "idx": 47,
+      "version": "6",
+      "when": 1796126400000,
+      "tag": "0047_interface_knowledge",
+      "breakpoints": true
     }
   ]
 }

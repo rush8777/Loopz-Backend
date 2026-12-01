@@ -1,3 +1,4 @@
+import { registerInterfaceKnowledge } from "./routes/interface-knowledge.js";
 import { registerAgentSkills } from "./routes/agent-skills.js";
 import { registerGeoAgentRoutes } from "./routes/geo-agent.js";
 import { registerKnowledgeRoutes } from "./routes/knowledge.js";
@@ -97,6 +98,7 @@ export async function buildApp(db: Db, options: { verifyGoogleCredential?: Verif
   let stopKnowledgeWorker: (() => Promise<void>) | undefined;
   const knowledgeEmbedder = options.knowledgeEmbedder === undefined ? createKnowledgeEmbedder() : options.knowledgeEmbedder;
   registerKnowledgeRoutes(app, db, knowledgeEmbedder);
+  registerInterfaceKnowledge(app, db, aiProvider);
   registerGeoAgentRoutes(app, db, aiProvider, knowledgeEmbedder);
   if (env.KNOWLEDGE_WORKER_ENABLED) {
     app.addHook("onReady", async () => {
