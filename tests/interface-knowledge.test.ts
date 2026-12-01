@@ -96,3 +96,87 @@ describe("approved interface registry", () => {
     expect(supportsClaim("The project was archived.", current.evidence.filter(item => item.kind === "observation"))).toBe(false);
   });
 });
+
+describe("visitor screen access", () => {
+  it("binds each observation to a consent, approved revision, route and single turn without persisting snapshots", async () => {
+    const ctx = await setup();
+    try {
+      const element = { ...button, id: randomUUID(), readable: true, role: "combobox", label: "Project filter", description: "Changes which projects the list shows." };
+      const registration = await ctx.app.inject({ method: "POST", url: ctx.base, headers: ctx.headers,
+        payload: { name: "Projects", url: origin + "/projects/example", route: "/projects/:projectId", mode: "live" } });
+      expect(registration.statusCode).toBe(201);
+      const pageUrl = `${ctx.base}/${registration.json().page.id}`;
+      const draft = (await ctx.app.inject({ url: pageUrl, headers: ctx.headers })).json().page.draft;
+      expect((await ctx.app.inject({ method: "PATCH", url: pageUrl, headers: ctx.headers,
+        payload: { version: 1, draft: { ...draft, liveEnabled: true, elements: [element] } } })).statusCode).toBe(200);
+      const published = await ctx.app.inject({ method: "POST", url: pageUrl + "/approve", headers: ctx.headers, payload: { version: 2 } });
+      expect(published.statusCode).toBe(200);
+      const revision = published.json().page.revision;
+      const experiences = `/orgs/${ctx.owner.org.id}/sites/${ctx.site.id}/experiences`;
+      const created = await ctx.app.inject({ method: "POST", url: experiences, headers: ctx.headers, payload: { kind: "widget", widgetType: "geo_agent", name: "Test Geo", builderMode: "geo_agent" } });
+      expect(created.statusCode, created.body).toBe(201);
+      const widget = created.json();
+      const publishedWidget = await ctx.app.inject({ method: "POST", url: `${experiences}/${widget.id}/publish`, headers: ctx.headers,
+        payload: { draftVersionId: widget.draftVersion.id, revision: widget.draftVersion.revision } });
+      expect(publishedWidget.statusCode, publishedWidget.body).toBe(200);
+      const publicApi = `/public/sites/${ctx.site.siteId}/geo-agent/${widget.id}`;
+      const dynamic = origin + "/projects/example-record";
+      const query = (url: string) => "?url=" + encodeURIComponent(url);
+      const session = await ctx.app.inject({ method: "POST", url: publicApi + "/session", headers: { origin }, payload: { url: dynamic } });
+      expect(session.statusCode, session.body).toBe(200);
+      expect(session.json().screen).toEqual({ page: "/projects/:projectId", revision });
+      expect(session.body).not.toContain("example-record");
+      const visitor = { origin, authorization: `Bearer ${session.json().token}` };
+      const call = (method: "POST" | "GET" | "DELETE", path: string, payload?: object, url = dynamic) =>
+        ctx.app.inject({ method, url: publicApi + path + query(url), headers: visitor, payload });
+      const conversation = (await call("POST", "/conversations")).json().conversationId;
+      const path = "/conversations/" + conversation;
+      const cap = path + "/screen-access";
+      const getTicket = (consent: string, requestId: string) => call("POST", cap + "/ticket", { consent, requestId }, origin + "/projects/item");
+      const ask = async (requestId: string, screen?: object, url = dynamic) => {
+        const result = await call("POST", path + "/messages", { question: "Is the project filter open?", requestId, ...(screen && { screen }) }, url);
+        expect(result.statusCode, result.body).toBe(200);
+        return JSON.parse(result.body.trim().split("\n").at(-1)!).result.message as string;
+      };
+      expect((await getTicket(randomUUID(), randomUUID())).statusCode).toBe(403);
+      expect(await ask(randomUUID())).toContain("can’t verify its current state");
+      expect((await call("POST", cap, { revision }, origin + "/unregistered")).statusCode).toBe(403);
+      const granted = await call("POST", cap, { revision }, origin + "/projects/item");
+      expect(granted.statusCode, granted.body).toBe(200);
+      const consent = granted.json().consent;
+      const requestId = randomUUID();
+      const ticketResponse = await getTicket(consent, requestId);
+      expect(ticketResponse.statusCode, ticketResponse.body).toBe(200);
+      const { ticket, policy } = ticketResponse.json();
+      expect(policy).toMatchObject({ page: "/projects/:projectId", mode: "live", elements: [{ id: element.id, label: element.label }] });
+      const snapshot = { schemaVersion: 1, page: policy.page, revision, ticket, capturedAt: Date.now(), elements: [{ id: element.id, expanded: true }] };
+      expect(await ask(randomUUID(), snapshot)).toContain("can’t verify its current state");
+      expect(await ask(requestId, snapshot)).toBe("“Project filter” appears open.");
+      expect(await ask(randomUUID(), snapshot)).toContain("can’t verify its current state");
+      expect(ctx.generate).not.toHaveBeenCalled();
+
+      const forgedRequest = randomUUID();
+      const forged = (await getTicket(consent, forgedRequest)).json();
+      expect(await ask(forgedRequest, { ...snapshot, ticket: forged.ticket, elements: [{ id: randomUUID(), expanded: true }] })).toContain("can’t verify");
+      const rawRequest = randomUUID();
+      const raw = (await getTicket(consent, rawRequest)).json();
+      expect(await ask(rawRequest, { ...snapshot, ticket: raw.ticket, elements: [{ id: element.id, value: "private fixture" }] })).toContain("can’t verify");
+
+      const staleRequest = randomUUID();
+      const stale = (await getTicket(consent, staleRequest)).json();
+      expect(await ask(staleRequest, { ...snapshot, ticket: stale.ticket, capturedAt: Date.now() - 60_000 })).toContain("can’t verify");
+      expect((await call("DELETE", cap, { consent }, origin + "/projects/item")).statusCode).toBe(204);
+      expect((await getTicket(consent, randomUUID())).statusCode).toBe(403);
+      const beforeWithdrawal = (await call("POST", cap, { revision }, origin + "/projects/item")).json().consent;
+      const withdrawnRequest = randomUUID();
+      const withdrawnTicket = (await getTicket(beforeWithdrawal, withdrawnRequest)).json();
+      const disabled = await ctx.app.inject({ method: "PATCH", url: pageUrl, headers: ctx.headers, payload: { version: 3, enabled: false } });
+      expect(disabled.statusCode).toBe(200);
+      expect(await ask(withdrawnRequest, { ...snapshot, ticket: withdrawnTicket.ticket })).not.toContain("appears open");
+      expect((await getTicket(beforeWithdrawal, randomUUID())).statusCode).toBe(403);
+      const stored = await ctx.db.query.geoAgentTurns.findMany();
+      const serialized = JSON.stringify(stored);
+      for (const forbidden of ["private fixture", "example-record", ticket, element.id]) expect(serialized).not.toContain(forbidden);
+    } finally { await ctx.app.close(); ctx.cleanup(); }
+  });
+});

@@ -1,3 +1,4 @@
+import { consumeScreen, readPolicy, SCREEN_CONSENT_MS, SCREEN_TICKET_MS } from "../lib/interfaceKnowledge/screen.js";
 import { currentInterfacePage } from "../lib/interfaceKnowledge/registry.js";
 import { acceptGuidance, guidanceAction, guidanceClaim, guidanceEvent, liveGuidanceStates, recommendationDurationMs } from "../lib/geoAgent/guidanceContract.js";
 import { createGuidance, entryDecision, guidanceDelivery, guidanceStatus, guideForRuntime, latestGuidance, resolveGuidanceGuide, sessionLive, sessionScope } from "../lib/geoAgent/guidance.js";
@@ -87,6 +88,58 @@ export function registerGeoAgentRoutes(
       if (!await visitorIsEligible(connection, agent, claims.identity)) throw new GeoError(403, "geo_agent_ineligible");
       return { agent, claims };
     }
+    function approvedPage(connection: DbExecutor, runtime: Runtime, url: string) {
+      return currentInterfacePage(connection, { orgId: runtime.agent.site.orgId, siteId: runtime.agent.site.id },
+        new URL(url).pathname, !!runtime.claims.identity);
+    }
+    async function availableScreen(runtime: Runtime, url: string) {
+      const page = await approvedPage(db, runtime, url);
+      return page?.active.liveEnabled ? { page: page.route, revision: page.revision } : undefined;
+    }
+    const screenPath = "/conversations/:conversationId/screen-access";
+    routes.post(screenPath, { config: { rateLimit: { max: 15, timeWindow: "1 minute" } } }, async request => {
+      const { conversationId } = request.params as PublicParams;
+      const { url } = z.object({ url: pageSchema }).parse(request.query);
+      const input = z.object({ revision: z.uuid() }).strict().parse(request.body);
+      return runEntitlementTransaction(db, async tx => {
+        const runtime = await authorize(request, false, tx);
+        const conversation = await loadConversation(tx, runtime, conversationId!);
+        const page = !conversation.guidanceRevokedAt && await approvedPage(tx, runtime, url);
+        if (!page || !page.active.liveEnabled || page.revision !== input.revision) throw new GeoError(403, "screen_unavailable");
+        const consent = randomUUID();
+        const expiresAt = Math.min(Date.now() + SCREEN_CONSENT_MS, runtime.claims.exp * 1000, conversation.expiresAt.getTime());
+        await tx.update(conversations).set({ screenAccess: { consent, pageId: page.id, revision: page.revision, expiresAt } })
+          .where(eq(conversations.id, conversation.id));
+        return { consent, expiresAt };
+      });
+    });
+    routes.delete(screenPath, async (request, reply) => {
+      const runtime = await authorize(request);
+      const { conversationId } = request.params as PublicParams;
+      const { consent } = z.object({ consent: z.uuid() }).strict().parse(request.body);
+      await db.update(conversations).set({ screenAccess: null }).where(and(
+        conversationScope(runtime, conversationId!), sql`json_extract(${conversations.screenAccess}, '$.consent') = ${consent}`,
+      ));
+      return reply.code(204).send();
+    });
+    routes.post(screenPath + "/ticket", { config: { rateLimit: { max: 24, timeWindow: "1 minute" } } }, async request => {
+      const { conversationId } = request.params as PublicParams;
+      const { url } = z.object({ url: pageSchema }).parse(request.query);
+      const input = z.object({ consent: z.uuid(), requestId: requestIdSchema }).strict().parse(request.body);
+      return runEntitlementTransaction(db, async tx => {
+        const runtime = await authorize(request, false, tx);
+        const conversation = await loadConversation(tx, runtime, conversationId!);
+        const page = !conversation.guidanceRevokedAt && await approvedPage(tx, runtime, url);
+        const access = conversation.screenAccess;
+        if (!page || !page.active.liveEnabled || !access || access.consent !== input.consent || access.expiresAt <= Date.now()
+          || access.pageId !== page.id || access.revision !== page.revision) throw new GeoError(403, "screen_unavailable");
+        const ticket = randomUUID();
+        await tx.update(conversations).set({ screenAccess: { ...access, ticket, requestId: input.requestId, ticketExpiresAt: Date.now() + SCREEN_TICKET_MS } })
+          .where(eq(conversations.id, conversation.id));
+        return { ticket, policy: readPolicy(page) };
+      });
+    });
+
     async function activeGuidance(request: FastifyRequest, instanceId: string, connection: DbExecutor) {
       const runtime = await authorize(request, true, connection);
       const { conversationId, guidanceId } = request.params as PublicParams;
@@ -115,7 +168,9 @@ export function registerGeoAgentRoutes(
       const identity = identityToken && key ? verifyCustomerIdentity(identityToken, key, agent.site.publicId) : null;
       if (identityToken && !identity) throw new GeoError(401, "invalid_visitor_identity");
       if (!await visitorIsEligible(db, agent, identity ?? undefined)) throw new GeoError(403, "geo_agent_ineligible");
-      return { token: issueVisitorToken(agent, identity ?? undefined), versionId: agent.version.id, verified: Boolean(identity) };
+      const screen = await currentInterfacePage(db, { orgId: agent.site.orgId, siteId: agent.site.id }, new URL(url).pathname, !!identity);
+      return { token: issueVisitorToken(agent, identity ?? undefined), versionId: agent.version.id, verified: Boolean(identity),
+        ...(screen?.active.liveEnabled && { screen: { page: screen.route, revision: screen.revision } }) };
     });
 
     routes.post("/conversations", { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }, async (request, reply) => {
@@ -126,7 +181,7 @@ export function registerGeoAgentRoutes(
         versionId: runtime.agent.version.id, owner: runtime.claims.sub, createdAt: now, updatedAt: now, expiresAt: expiresAt(now),
       }).returning({ id: conversations.id });
       await event(runtime, "geo_agent_conversation_started", conversation.id).catch(() => {});
-      return reply.code(201).send({ conversationId: conversation.id });
+      return reply.code(201).send({ conversationId: conversation.id, screen: await availableScreen(runtime, (request.query as { url: string }).url) });
     });
 
     routes.get("/conversations/:conversationId", async request => {
@@ -137,7 +192,7 @@ export function registerGeoAgentRoutes(
       const messages = await db.select({ messageId: turns.id, question: turns.question, answer: turns.answer, feedback: turns.feedback })
         .from(turns).where(and(eq(turns.conversationId, conversation.id), eq(turns.status, "completed"))).orderBy(turns.createdAt).limit(MAX_TURNS);
       const guidance = runtime.agent.definition.geoAgent.guidance?.enabled ? await latestGuidance(db, runtime, conversation.id) : null;
-      return { conversationId: conversation.id, messages, ...(guidance ? { guidance: guidanceStatus(guidance) } : {}) };
+      return { conversationId: conversation.id, messages, screen: !conversation.guidanceRevokedAt ? await availableScreen(runtime, (request.query as { url: string }).url) : undefined, ...(guidance ? { guidance: guidanceStatus(guidance) } : {}) };
     });
 
     routes.delete("/conversations/:conversationId", async (request, reply) => {
@@ -187,7 +242,7 @@ export function registerGeoAgentRoutes(
         const conversation = await loadConversation(tx, runtime, conversationId!);
         const now = new Date();
         if (conversation.guidanceRevokedAt) return;
-        await tx.update(conversations).set({ guidanceRevokedAt: now }).where(eq(conversations.id, conversation.id));
+        await tx.update(conversations).set({ guidanceRevokedAt: now, screenAccess: null }).where(eq(conversations.id, conversation.id));
         await tx.update(turns).set({ skillDiagnostics: null }).where(eq(turns.conversationId, conversation.id));
         await tx.update(turns).set({ status: "cancelled", updatedAt: now }).where(and(
           eq(turns.conversationId, conversation.id), eq(turns.status, "running"),
@@ -262,17 +317,18 @@ export function registerGeoAgentRoutes(
       });
     });
 
-    routes.post("/conversations/:conversationId/messages", { config: { rateLimit: { max: 24, timeWindow: "1 minute" } } }, async (request, reply) => {
+    routes.post("/conversations/:conversationId/messages", { bodyLimit: 12_000, config: { rateLimit: { max: 24, timeWindow: "1 minute" } } }, async (request, reply) => {
       const runtime = await authorize(request);
       const { conversationId } = request.params as PublicParams;
-      const { question, requestId } = z.object({ question: questionSchema, requestId: requestIdSchema }).strict().parse(request.body);
+      const { question, requestId, screen } = z.object({ question: questionSchema, requestId: requestIdSchema, screen: z.unknown().optional() }).strict().parse(request.body);
+      const browserUrl = (request.query as { url: string }).url;
       const { agent } = runtime;
       const now = new Date();
       const usageDay = day(now);
-      const { turn, revoked } = await runEntitlementTransaction(db, async tx => {
-        const [conversation] = await tx.select({ id: conversations.id, revokedAt: conversations.guidanceRevokedAt })
+      const { turn, revoked, observed } = await runEntitlementTransaction(db, async tx => {
+        const [conversation] = await tx.select({ id: conversations.id, guidanceRevokedAt: conversations.guidanceRevokedAt, screenAccess: conversations.screenAccess })
           .from(conversations).where(conversationScope(runtime, conversationId!, now));
-        const revoked = !!conversation?.revokedAt;
+        const revoked = !!conversation?.guidanceRevokedAt;
         if (!conversation || revoked && runtime.claims.identity) throw new GeoError(404, "conversation_not_found");
         await tx.update(turns).set({ status: "failed", updatedAt: now }).where(and(
           eq(turns.conversationId, conversation.id), eq(turns.status, "running"),
@@ -280,7 +336,7 @@ export function registerGeoAgentRoutes(
         ));
         const [previous] = await tx.select().from(turns).where(and(eq(turns.conversationId, conversation.id), eq(turns.requestId, requestId)));
         if (previous?.question !== undefined && previous.question !== question) throw new GeoError(409, "request_id_conflict");
-        if (previous?.status === "completed") return { turn: previous, revoked };
+        if (previous?.status === "completed") return { turn: previous, revoked, observed: undefined };
         const [running] = await tx.select({ id: turns.id }).from(turns).where(and(eq(turns.conversationId, conversation.id), eq(turns.status, "running")));
         if (running) throw new GeoError(409, "response_in_progress");
         const [{ total }] = await tx.select({ total: count() }).from(turns).where(eq(turns.conversationId, conversation.id));
@@ -291,17 +347,20 @@ export function registerGeoAgentRoutes(
             setWhere: lte(usage.tokens, env.GEO_AGENT_DAILY_TOKEN_LIMIT - RESERVATION),
           }).returning({ tokens: usage.tokens });
         if (!available) throw new GeoError(429, "geo_agent_daily_limit");
+        const page = !revoked && screen && conversation.screenAccess ? await approvedPage(tx, runtime, browserUrl) : null;
+        const data = page ? await consumeScreen(tx, conversation, screen, page, requestId, now.getTime()) : undefined;
+        const observed = page && data ? { revision: page.revision, data } : undefined;
         await tx.update(conversations).set({ updatedAt: now, expiresAt: expiresAt(now) }).where(eq(conversations.id, conversation.id));
         if (previous) {
           const [retry] = await tx.update(turns).set({ status: "running", attempt: previous.attempt + 1, reservedTokens: RESERVATION, updatedAt: now })
             .where(eq(turns.id, previous.id)).returning();
-          return { turn: retry, revoked };
+          return { turn: retry, revoked, observed };
         }
         const [added] = await tx.insert(turns).values({
           conversationId: conversation.id, siteId: agent.site.id, requestId, question, status: "running",
           reservedTokens: RESERVATION, createdAt: now, updatedAt: now,
         }).returning();
-        return { turn: added, revoked };
+        return { turn: added, revoked, observed };
       });
 
       reply.header("X-Accel-Buffering", "no");
@@ -346,9 +405,10 @@ export function registerGeoAgentRoutes(
             step: stepIndex + 1, instruction,
             total: currentGuide.definition.steps.length, state: workflow.state === "waiting" ? "waiting" as const : "in_progress" as const,
           } : undefined;
-          const pathname = new URL((request.query as { url: string }).url).pathname;
-          const interfacePage = !revoked && await currentInterfacePage(db, { orgId: agent.site.orgId, siteId: agent.site.id }, pathname, !!runtime.claims.identity);
-          const interfaceContext = interfacePage ? { name: interfacePage.name, definition: interfacePage.active } : undefined;
+          const interfacePage = !revoked && await approvedPage(db, runtime, browserUrl);
+          const validObservation = interfacePage && observed && interfacePage.revision === observed.revision ? observed.data : undefined;
+          const interfaceContext = interfacePage ? { name: interfacePage.name, definition: interfacePage.active,
+            observation: validObservation?.elements, structure: validObservation?.structure } : undefined;
           const result = await answerFromKnowledge({
             db, scope: { orgId: agent.site.orgId, siteId: agent.site.id }, config: agent.definition.geoAgent, provider, embedder,
             publicOnly: true, question, history, productContext, interfaceContext, signal,
@@ -495,9 +555,12 @@ export function registerGeoAgentRoutes(
         permitted &&= !!internalId && await matchesExperienceAudience(db, params.siteId, internalId, targeting.audience);
       }
     }
+    const previewPage = permitted && evaluation?.url && origin && new URL(evaluation.url).origin === origin
+      ? await currentInterfacePage(db, params, new URL(evaluation.url).pathname, !!verifiedIdentity) : null;
+    const interfaceContext = previewPage ? { name: previewPage.name, definition: previewPage.active } : undefined;
     const result = await answerFromKnowledge({
       db, scope: params, config: permitted ? config : { ...config, sourceIds: [] }, question, provider, embedder,
-      publicOnly: true, history: evaluation?.priorQuestion ? [{ question: evaluation.priorQuestion, message: "" }] : [],
+      publicOnly: true, interfaceContext, history: evaluation?.priorQuestion ? [{ question: evaluation.priorQuestion, message: "" }] : [],
       skillAccess: { origin, verifiedIdentity, inspect: true, permitted }, signal: AbortSignal.timeout(TIMEOUT), onDelta() {},
     });
     const recommendation = result.diagnostics?.recommendation;

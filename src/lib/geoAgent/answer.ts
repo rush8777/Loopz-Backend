@@ -62,6 +62,8 @@ export async function answerFromKnowledge(options: {
     provider: usage?.provider ?? null, model: usage?.model ?? null,
     diagnostics, retrievalMs,
     reasoning: { flags: [...flags], providerCalls, embeddingCalls: embeddings.usage.calls,
+      interfaceFacts: interfaceResult?.evidence.filter(item => item.kind === "interface").length ?? 0,
+      liveFacts: interfaceResult?.evidence.filter(item => item.kind === "observation").length ?? 0,
       embeddingTokens: embeddings.usage.tokens, inputTokens: usage?.usage.promptTokens ?? 0,
       outputTokens: usage?.usage.completionTokens ?? 0, firstDeltaMs, totalMs: Math.round(performance.now() - started) },
   });
@@ -210,7 +212,8 @@ export async function answerFromKnowledge(options: {
       const text = cleaned || uncited;
       const approved = references.filter((item): item is GeoEvidence => item !== undefined);
       uncited = "";
-      if (!text || !supportsClaim(text, approved)) {
+      const currentStateClaim = options.interfaceContext && /\b(?:currently (?:visible|open|closed|enabled|disabled)|appears (?:open|closed|enabled|disabled)|(?:on|in) (?:your|the current) screen)\b/i.test(text);
+      if (!text || !supportsClaim(text, approved) || currentStateClaim && approved.some(item => item.kind !== "observation")) {
         flags.add("unsupported_claim");
         return;
       }

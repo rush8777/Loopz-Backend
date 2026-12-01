@@ -1,7 +1,7 @@
 import type { GeoEvidence } from "../geoAgent/evidence.js";
 import type { InterfaceDefinition, InterfaceObservation } from "./contracts.js";
 
-export type ApprovedInterface = { name: string; definition: InterfaceDefinition; observation?: InterfaceObservation["elements"] };
+export type ApprovedInterface = { name: string; definition: InterfaceDefinition; observation?: InterfaceObservation["elements"]; structure?: InterfaceObservation["structure"] };
 const ignored = new Set("can i how do does where what is the a an my your please look find use need this that to in on from me for button screen page open now current here why".split(" "));
 function words(text: string) {
   return [...new Set((text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
@@ -44,6 +44,12 @@ export function interfaceEvidence(context: ApprovedInterface, question: string) 
     } else {
       fallback = about;
     }
+  }
+  if (!ranked.length && /\b(?:this|that) (?:button|menu|field|filter|control)\b/i.test(question)) {
+    fallback = "Which control do you mean? Share its label so I can help.";
+  }
+  if (!ranked.length && context.structure?.includes("dialog") && /\b(?:is|what)\b.*\bdialog\b.*\bopen\b/i.test(question)) {
+    direct = "A dialog appears open on the current screen.";
   }
   const immutable = evidence.filter(item => item.kind === "interface");
   // A state question without a fresh matching signal may still use documentation

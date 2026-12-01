@@ -69,9 +69,11 @@ export const scanElements = z.object({
   elements: z.array(interfaceElement.omit({ id: true, readable: true, lastObservedAt: true })).max(MAX_ELEMENTS),
 }).strict();
 
+export const approvedStructure = z.enum(["navigation", "dialog", "menu", "form", "table"]);
 export const observationInput = z.object({
   schemaVersion: z.literal(1), ticket: z.uuid(), revision: z.uuid(), page: interfaceRoute,
   capturedAt: z.number().int().positive(),
+  structure: z.array(approvedStructure).max(5).optional(),
   elements: z.array(z.object({
     id: z.uuid(), enabled: z.boolean().optional(), expanded: z.boolean().optional(), required: z.boolean().optional(),
   }).strict()).max(MAX_OBSERVATIONS),
