@@ -2,11 +2,14 @@ import { randomUUID } from "node:crypto";
 import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { interfacePages as pages } from "../../db/schema.js";
 import { interfaceDefinition, matchInterfaceRoute } from "./contracts.js";
+import { isInterfaceDevUrl, isLoopback, sameInterfaceEnvironment } from "./pageUrl.js";
 export const pageScope = (scope) => and(eq(pages.orgId, scope.orgId), eq(pages.siteId, scope.siteId));
-export async function currentInterfacePage(db, scope, pathname, verified) {
+export async function currentInterfacePage(db, scope, url, verified) {
+    if (isLoopback(url) && !isInterfaceDevUrl(url))
+        return null;
     const available = and(pageScope(scope), eq(pages.enabled, true), eq(pages.archived, false), isNotNull(pages.revision), verified ? undefined : sql `json_extract(${pages.active}, '$.audience') = 'all'`);
-    const rows = await db.select({ id: pages.id, route: pages.route }).from(pages).where(available).limit(100);
-    const matches = rows.filter(page => matchInterfaceRoute(page.route, pathname));
+    const rows = await db.select({ id: pages.id, route: pages.route, launchUrl: pages.launchUrl }).from(pages).where(available).limit(100);
+    const matches = rows.filter(page => sameInterfaceEnvironment(page.launchUrl, url) && matchInterfaceRoute(page.route, url.pathname));
     if (matches.length !== 1)
         return null;
     const page = await db.query.interfacePages.findFirst({ where: and(available, eq(pages.id, matches[0].id)) });

@@ -21,6 +21,7 @@ const envSchema = z.object({
     GEO_SKILL_MAX_CANDIDATES: z.coerce.number().int().min(5).max(100).default(64),
     GEO_SKILL_RELEVANCE_THRESHOLD: z.coerce.number().min(0.5).max(0.95).default(0.57),
     KNOWLEDGE_WORKER_ENABLED: z.string().trim().toLowerCase().default("false").transform(value => value === "true"),
+    INTERFACE_DEV_ORIGIN: z.string().trim().optional(),
     KNOWLEDGE_FILE_MAX_BYTES: z.coerce.number().int().positive().max(5_000_000).default(3_000_000),
     KNOWLEDGE_EMBEDDING_MODEL: z.enum(["text-embedding-3-small", "text-embedding-3-large"]).default("text-embedding-3-small"),
     KNOWLEDGE_EMBEDDING_DIMENSIONS: z.coerce.number().int().min(64).max(1536).default(512),

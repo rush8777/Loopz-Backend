@@ -24,13 +24,15 @@ Jimo’s dashboard provides a functional reference for placing the interface reg
 | Agent → Knowledge → Interface (`/knowledge/interface`) | Search, register, open, and rescan pages |
 | `/knowledge/interface/:pageId` | Review controls, associate existing skills, and edit page policy |
 
-1. Register a page with a name, same-origin application URL, and approved path or pattern such as `/projects/:projectId`. The scan URL must be a safe representative page such as `/projects/example`. The registry rejects overlapping rules and launch URLs with query strings or fragments.
+1. Choose a tagged page to prefill its name, application URL, and approved route. The picker uses a valid exact tag path or a matching path recorded by the SDK. You can edit these fields or enter them manually. The scan URL must be a safe same-origin sample such as `/projects/example`, and the route can be a pattern such as `/projects/:projectId`. The registry rejects overlapping rules and launch URLs with query strings or fragments.
 2. Prepare a rescan and open **Edit on site**. **Scan** lists local candidates without reading their unreviewed labels into metadata. **Interact** lets you open menus and dialogs in the host app. Use **Select element** to select a control without activating it.
 3. Enter a reviewed static label that matches the visible control. **Save draft** sends the approved text and structural metadata. A rescan preserves IDs and descriptions when the reviewed role and identity match. It records new, missing, changed, and unchanged counts. Ambiguous matches are skipped. Material changes need review.
 4. Back in Knowledge, reload the page. Inspect element role, category, description, readability, last observed time, and optional selectors. Advanced selectors accept only reviewed exact `data-testid`, `data-qa`, and `data-movcues-target` attributes. Unambiguous approved labels can resolve without a selector. Names and descriptions are editable, and suggestions can be requested in batches of up to eight reviewed controls.
 5. **Save draft** persists the curation. **Approve revision** makes it available to Geo. The existing approved snapshot remains active during a rescan. Changing readability to excluded, disabling live access, tightening the audience, archiving, and disabling take effect on save. The page can be restored from archive or removed.
 
 The **Skills** tab associates existing guide-backed skills as registry metadata. Widget selection, visitor eligibility, publication checks, and explicit navigation consent still govern whether an interaction can start. Pages show a rescan suggestion after 30 days by default. The period is editable, and age alone does not change permissions.
+
+For local development, set the connected site's domain to the full loopback origin (for example, `http://127.0.0.1:8080`). Set `INTERFACE_DEV_ORIGIN` to that same origin in the backend's local `.env` and restart the API. This also allows static `.html` and `.htm` routes on that origin. Remove the setting and restart to disable local registration and scanning. Production ignores the setting.
 
 ## Consent and evidence
 
@@ -62,6 +64,7 @@ Live messages carry only an approved path pattern, version, timestamp, single-us
 | API | Effect |
 | --- | --- |
 | Admin `/orgs/:orgId/sites/:siteId/knowledge/interface/pages` | Lists or registers pages |
+| Admin `/orgs/:orgId/sites/:siteId/knowledge/interface/tagged-pages` | Lists the site's tagged pages and their valid sample URLs |
 | Admin `…/pages/:pageId` | Loads, edits, archives, disables, or deletes a page |
 | Admin `…/pages/:pageId/{approve,scan,enrich}` | Approves a draft, creates a one-time editor launch, or requests bounded suggestions |
 | On-site `/public/interface-editor/{exchange,draft}` | Trades the origin-bound token for short-lived draft access and saves reviewed metadata |

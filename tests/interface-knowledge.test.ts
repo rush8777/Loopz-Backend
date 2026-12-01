@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import { createTestApp, signup } from "./helpers.js";
+import { env } from "../src/config.js";
+import { pageDefinitions, sessionEvents, sites } from "../src/db/schema.js";
 import { matchInterfaceRoute, observationInput } from "../src/lib/interfaceKnowledge/contracts.js";
 import { currentInterfacePage } from "../src/lib/interfaceKnowledge/registry.js";
 import { interfaceEvidence } from "../src/lib/interfaceKnowledge/reasoning.js";
@@ -21,9 +24,68 @@ async function setup() {
 }
 
 describe("approved interface registry", () => {
+  it("fills a tagged HTML page and enables its scan only on the configured development origin", async () => {
+    const ctx = await setup();
+    const localOrigin = "http://127.0.0.1:8080";
+    const route = "/examples/plain-html/dashboard.html";
+    const config = { NODE_ENV: env.NODE_ENV, INTERFACE_DEV_ORIGIN: env.INTERFACE_DEV_ORIGIN };
+    try {
+      await ctx.db.update(sites).set({ domain: localOrigin }).where(eq(sites.id, ctx.site.id));
+      await ctx.db.insert(pageDefinitions).values({
+        siteId: ctx.site.id, name: "Dashboard", rules: [{ id: "dashboard", kind: "include", operator: "equals", value: route }],
+      });
+      const suggestions = async () => {
+        const response = await ctx.app.inject({ url: ctx.base.replace(/\/pages$/, "/tagged-pages"), headers: ctx.headers });
+        expect(response.statusCode, response.body).toBe(200);
+        return response.json().pages;
+      };
+      const create = (url = localOrigin + route) => ctx.app.inject({
+        method: "POST", url: ctx.base, headers: ctx.headers, payload: { name: "Dashboard", url, route },
+      });
+      env.NODE_ENV = "development";
+      env.INTERFACE_DEV_ORIGIN = undefined;
+      expect((await suggestions())[0].sample).toBeNull();
+      expect((await create()).statusCode).toBe(400);
+      env.INTERFACE_DEV_ORIGIN = localOrigin;
+      const [{ sample }] = await suggestions();
+      expect(sample).toEqual({ url: localOrigin + route, route });
+      expect((await create("http://localhost:8080" + route)).statusCode).toBe(400);
+      const created = await create(sample.url);
+      expect(created.statusCode, created.body).toBe(201);
+      const scan = () => ctx.app.inject({ method: "POST", url: `${ctx.base}/${created.json().page.id}/scan`, headers: ctx.headers });
+      const launch = new URL((await scan()).json().launchUrl);
+      expect(launch.pathname).toBe(route);
+      const exchange = () => ctx.app.inject({ method: "POST", url: "/public/interface-editor/exchange",
+        headers: { origin: localOrigin }, payload: { token: launch.searchParams.get("movcues_editor_token") } });
+      env.NODE_ENV = "production";
+      expect((await suggestions())[0].sample).toBeNull();
+      expect((await create()).statusCode).toBe(400);
+      expect((await scan()).statusCode).toBe(400);
+      expect((await exchange()).statusCode).toBe(404);
+      env.NODE_ENV = "development";
+      expect((await exchange()).json().route).toBe(route);
+    } finally {
+      Object.assign(env, config);
+      await ctx.app.close();
+      ctx.cleanup();
+    }
+  });
+
   it("scopes scanner exchange, curates a draft and atomically withdraws approval", async () => {
     const ctx = await setup();
     try {
+      await ctx.db.insert(pageDefinitions).values({ siteId: ctx.site.id, name: "Projects", rules: [
+        { id: "projects", kind: "include", operator: "starts_with", value: "/projects/" },
+        { id: "archived", kind: "exclude", operator: "equals", value: "/projects/archived" },
+      ] });
+      await ctx.db.insert(sessionEvents).values([
+        { origin, pagePath: "/projects/example" },
+        { origin, pagePath: "/projects/archived" },
+        { origin: "https://other.test", pagePath: "/projects/staging" },
+      ].map(page => ({ ...page, siteId: ctx.site.id, sessionId: "session", type: "page_view", timestamp: new Date() })));
+      const tagged = await ctx.app.inject({ url: ctx.base.replace(/\/pages$/, "/tagged-pages"), headers: ctx.headers });
+      expect(tagged.json().pages).toMatchObject([{ name: "Projects",
+        sample: { url: origin + "/projects/example", route: "/projects/example" } }]);
       const create = { name: "Project workspace", url: origin + "/projects/example", route: "/projects/:projectId" };
       const created = await ctx.app.inject({ method: "POST", url: ctx.base, headers: ctx.headers, payload: create });
       expect(created.statusCode, created.body).toBe(201);
@@ -47,7 +109,7 @@ describe("approved interface registry", () => {
       const saved = await save(1, [button]);
       expect(saved.statusCode, saved.body).toBe(200);
       expect(saved.json().differences).toEqual({ unchanged: 0, added: 1, missing: 0, changed: 0 });
-      expect(await currentInterfacePage(ctx.db, ctx.scope, "/projects/customer-id", false)).toBeNull();
+      expect(await currentInterfacePage(ctx.db, ctx.scope, new URL(origin + "/projects/customer-id"), false)).toBeNull();
       const load = async () => (await ctx.app.inject({ url, headers: ctx.headers })).json().page;
       const details = await load();
       const id = details.draft.elements[0].id;
@@ -58,7 +120,7 @@ describe("approved interface registry", () => {
       expect((await ctx.app.inject({ method: "POST", url: url + "/approve", headers: ctx.headers, payload: { version: 2 } })).statusCode).toBe(409);
       const approved = await ctx.app.inject({ method: "POST", url: url + "/approve", headers: ctx.headers, payload: { version: 3 } });
       expect(approved.statusCode, approved.body).toBe(200);
-      const current = await currentInterfacePage(ctx.db, ctx.scope, "/projects/customer-id", false);
+      const current = await currentInterfacePage(ctx.db, ctx.scope, new URL(origin + "/projects/customer-id"), false);
       expect(current?.active.elements[0]).toMatchObject({ id, readable: true });
       const about = interfaceEvidence({ definition: current!.active, name: current!.name }, "Where can I create a project?");
       expect(about.fallback).toContain("Opens the project creation form.");

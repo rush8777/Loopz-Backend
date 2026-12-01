@@ -83,7 +83,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
             return { agent, claims };
         }
         function approvedPage(connection, runtime, url) {
-            return currentInterfacePage(connection, { orgId: runtime.agent.site.orgId, siteId: runtime.agent.site.id }, new URL(url).pathname, !!runtime.claims.identity);
+            return currentInterfacePage(connection, { orgId: runtime.agent.site.orgId, siteId: runtime.agent.site.id }, new URL(url), !!runtime.claims.identity);
         }
         async function availableScreen(runtime, url) {
             const page = await approvedPage(db, runtime, url);
@@ -160,7 +160,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 throw new GeoError(401, "invalid_visitor_identity");
             if (!await visitorIsEligible(db, agent, identity ?? undefined))
                 throw new GeoError(403, "geo_agent_ineligible");
-            const screen = await currentInterfacePage(db, { orgId: agent.site.orgId, siteId: agent.site.id }, new URL(url).pathname, !!identity);
+            const screen = await currentInterfacePage(db, { orgId: agent.site.orgId, siteId: agent.site.id }, new URL(url), !!identity);
             return { token: issueVisitorToken(agent, identity ?? undefined), versionId: agent.version.id, verified: Boolean(identity),
                 ...(screen?.active.liveEnabled && { screen: { page: screen.route, revision: screen.revision } }) };
         });
@@ -563,7 +563,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
             }
         }
         const previewPage = permitted && evaluation?.url && origin && new URL(evaluation.url).origin === origin
-            ? await currentInterfacePage(db, params, new URL(evaluation.url).pathname, !!verifiedIdentity) : null;
+            ? await currentInterfacePage(db, params, new URL(evaluation.url), !!verifiedIdentity) : null;
         const interfaceContext = previewPage ? { name: previewPage.name, definition: previewPage.active } : undefined;
         const result = await answerFromKnowledge({
             db, scope: params, config: permitted ? config : { ...config, sourceIds: [] }, question, provider, embedder,

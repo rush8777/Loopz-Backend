@@ -3,13 +3,16 @@ import type { FastifyInstance } from "fastify";
 import { and, eq, gt, inArray, lt, lte, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Db, DbExecutor } from "../db/client.js";
-import { agentSkills, geoAgentUsage, interfacePages as pages, interfaceScanSessions as sessions, memberships, sites } from "../db/schema.js";
+import { agentSkills, geoAgentUsage, interfacePages as pages, interfaceScanSessions as sessions, memberships, pageDefinitions, sites } from "../db/schema.js";
 import { runEntitlementTransaction } from "../db/transaction.js";
 import { authenticate } from "../middleware/authenticate.js";
 import { requireOrgRole } from "../middleware/requireOrgRole.js";
 import type { AiProvider } from "../lib/ai/providers/types.js";
-import { approvedText, interfaceDefinition, interfaceRoute, matchInterfaceRoute, routeOverlaps, scanElements } from "../lib/interfaceKnowledge/contracts.js";
+import { approvedText, interfaceDefinition, routeOverlaps, scanElements } from "../lib/interfaceKnowledge/contracts.js";
+import { interfaceSiteOrigin, isInterfaceDevUrl, isLoopback, sameInterfaceEnvironment, taggedPageSample, validInterfaceSample } from "../lib/interfaceKnowledge/pageUrl.js";
 import { pageScope, rescan, restrictActive, summarizePage } from "../lib/interfaceKnowledge/registry.js";
+import { loadPagePathStats } from "../lib/pages/pageAggregation.js";
+import type { PageRule } from "../lib/pages/types.js";
 import { env } from "../config.js";
 
 const adminPrefix = "/orgs/:orgId/sites/:siteId/knowledge/interface";
@@ -19,7 +22,7 @@ const tokenSchema = z.string().regex(/^(?:isc_)?[a-zA-Z0-9_-]{43}$/);
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 const version = z.number().int().positive();
 const createInput = z.object({
-  name: approvedText(100), url: z.url().max(500), route: interfaceRoute,
+  name: approvedText(100), url: z.url().max(500), route: z.string().max(180),
   description: approvedText(360, 0).default(""), mode: z.enum(["curated", "live"]).default("curated"),
 }).strict();
 const editInput = z.object({ version, draft: interfaceDefinition.optional(), name: approvedText(100).optional(),
@@ -43,24 +46,44 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
     routes.setErrorHandler(errors);
     const load = (params: Params, tx: DbExecutor = db) => tx.query.interfacePages.findFirst({ where: and(pageScope(params), eq(pages.id, params.pageId!)) });
 
+    routes.get("/tagged-pages", async request => {
+      const { siteId, orgId } = request.params as Params;
+      const site = await db.query.sites.findFirst({ where: and(eq(sites.id, siteId), eq(sites.orgId, orgId)) });
+      const origin = interfaceSiteOrigin(site?.domain ?? null);
+      const tagged = await db.select({ id: pageDefinitions.id, name: pageDefinitions.name, rules: pageDefinitions.rules })
+        .from(pageDefinitions).where(eq(pageDefinitions.siteId, siteId)).orderBy(pageDefinitions.name);
+      const options = tagged.map(({ id, name, rules: rawRules }) => {
+        const rules = rawRules as PageRule[];
+        return { id, name, rules, sample: origin ? taggedPageSample(origin, rules, []) : null };
+      });
+      let observedPaths: string[] = [];
+      if (origin && options.some(option => !option.sample)) {
+        // A site ID can receive traffic from multiple origins. Only the connected
+        // origin can provide a representative URL for this picker.
+        observedPaths = (await loadPagePathStats(db, siteId, { origin }))
+          .sort((a, b) => b.views - a.views || b.lastSeenAt.getTime() - a.lastSeenAt.getTime())
+          .map(({ pagePath }) => pagePath);
+      }
+      return { pages: options.map(({ id, name, rules, sample }) => ({
+        id, name, sample: sample ?? (origin && observedPaths.length ? taggedPageSample(origin, rules, observedPaths) : null),
+      })) };
+    });
     routes.get("/pages", async request => ({ pages: (await db.select().from(pages).where(pageScope(request.params as Params)).limit(100)).map(summarizePage) }));
     routes.post("/pages", async (request, reply) => {
       const params = request.params as Params;
       const input = createInput.parse(request.body);
       const site = await db.query.sites.findFirst({ where: and(eq(sites.id, params.siteId), eq(sites.orgId, params.orgId)) });
-      const url = new URL(input.url);
-      const origin = site?.domain && new URL(/^https?:\/\//i.test(site.domain) ? site.domain : `https://${site.domain}`).origin;
-      const sample = url.pathname.replace(/\/$/, "") || "/";
-      if (!origin || url.origin !== origin || url.username || url.password || url.search || url.hash
-        || sample.includes(":") || !interfaceRoute.safeParse(sample).success || !matchInterfaceRoute(input.route, sample)) {
+      const sample = validInterfaceSample(input.url, interfaceSiteOrigin(site?.domain ?? null), input.route);
+      if (!sample) {
         return reply.code(400).send({ error: "invalid_interface_page_url" });
       }
+      const target = new URL(sample.url);
       const created = await runEntitlementTransaction(db, async tx => {
-        const rows = await tx.select({ route: pages.route }).from(pages).where(pageScope(params)).limit(100);
-        if (rows.length >= 100 || rows.some(page => routeOverlaps(page.route, input.route))) return null;
+        const rows = await tx.select({ route: pages.route, launchUrl: pages.launchUrl }).from(pages).where(pageScope(params)).limit(100);
+        if (rows.length >= 100 || rows.some(page => sameInterfaceEnvironment(page.launchUrl, target) && routeOverlaps(page.route, input.route))) return null;
         const [page] = await tx.insert(pages).values({
           id: randomUUID(), orgId: params.orgId, siteId: params.siteId, name: input.name, route: input.route,
-          launchUrl: url.origin + url.pathname, updatedAt: new Date(),
+          launchUrl: sample.url, updatedAt: new Date(),
           draft: { schemaVersion: 1, description: input.description, mode: input.mode, audience: "all", liveEnabled: false, staleDays: 30, skillIds: [], elements: [] },
         }).returning();
         return page;
@@ -111,8 +134,10 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
     routes.post(pagePath + "/scan", { config: { rateLimit: { max: 12, timeWindow: "1 minute" } } }, async (request, reply) => {
       const page = await load(request.params as Params);
       if (!page || page.archived) return reply.code(404).send({ error: "interface_page_not_found" });
-      const token = "isc_" + randomBytes(32).toString("base64url");
       const url = new URL(page.launchUrl);
+      // Saved loopback pages can outlive the opt-in, so check it again before issuing a scan token.
+      if (isLoopback(url) && !isInterfaceDevUrl(url)) return reply.code(400).send({ error: "invalid_interface_page_url" });
+      const token = "isc_" + randomBytes(32).toString("base64url");
       const now = Date.now();
       await db.delete(sessions).where(lt(sessions.expiresAt, new Date(now)));
       await db.insert(sessions).values({ tokenHash: digest(token), pageId: page.id, userId: request.user!.id, origin: url.origin, expiresAt: new Date(now + 600_000) });
@@ -157,7 +182,9 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
     routes.setErrorHandler(errors);
     routes.addHook("onRequest", async (_request, reply) => { reply.header("Cache-Control", "private, no-store"); });
     async function authorized(token: string, origin: string | undefined, exchanged: boolean) {
-      if (!origin) return null;
+      const url = origin && URL.parse(origin);
+      // Recheck the opt-in for both exchange and draft save so older tokens cannot bypass it.
+      if (!url || (isLoopback(url) && !isInterfaceDevUrl(url))) return null;
       const [record] = await db.select({ session: sessions, page: pages }).from(sessions)
         .innerJoin(pages, eq(pages.id, sessions.pageId))
         .innerJoin(memberships, and(eq(memberships.orgId, pages.orgId), eq(memberships.userId, sessions.userId)))

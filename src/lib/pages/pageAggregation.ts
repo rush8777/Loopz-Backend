@@ -25,10 +25,11 @@ export const EMPTY_PAGE_METRICS: PageMetrics = { views: 0, uniqueVisitors: 0, un
  * with a raw view count - the universe of URLs Page rules get matched
  * against. Cheap: one grouped query, no per-Page work yet.
  */
-export async function loadPagePathStats(db: DbExecutor, siteId: string, range: { since?: Date; until?: Date } = {}): Promise<PagePathStats[]> {
+export async function loadPagePathStats(db: DbExecutor, siteId: string, filter: { since?: Date; until?: Date; origin?: string } = {}): Promise<PagePathStats[]> {
   const conditions = [eq(sessionEvents.siteId, siteId), eq(sessionEvents.type, "page_view"), isNotNull(sessionEvents.pagePath)];
-  if (range.since) conditions.push(gte(sessionEvents.timestamp, range.since));
-  if (range.until) conditions.push(lte(sessionEvents.timestamp, range.until));
+  if (filter.since) conditions.push(gte(sessionEvents.timestamp, filter.since));
+  if (filter.until) conditions.push(lte(sessionEvents.timestamp, filter.until));
+  if (filter.origin) conditions.push(eq(sessionEvents.origin, filter.origin));
   const rows = await db
     .select({
       pagePath: sessionEvents.pagePath,

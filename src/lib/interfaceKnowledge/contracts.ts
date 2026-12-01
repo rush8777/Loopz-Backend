@@ -18,8 +18,15 @@ const staticSegment = /^[a-z][a-z-]{0,29}$/i;
 const parameterSegment = /^:[a-z][a-zA-Z]{0,23}$/;
 const sensitiveSegment = /(?:^|-)(?:auth|token|password|otp|secret|credential|session)(?:-|$)/i;
 const segments = (path: string) => path === "/" ? [] : path.slice(1).split("/");
-export const interfaceRoute = z.string().max(180).refine(path => path === "/" || path.startsWith("/") && segments(path).every(segment =>
-  (staticSegment.test(segment) || parameterSegment.test(segment)) && !sensitiveSegment.test(segment.replace(/^:/, ""))));
+const staticOrParameterRoute = (path: string) => path.startsWith("/") && segments(path).every(segment =>
+  (staticSegment.test(segment) || parameterSegment.test(segment)) && !sensitiveSegment.test(segment.replace(/^:/, "")));
+export const interfaceRoute = z.string().max(180).refine(staticOrParameterRoute);
+// Only opt-in loopback callers may use this schema. Validate the filename stem
+// with the existing segment rules while keeping the extension in the saved route.
+export const devInterfaceRoute = z.string().max(180).refine(path => {
+  const file = /\/([a-z][a-z-]{0,29})\.html?$/i.exec(path);
+  return staticOrParameterRoute(file ? path.slice(0, file.index + 1) + file[1] : path);
+});
 
 export function matchInterfaceRoute(pattern: string, pathname: string) {
   const actual = pathname.replace(/\/$/, "") || "/";

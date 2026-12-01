@@ -1,17 +1,22 @@
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { geoAgentConversations as conversations } from "../../db/schema.js";
-import { MAX_SCREEN_BYTES, observationInput } from "./contracts.js";
+import { devInterfaceRoute, MAX_SCREEN_BYTES, observationInput } from "./contracts.js";
+import { isInterfaceDevUrl } from "./pageUrl.js";
 export const SCREEN_CONSENT_MS = 20 * 60_000;
 export const SCREEN_TICKET_MS = 15_000;
 const reference = (ticket, id) => createHash("sha256").update(JSON.stringify([ticket, id])).digest("hex").slice(0, 32);
+const devObservationInput = observationInput.extend({ page: devInterfaceRoute });
 export async function consumeScreen(db, conversation, raw, page, requestId, now) {
     const access = conversation.screenAccess;
     if (!access || !raw || conversation.guidanceRevokedAt || !page.active.liveEnabled || access.pageId !== page.id
         || access.expiresAt <= now || access.revision !== page.revision || !access.ticket || !access.ticketExpiresAt || access.ticketExpiresAt <= now
         || access.requestId !== requestId || Buffer.byteLength(JSON.stringify(raw), "utf8") > MAX_SCREEN_BYTES)
         return undefined;
-    const parsed = observationInput.safeParse(raw);
+    // Select the schema from the registered launch URL. The visitor's reported
+    // route is untrusted and cannot opt in to the development schema.
+    const input = isInterfaceDevUrl(new URL(page.launchUrl)) ? devObservationInput : observationInput;
+    const parsed = input.safeParse(raw);
     if (!parsed.success)
         return undefined;
     const data = parsed.data;
