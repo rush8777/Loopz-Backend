@@ -1235,6 +1235,30 @@ export const knowledgeSyncJobs = sqliteTable("knowledge_sync_jobs", {
     index("knowledge_sync_jobs_claim_idx").on(table.status, table.runAt, table.leaseUntil),
     index("knowledge_sync_jobs_source_created_idx").on(table.sourceId, table.createdAt),
 ]);
+export const interfacePages = sqliteTable("interface_pages", {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    siteId: text("site_id").notNull().references(() => sites.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    launchUrl: text("launch_url").notNull(),
+    route: text("route").notNull(),
+    draft: text("draft", { mode: "json" }).notNull().$type(),
+    active: text("active", { mode: "json" }).$type(),
+    revision: text("revision"),
+    version: integer("version").notNull().default(1),
+    enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+    archived: integer("archived", { mode: "boolean" }).notNull().default(false),
+    lastScannedAt: integer("last_scanned_at", { mode: "timestamp_ms" }),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+}, table => [uniqueIndex("interface_pages_route").on(table.siteId, table.route)]);
+export const interfaceScanSessions = sqliteTable("interface_scan_sessions", {
+    tokenHash: text("token_hash").primaryKey(),
+    pageId: text("page_id").notNull().references(() => interfacePages.id, { onDelete: "cascade" }),
+    userId: text("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    origin: text("origin").notNull(),
+    expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+    exchanged: integer("exchanged", { mode: "boolean" }).notNull().default(false),
+});
 export const geoAgentConversations = sqliteTable("geo_agent_conversations", {
     id: text("id").primaryKey().$defaultFn(() => cuid("gac")),
     siteId: text("site_id").notNull().references(() => sites.id, { onDelete: "cascade" }),
@@ -1243,6 +1267,7 @@ export const geoAgentConversations = sqliteTable("geo_agent_conversations", {
     owner: text("owner").notNull(),
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
     updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+    screenAccess: text("screen_access", { mode: "json" }).$type(),
     guidanceRevokedAt: integer("guidance_revoked_at", { mode: "timestamp_ms" }),
     expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
 }, table => [
