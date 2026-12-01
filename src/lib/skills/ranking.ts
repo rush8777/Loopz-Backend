@@ -37,14 +37,18 @@ function sameWithTypo(word: string, candidate: string) {
     : word.length > candidate.length ? word.slice(index + 1) === candidate.slice(index) : word.slice(index) === candidate.slice(index + 1);
 }
 
-function normalize(text: string) {
+function normalize(text: string, preferredActions?: ReadonlySet<string>) {
   const result = new Set<string>();
-  text = text.replace(/\bset up\b/gi, "setup").replace(/\bnew\b(?=\s+(?:alerts?|emails?|roles?|settings?)\b)/gi, "");
+  text = text.replace(/\ba copy of\b/gi, "").replace(/\bset up\b/gi, "setup").replace(/\bnew\b(?=\s+(?:alerts?|emails?|roles?|settings?)\b)/gi, "");
   if (/\b(?:bill|charge|invoice)\s+(?:(?:a|the|my|our)\s+)?(?:customer|client)\b/i.test(text)) result.add("create");
-  for (let word of (text.toLowerCase().match(/[a-z\d]+/g) ?? []).slice(0, 90)) {
+  for (let word of (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).slice(0, 90)) {
     if (ignored.has(word)) continue;
     if (word.length > 4 && word.endsWith("s") && !terms[word] && word !== "settings") word = word.slice(0, -1);
-    if (!terms[word] && !equivalents[word] && !known.includes(word)) {
+    if (!result.size && preferredActions && !terms[word] && !equivalents[word] && !preferredActions.has(word)) {
+      const matches = [...preferredActions].filter(action => sameWithTypo(word, action));
+      if (matches.length === 1) word = matches[0];
+    }
+    if (!terms[word] && !equivalents[word] && !known.includes(word) && !preferredActions?.has(word)) {
       const matches = known.filter(candidate => sameWithTypo(word, candidate)).map(candidate => terms[candidate] ?? equivalents[candidate] ?? candidate);
       if (matches.length && new Set(matches).size === 1) word = matches[0];
     }
@@ -69,6 +73,29 @@ export function contextualSkillQuery(question: string, previous?: string) {
     ? previous.slice(0, 1000) : question;
 }
 
+
+function affirmativeRequest(question: string) {
+  const correction = question.match(/\b(?:but|instead[,;:]?|(?:i (?:want|need|would like) to))\s+([^.!?]+)[.!?]*$/i);
+  const negation = /\b(?:do not|don['’]t|does not|doesn['’]t|must not|never|not)\b/i;
+  if (negation.test(question)) {
+    const [, positive] = question.match(/\b(?:rather than|instead of)\b([\s\S]*)$/i) ?? [];
+    if (positive !== undefined) {
+      const before = question.slice(0, question.length - positive.length).replace(/\b(?:rather than|instead of)\b\s*$/i, "");
+      return before.trim() && !negation.test(before) ? before.trim() : undefined;
+    }
+    if (correction?.[1] && !negation.test(correction[1])) {
+      const prior = question.slice(0, correction.index);
+      const referent = prior.match(/\b(?:the|an?|my|our|this|that)\s+([\p{L}\p{N} -]{1,80})[;, .]*$/iu)?.[1]?.trim();
+      return referent ? correction[1].replace(/\b(?:it|them)\b/i, referent) : correction[1];
+    }
+    return undefined;
+  }
+  if (correction?.[1] && /\b(?:instead of|rather than)\b/i.test(correction[1])) {
+    return correction[1].split(/\b(?:instead of|rather than)\b/i)[0].trim();
+  }
+  return question.split(/\b(?:rather than|instead of)\b/i)[0].trim();
+}
+
 export type RankedSkill = {
   id: string; versionId: string; name: string; metadata: SkillMetadata;
   similarity: number | null;
@@ -81,29 +108,60 @@ type SkillRanking = {
 };
 
 export function rankSkills(question: string, candidates: RankedSkill[], max = 5, threshold = 0.57): SkillRanking {
-  const query = normalize(question);
+  const affirmative = affirmativeRequest(question);
+  if (!affirmative) return { ranked: [], decision: { schemaVersion: 1, decision: "insufficient_evidence" } };
+  question = affirmative;
+  const profiles = candidates.map(candidate => ({
+    candidate, name: normalize(candidate.name),
+    intents: candidate.metadata.intentExamples.map(intent => normalize(intent)),
+  }));
+  // Approved imperative names and examples supply task vocabulary for this shortlist.
+  const localActions = new Set(profiles.flatMap(({ name, intents }) => [name, ...intents]
+    .filter(words => words.size >= 2).map(words => [...words][0])));
+  const task = (term: string) => {
+    if (actionNames.has(term) || localActions.has(term)) return term;
+    const matches = [...localActions].filter(action => sameWithTypo(term, action));
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+  const query = normalize(question, localActions);
   const queryTerms = [...query];
-  const actions = queryTerms.filter(term => actionNames.has(term));
-  const objects = queryTerms.filter(term => !actionNames.has(term) && !auxiliary.has(term));
+  // Use the leading term for unfamiliar imperative actions. Known actions also
+  // help with phrases such as “send an invitation”.
+  const first = task(queryTerms[0] ?? "");
+  const sharedTasks = queryTerms.filter(term => actionNames.has(term));
+  const actions = first ? [first] : sharedTasks;
+  const explicitMulti = /\b(?:and|or|then)\s+(?:(?:also|please|to)\s+)?([\p{L}]+)\b/giu;
+  for (const match of question.matchAll(explicitMulti)) {
+    const term = [...normalize(match[1])][0];
+    const action = term && task(term);
+    if (action && !actions.includes(action)) actions.push(action);
+  }
+  const objects = queryTerms.filter(term => !auxiliary.has(term)
+    && !actionNames.has(term) && !actions.includes(term) && !(first && term === queryTerms[0])
+    && !["then", "also", "or"].includes(term));
   const informational = /^\s*(?:what (?:is|are|does|can)|what's|define|why\b|how (?:much|many|long|often)|who (?:is|can|has)|where (?:is|are)|when (?:is|are|does))\b/i.test(question);
   const unsafe = /\b(bulk|mass|every|all)\b/i.test(question) && actions.some(action => action === "delete" || action === "cancel");
   if (informational || unsafe) return { ranked: [], decision: { schemaVersion: 1, decision: informational ? "answer_only" : "insufficient_evidence" } as SkillRecommendation };
 
-  const scored = candidates.flatMap(candidate => {
-    const name = normalize(candidate.name);
+  const scored = profiles.flatMap(({ candidate, name, intents }) => {
     const profile = normalize([candidate.name, candidate.metadata.description, ...candidate.metadata.keywords, ...candidate.metadata.intentExamples].join(" "));
-    const candidateAction = [...name].find(term => actionNames.has(term));
-    if (actions.length && (!candidateAction || !actions.includes(candidateAction))) return [];
+    const candidateAction = [...name].find(term => actionNames.has(term)) ?? [...name][0];
+    const approvedActions = new Set([candidateAction, ...intents.map(intent => [...intent][0])]);
+    if (actions.length && !actions.some(action => approvedActions.has(action))) return [];
     if (candidateAction && ["delete", "cancel"].includes(candidateAction) && !actions.includes(candidateAction)) return [];
     if (query.has("recurring") !== name.has("recurring") && (query.has("recurring") || actions.length)) return [];
-    const matches = objects.filter(term => profile.has(term));
+    const matches = objects.filter(term => profile.has(term) || [...profile].some(word => sameWithTypo(term, word)));
+    const exactTitleTerms = objects.filter(term => name.has(term));
+    const titleMatches = exactTitleTerms.length ? exactTitleTerms
+      : objects.filter(term => [...name].some(word => sameWithTypo(term, word)));
+
     const similarity = candidate.similarity ?? 0;
     if (!objects.length || !matches.length && similarity < 0.74) return [];
     const lexical = matches.length / objects.length;
     // Keep exact role, task and qualifier matches ahead of related descriptions.
-    const title = objects.filter(term => name.has(term)).length / objects.length;
+    const title = titleMatches.length / objects.length;
     const score = 0.55 * lexical + 0.25 * title + 0.15 * Math.max(0, similarity) + (actions.length ? 0.15 : 0);
-    const exactTask = score >= threshold && query.size >= 2 && [name, ...candidate.metadata.intentExamples.map(normalize)]
+    const exactTask = score >= threshold && query.size >= 2 && [name, ...intents]
       .some(intent => intent.size === query.size && queryTerms.every(term => intent.has(term)));
     return [{ ...candidate, score, exactTask }];
   }).sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
@@ -111,7 +169,7 @@ export function rankSkills(question: string, candidates: RankedSkill[], max = 5,
   const relevant = ranked.filter(candidate => candidate.score >= threshold);
   const [best, next] = relevant;
   const exact = relevant.filter(candidate => candidate.exactTask);
-  const winner = exact.length === 1 ? exact[0]
+  const winner = actions.length > 1 ? undefined : exact.length === 1 ? exact[0]
     : actions.length === 1 && best && (!next || best.score - next.score >= 0.09) ? best : undefined;
   if (winner) {
     const decision: SkillRecommendation = {
@@ -120,7 +178,7 @@ export function rankSkills(question: string, candidates: RankedSkill[], max = 5,
     };
     return { ranked, decision };
   }
-  const choices = exact.length > 1 ? exact : relevant.filter(candidate => best && best.score - candidate.score < 0.09);
+  const choices = actions.length > 1 ? relevant : exact.length > 1 ? exact : relevant.filter(candidate => best && best.score - candidate.score < 0.09);
   const clarification = [...new Map(choices.map(candidate => [candidate.name, candidate])).values()].slice(0, 3);
   const decision: SkillRecommendation = { schemaVersion: 1, decision: clarification.length > 1 ? "clarify" : "insufficient_evidence" };
   return { ranked, decision, ...(decision.decision === "clarify" ? { clarification } : {}) };
