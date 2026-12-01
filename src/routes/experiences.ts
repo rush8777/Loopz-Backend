@@ -1,3 +1,5 @@
+import { generateSurveyProposal } from "../lib/experiences/structuredSurveyAi.js";
+import type { AiProvider } from "../lib/ai/providers/types.js";
 import { deliveryConfig, geoAgentConfig } from "../lib/geoAgent/config.js";
 import { skillRegistration } from "../lib/skills/contracts.js";
 import { registerSkill } from "../lib/skills/registry.js";
@@ -8,10 +10,10 @@ import { env } from "../config.js";
 import { DraftWriteError, onsiteCompatible, saveExperienceDraft, validateReferences, assertNewDefinitionFeatures } from "../lib/experiences/draftWrites.js";
 import crypto from "node:crypto";
 import type { FastifyInstance } from "fastify";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, gte, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Db, DbExecutor } from "../db/client.js";
-import { experienceEditorSessions, guideCaptureCheckpoints, experiences, experienceVersions, pageDefinitions, segments, sites, siteExperienceTemplates, siteStylePresets, siteThemes } from "../db/schema.js";
+import { aiProviderUsage, experienceEditorSessions, guideCaptureCheckpoints, experiences, experienceVersions, pageDefinitions, segments, sites, siteExperienceTemplates, siteStylePresets, siteThemes } from "../db/schema.js";
 import { authenticate } from "../middleware/authenticate.js";
 import { requireOrgRole } from "../middleware/requireOrgRole.js";
 import { createExperienceSchema, definitionSchemaFor, guidePublishIssues, updateDraftSchema } from "../lib/experiences/validation.js";
@@ -26,8 +28,8 @@ import { assertSubscriptionActive, createEntitlementService } from "../lib/entit
 import { sendEntitlementError } from "../lib/entitlements/http.js";
 import { requiredExperienceFeatures } from "../lib/entitlements/experienceFeatures.js";
 import type { SiteThemeTokens } from "../lib/themes/types.js";
-import { siteThemeCss } from "../lib/themes/css.js";
-import { applyOnsiteDocument, createOnsiteChecklistDocument, createOnsiteDocument, createOnsiteSurveyDocument, duplicateDocument, inheritThemeDefaults, listBlocks, onsiteDocumentFromBuilder } from "../lib/experiences/onsiteDocument.js";
+import { applyOnsiteDocument, createBlock, createOnsiteChecklistDocument, createOnsiteDocument, duplicateDocument, emptyCell, inheritThemeDefaults, listBlocks, onsiteDocumentFromBuilder } from "../lib/experiences/onsiteDocument.js";
+import { glacierWelcomeArt } from "../lib/experiences/glacierWelcomeArt.js";
 import { isSourceAuthored } from "../lib/experiences/sourceMarkup.js";
 import { onsiteId } from "../lib/experiences/onsiteDocument.js";
 import { EXPERIENCE_TEMPLATES, SAVED_LAYOUT_ID, resolveTemplate, templatesFor, type ExperienceTemplateSummary, type VisualPresetId } from "../lib/experiences/templateRegistry.js";
@@ -98,13 +100,69 @@ function escapeBuilderText(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\"/g, "&quot;");
 }
 
-function onsiteBuilder(content: ExperienceContent, widgetType: string): WidgetBuilderState {
-  const guide = content.primaryAction?.type === "next_step"; const document = createOnsiteDocument(guide); const blocks = listBlocks(document.root);
-  const heading = blocks.find(block => block.type === "heading"); if (heading?.type === "heading") heading.html = escapeBuilderText(content.heading);
-  const body = blocks.find(block => block.type === "text"); if (body?.type === "text") body.html = escapeBuilderText(content.body);
-  const button = blocks.find(block => block.type === "button");
-  if (button?.type === "button" && content.primaryAction) { const action = content.primaryAction; button.label = action.label; button.action = { id: button.action.id, ...(action.type === "open_url" && action.url ? { type: "open_url" as const, url: action.url } : action.type === "track_event" && action.eventName ? { type: "track_event" as const, eventName: action.eventName } : { type: action.type === "next_step" ? "next_step" as const : "dismiss" as const }) }; }
-  const builder: WidgetBuilderState = { version: 1, projectData: {}, html: "", css: "" }; applyOnsiteDocument(builder, inheritThemeDefaults(document), widgetType as WidgetType); return builder;
+function onsiteBuilder(content: ExperienceContent, widgetType: string, template?: { artwork: boolean }): WidgetBuilderState {
+  const document = createOnsiteDocument(content.primaryAction?.type === "next_step");
+  const [headingCell, bodyCell, buttonCell] = document.root.children!;
+  const heading = headingCell.block;
+  const body = bodyCell.block;
+  const button = buttonCell.block;
+  if (heading?.type === "heading") heading.html = escapeBuilderText(content.heading);
+  if (body?.type === "text") body.html = escapeBuilderText(content.body);
+  const action = content.primaryAction;
+  if (button?.type === "button" && action) {
+    const id = button.action.id;
+    button.label = action.label;
+    if (action.type === "open_url" && action.url) button.action = { id, type: "open_url", url: action.url };
+    else if (action.type === "track_event" && action.eventName) button.action = { id, type: "track_event", eventName: action.eventName };
+    else button.action = { id, type: action.type === "next_step" ? "next_step" : "dismiss" };
+  }
+  if (template && button?.type === "button") {
+    document.root.gap = widgetType === "modal" ? 14 : 8;
+    button.align = "left";
+    if (widgetType === "anchored_card" || widgetType === "banner") {
+      document.root.padding = { top: 0, right: 0, bottom: 0, left: 0 };
+    }
+    if (widgetType === "anchored_card") {
+      document.root.gap = 6;
+      headingCell.padding.right = 24;
+    }
+    if (widgetType === "slideout") {
+      document.root.gap = 16;
+      document.root.padding = { top: 28, right: 4, bottom: 34, left: 4 };
+    }
+    if (content.secondaryAction) {
+      const secondary = createBlock("button");
+      if (secondary.type === "button") {
+        secondary.label = content.secondaryAction.label;
+        secondary.variant = "secondary";
+        secondary.align = "left";
+        const secondaryCell = emptyCell(secondary);
+        secondaryCell.sizing = { mode: "hug" };
+        buttonCell.sizing = { mode: "hug" };
+        document.root.children![2] = {
+          ...emptyCell(), direction: "row", align: "start", gap: 8,
+          responsiveStack: true, children: [buttonCell, secondaryCell],
+        };
+      }
+    }
+    if (template.artwork) {
+      const image = createBlock("image");
+      if (image.type === "image") {
+        image.src = glacierWelcomeArt;
+        image.radius = 14;
+        document.root.children!.splice(2, 0, emptyCell(image));
+      }
+    }
+    if (widgetType === "banner") {
+      document.root.direction = "row";
+      document.root.align = "center";
+      document.root.gap = 12;
+      document.root.children = [{ ...emptyCell(), gap: 1, children: [headingCell, bodyCell] }, { ...buttonCell, sizing: { mode: "hug" } }];
+    }
+  }
+  const builder: WidgetBuilderState = { version: 1, projectData: {}, html: "", css: "" };
+  applyOnsiteDocument(builder, inheritThemeDefaults(document), widgetType as WidgetType);
+  return builder;
 }
 
 function applyFlowSettings(
@@ -177,16 +235,16 @@ function initialDefinition(kind: ExperienceKind, widgetType: WidgetType | null, 
       ...(widgetType === "hotspot" ? { hotspotStyle: "pulse" as const, hotspotColor: siteTheme?.colors.primary ?? DEFAULT_DESIGN.theme.primary } : {}),
     },
     targeting: targeting(pageRules),
-    ...(builderMode === "onsite" ? { builder: onsiteBuilder(content, widgetType!) } : {}),
+    ...(builderMode === "onsite" && widgetType !== "survey" ? { builder: onsiteBuilder(content, widgetType!) } : {}),
   };
   if (widgetType === "survey" && "content" in definition) {
     const firstId = `survey_step_${crypto.randomBytes(6).toString("hex")}`;
     const secondId = `survey_step_${crypto.randomBytes(6).toString("hex")}`;
     const ratingId = `question_${crypto.randomBytes(6).toString("hex")}`;
     const detailId = `question_${crypto.randomBytes(6).toString("hex")}`;
-    definition.content = { heading: "How easy was it to complete this task?", body: "Your feedback helps us improve the experience." };
+    definition.content = { heading: "", body: "" };
     definition.survey = {
-      showProgress: true, allowBack: true, submitLabel: "Submit feedback",
+      presentation: "structured", showProgress: true, allowBack: true, submitLabel: "Submit feedback",
       steps: [
         {
           id: firstId,
@@ -195,53 +253,29 @@ function initialDefinition(kind: ExperienceKind, widgetType: WidgetType | null, 
             { id: ratingId, type: "rating", label: "How easy was it to complete this task?", required: true, min: 1, max: 5 },
             { id: detailId, type: "long_text", label: "What was the most challenging part?", required: false, placeholder: "Tell us more (optional)", maxLength: 2000 },
           ],
-          builder: surveyStarter(firstId, ratingId, detailId, false, siteTheme),
         },
         {
           id: secondId,
           content: { heading: "Anything else to share?", body: "Add more questions here, or use this as a simple follow-up slide." },
           questions: [],
-          builder: surveyStarter(secondId, null, null, true, siteTheme),
         },
       ],
     };
-    if (builderMode === "onsite") {
-      delete definition.builder;
-      for (const step of definition.survey.steps) {
-        step.builder = { version: 1, projectData: {}, html: "", css: "" };
-        step.content = applyOnsiteDocument(step.builder, inheritThemeDefaults(createOnsiteSurveyDocument(step.questions, step.content)), "survey", { questions: step.questions, submitLabel: definition.survey.submitLabel }).content;
-      }
-      definition.content = { ...definition.survey.steps[0].content };
-    }
   }
   return definition;
 }
 
-function surveyStarter(stepId: string, ratingId: string | null, detailId: string | null, final: boolean, theme?: SiteThemeTokens) {
-  const questions = ratingId && detailId ? `<div class="movcues-survey-question movcues-survey-question--rating" data-movcues-question-id="${ratingId}" data-movcues-question-type="rating"><p class="movcues-survey-question__label">How easy was it to complete this task? <span aria-hidden="true">*</span></p><div class="movcues-survey-options" role="group" aria-label="Rating">${[1,2,3,4,5].map(value => `<button type="button" class="movcues-survey-option" data-movcues-option-id="${value}" aria-pressed="false">${value}</button>`).join("")}</div></div><div class="movcues-survey-question movcues-survey-question--long_text" data-movcues-question-id="${detailId}" data-movcues-question-type="long_text"><label class="movcues-survey-question__label">What was the most challenging part?</label><textarea class="movcues-survey-input" data-movcues-question-input placeholder="Tell us more (optional)" maxlength="2000" aria-label="What was the most challenging part?"></textarea></div>` : `<p class="movcues-widget__body" data-movcues-content="body">Add more questions here, or use this as a simple follow-up slide.</p>`;
-  const back = final ? `<button type="button" class="movcues-survey-button movcues-survey-button--back" data-movcues-survey-action="back">Back</button>` : "";
-  const action = final ? "submit" : "next"; const label = final ? "Submit feedback" : "Next →";
-  const html = `<section class="movcues-widget movcues-widget--survey" data-movcues-widget-type="survey" data-movcues-survey-step-id="${stepId}"><span class="movcues-widget__eyebrow">We'd love your feedback</span><h2 class="movcues-widget__heading" data-movcues-content="heading">${final ? "Anything else to share?" : "How easy was it to complete this task?"}</h2>${questions}<div class="movcues-survey-validation" role="status" aria-live="polite"></div><div class="movcues-survey-footer">${back}<div class="movcues-survey-progress" data-movcues-survey-progress><span>Step ${final ? 2 : 1} of 2</span><span class="movcues-survey-progress__track"><span data-movcues-survey-progress-bar></span></span></div><button type="button" class="movcues-survey-button" data-movcues-survey-action="${action}">${label}</button></div></section>`;
-  const css = `.movcues-widget{box-sizing:border-box;width:100%;padding:36px;background:#fff;color:#111827;border:1px solid rgba(15,23,42,.1);border-radius:16px;font-family:ui-sans-serif,system-ui,sans-serif;box-shadow:0 24px 70px rgba(15,23,42,.22)}.movcues-widget .movcues-widget__eyebrow{display:block;margin-bottom:10px;color:#2563eb;font-size:11px;font-weight:800;letter-spacing:.09em;text-transform:uppercase}.movcues-widget .movcues-widget__heading{margin:0 0 26px;font-size:28px;line-height:1.2}.movcues-widget .movcues-widget__body{margin:0 0 28px;color:#64748b;line-height:1.6}.movcues-widget .movcues-survey-question{margin:0 0 24px}.movcues-widget .movcues-survey-question__label{display:block;margin:0 0 10px;font-size:14px;font-weight:650}.movcues-widget .movcues-survey-options{display:grid;grid-template-columns:repeat(5,minmax(44px,1fr));gap:9px}.movcues-widget .movcues-survey-option{min-height:46px;border:1px solid #dbe2ea;border-radius:10px;background:#fff;color:#334155;font:700 14px inherit;cursor:pointer}.movcues-widget .movcues-survey-option:hover,.movcues-widget .movcues-survey-option.is-selected{border-color:#2563eb;background:#eff6ff;color:#1d4ed8}.movcues-widget .movcues-survey-input{box-sizing:border-box;width:100%;min-height:110px;padding:12px 14px;resize:vertical;border:1px solid #dbe2ea;border-radius:10px;background:#fff;color:#111827;font:14px/1.5 inherit}.movcues-widget .movcues-survey-input:focus{outline:2px solid #bfdbfe;border-color:#2563eb}.movcues-widget .movcues-survey-validation{min-height:18px;color:#b91c1c;font-size:12px}.movcues-widget .movcues-survey-footer{display:flex;align-items:center;gap:12px;margin-top:10px}.movcues-widget .movcues-survey-progress{display:flex;flex:1;align-items:center;gap:12px;color:#64748b;font-size:12px}.movcues-widget .movcues-survey-progress__track{height:5px;flex:1;overflow:hidden;border-radius:99px;background:#e2e8f0}.movcues-widget [data-movcues-survey-progress-bar]{display:block;width:${final ? 100 : 50}%;height:100%;background:#2563eb}.movcues-widget .movcues-survey-button{border:0;border-radius:9px;padding:10px 16px;background:#2563eb;color:#fff;font:700 13px inherit;cursor:pointer}.movcues-widget .movcues-survey-button--back{background:#f1f5f9;color:#334155}@media(max-width:600px){.movcues-widget{padding:24px}.movcues-widget .movcues-widget__heading{font-size:23px}.movcues-widget .movcues-survey-footer{flex-wrap:wrap}.movcues-widget .movcues-survey-progress{order:-1;flex-basis:100%}}`;
-  return { version: 1 as const, projectData: {}, html, css: theme ? `${css}${siteThemeCss(theme)}` : css };
-}
 
 function themedDesign(theme?: SiteThemeTokens) {
   if (!theme) return DEFAULT_DESIGN;
   return { width: "md" as const, theme: { background: theme.colors.background, foreground: theme.colors.text, primary: theme.colors.primary, borderRadius: (theme.radii.md <= 6 ? "sm" : theme.radii.md >= 18 ? "lg" : "md") as "sm" | "md" | "lg", spacing: theme.spacing, siteTheme: theme } };
 }
 
-function templateTokens(template: ReturnType<typeof resolveTemplate>): SiteThemeTokens {
-  const tokens = presetTokens(template?.preset ?? "modern");
-  if (template) { tokens.colors.primary = template.accent; tokens.colors.surface = template.surface; }
-  return tokens;
-}
-
-function visualTheme(template: ReturnType<typeof resolveTemplate>, requested: { source: "template" | "site" | "preset"; preset?: VisualPresetId } | undefined, captured?: SiteThemeTokens, saved?: { id: string; tokens: SiteThemeTokens }): { state: VisualThemeState; tokens: SiteThemeTokens } {
-  const defaults = templateTokens(template);
+function visualTheme(template: ReturnType<typeof resolveTemplate>, component: ThemeComponent, requested: { source: "template" | "site" | "preset"; preset?: VisualPresetId } | undefined, captured?: SiteThemeTokens, saved?: { id: string; tokens: SiteThemeTokens }): { state: VisualThemeState; tokens: SiteThemeTokens } {
+  const defaults = authoringThemeSnapshot(presetTokens(template?.preset ?? "modern"), component);
   if (saved) return { tokens: saved.tokens, state: { source: "preset", savedStyleId: saved.id, ...(template ? { templateId: template.id } : {}), templateTokens: defaults, baseTokens: structuredClone(saved.tokens), overrides: {} } };
   const source = requested?.source ?? (captured ? "site" : "template");
-  const base = source === "site" && captured ? structuredClone(captured) : source === "preset" ? presetTokens(requested?.preset ?? "modern") : structuredClone(defaults);
+  const base = source === "site" && captured ? structuredClone(captured) : source === "preset" ? authoringThemeSnapshot(presetTokens(requested?.preset ?? "modern"), component) : structuredClone(defaults);
   return { tokens: base, state: { source, ...(source === "preset" ? { preset: requested?.preset ?? "modern" } : {}), ...(template ? { templateId: template.id } : {}), templateTokens: defaults, baseTokens: structuredClone(base), overrides: {} } };
 }
 
@@ -302,7 +336,11 @@ function surveyQuestions(id: string): Array<{ heading: string; body: string; que
     { heading: "How is this feature working for you?", body: "Tell us what helps and what could be better.", questions: [question("single_choice", "How useful is this feature?", true), question("long_text", "What would improve it most?")] },
   ];
   return [
-    { heading: "How satisfied are you?", body: "A quick rating helps us improve your experience.", questions: [question("rating", "How satisfied are you with your experience?", true), question("long_text", "What could we do better?")] },
+    {
+      heading: "How was your experience?",
+      body: "Tell us what worked well and what we can improve.",
+      questions: [question("rating", "Overall satisfaction", true), question("long_text", "What could we improve?")],
+    },
   ];
 }
 
@@ -314,10 +352,10 @@ function checklistCopy(id: string): Pick<ChecklistExperienceDefinition, "title" 
   ] : [
     ["Personalize your workspace", "Choose the settings that fit how you work."], ["Create your first item", "Turn an idea into a real piece of work."], ["Share it with your team", "Invite someone to review or collaborate."],
   ];
-  return { title: id === "checklist-account-setup" ? "Set up your account" : id === "checklist-product-activation" ? "Activate your workspace" : "Getting started", description: "Complete these quick steps to get the most from your workspace.", items: rows.map(([title, description]) => ({ id: onsiteId("item"), title, description, action: { type: "none" as const }, completion: { type: "item_clicked" as const } })), completionMessage: { title: "You're all set", description: "Everything is ready for your next step.", acknowledgeLabel: "Continue" } };
+  return { title: id === "checklist-account-setup" ? "Set up your account" : id === "checklist-product-activation" ? "Activate your workspace" : "Getting started", description: "Get your workspace ready in a few steps.", items: rows.map(([title, description]) => ({ id: onsiteId("item"), title, description, action: { type: "none" as const }, completion: { type: "item_clicked" as const } })), completionMessage: { title: "You're all set", description: "Everything is ready for your next step.", acknowledgeLabel: "Continue" } };
 }
 
-function instantiateTemplate(definition: ExperienceDefinition, kind: ExperienceKind, widgetType: WidgetType | null, templateId: string): ExperienceDefinition {
+function instantiateTemplate(definition: ExperienceDefinition, kind: ExperienceKind, widgetType: WidgetType | null, templateId: string, theme: SiteThemeTokens): ExperienceDefinition {
   if (templateId === "blank") return definition;
   if (kind === "checklist" && "items" in definition) {
     const copy = checklistCopy(templateId); Object.assign(definition, copy);
@@ -333,18 +371,25 @@ function instantiateTemplate(definition: ExperienceDefinition, kind: ExperienceK
   }
   if (kind === "widget" && widgetType === "survey" && "content" in definition) {
     const steps = surveyQuestions(templateId); const submitLabel = "Submit feedback";
-    definition.survey = { showProgress: steps.length > 1, allowBack: true, submitLabel, steps: steps.map(spec => {
-      const builder: WidgetBuilderState = { version: 1, projectData: {}, html: "", css: "" };
-      const content = applyOnsiteDocument(builder, inheritThemeDefaults(createOnsiteSurveyDocument(spec.questions, { heading: spec.heading, body: spec.body })), "survey", { questions: spec.questions, submitLabel }).content;
-      return { id: onsiteId("step"), content, questions: spec.questions, builder };
-    }) };
-    definition.content = { ...definition.survey.steps[0].content };
+    definition.survey = { presentation: "structured", showProgress: steps.length > 1, allowBack: true, submitLabel, steps: steps.map(spec => ({
+      id: `survey_step_${crypto.randomBytes(6).toString("hex")}`,
+      content: { heading: spec.heading, body: spec.body },
+      questions: spec.questions,
+    })) };
     return definition;
   }
   if (kind === "widget" && "content" in definition) {
     const copy = widgetTemplateCopy(templateId);
-    definition.content = { heading: copy.heading, body: copy.body, primaryAction: { label: copy.action, type: templateId === "widget-upgrade-slideout" ? "open_url" : "dismiss", ...(templateId === "widget-upgrade-slideout" ? { url: "https://example.com/plans" } : {}) } };
-    definition.builder = onsiteBuilder(definition.content, widgetType ?? "modal");
+    const upgrade = templateId === "widget-upgrade-slideout";
+    const welcome = templateId === "widget-welcome-modal";
+    definition.content = {
+      heading: copy.heading,
+      body: copy.body,
+      primaryAction: upgrade ? { label: copy.action, type: "open_url", url: "https://example.com/plans" } : { label: copy.action, type: "dismiss" },
+      ...(welcome || upgrade ? { secondaryAction: { label: "Maybe later", type: "dismiss" as const } } : {}),
+    };
+    if (widgetType === "banner") definition.behavior.showCloseButton = false;
+    definition.builder = onsiteBuilder(definition.content, widgetType ?? "modal", { artwork: welcome && theme.surfaceFinish === "glass" });
   }
   return definition;
 }
@@ -379,8 +424,8 @@ function themePreview(component: ThemeComponent, theme: SiteThemeTokens) {
   const widgetType = component === "guide" || component === "checklist" ? null : component;
   const template = templatesFor(kind, widgetType)[0];
   const base = initialDefinition(kind, widgetType, [], tokens, "onsite");
-  const definition = instantiateTemplate(base, kind, widgetType, template?.id ?? "blank");
-  const { state } = visualTheme(template ?? null, { source: "site" }, tokens);
+  const definition = instantiateTemplate(base, kind, widgetType, template?.id ?? "blank", tokens);
+  const { state } = visualTheme(template ?? null, component, { source: "site" }, tokens);
   applyDesign(definition, { ...themedDesign(tokens), ...(widgetType ? { size: defaultWidgetSize(widgetType) } : {}) }, state, template?.id);
   let stepId: string | undefined;
   if ("steps" in definition) {
@@ -432,7 +477,7 @@ function validatePublishRequirements(kind: ExperienceKind, widgetType: WidgetTyp
   return null;
 }
 
-export function registerExperienceRoutes(app: FastifyInstance, db: Db) {
+export function registerExperienceRoutes(app: FastifyInstance, db: Db, aiProvider?: AiProvider | null) {
   const analyticsRangeSchema = z.object({ since: z.coerce.date().optional(), until: z.coerce.date().optional(), limit: z.coerce.number().int().min(1).max(200).default(50), offset: z.coerce.number().int().min(0).default(0) });
   const responseQuerySchema = analyticsRangeSchema.extend({
     status: z.enum(["submitted", "abandoned", "started"]).optional(),
@@ -566,7 +611,7 @@ export function registerExperienceRoutes(app: FastifyInstance, db: Db) {
     }
     const visualType = parsed.data.widgetType === "geo_agent" ? null : parsed.data.widgetType ?? null;
     const buildUrl = geo || parsed.data.kind === "checklist" && parsed.data.builderMode !== "onsite" ? null : parsed.data.buildUrl ?? (page ? deriveBuildUrl(site.domain, page.rules as PageRule[]) : null);
-    if (!geo && (parsed.data.kind !== "checklist" || parsed.data.builderMode === "onsite") && (!buildUrl || !urlBelongsToSite(buildUrl, site.domain))) return reply.code(400).send({ error: "build_url_outside_site_domain" });
+    if (!geo && ((buildUrl && !urlBelongsToSite(buildUrl, site.domain)) || (!buildUrl && visualType !== "survey" && (parsed.data.kind !== "checklist" || parsed.data.builderMode === "onsite")))) return reply.code(400).send({ error: "build_url_outside_site_domain" });
     const initialPageRules = parsed.data.useBuildPageAsTarget
       ? page
         ? (page.rules as PageRule[])
@@ -597,10 +642,10 @@ export function registerExperienceRoutes(app: FastifyInstance, db: Db) {
       selectedTemplate = savedTemplateSummary(saved);
       layout = saved.layout;
     }
-    const selectedTheme = visualTheme(selectedTemplate, theme?.source === "saved" ? undefined : theme, activeTheme, savedStyle);
-    if (parsed.data.builderMode === "onsite") {
+    const selectedTheme = visualTheme(selectedTemplate, component, theme?.source === "saved" ? undefined : theme, activeTheme, savedStyle);
+    if (parsed.data.builderMode === "onsite" || visualType === "survey") {
       if (layout) applyExperienceLayout(definition, layout);
-      else if (!parsed.data.guideCreation) definition = instantiateTemplate(definition, parsed.data.kind, visualType, isLegacyChecklistPreset ? "blank" : parsed.data.template);
+      else if (!parsed.data.guideCreation) definition = instantiateTemplate(definition, parsed.data.kind, visualType, isLegacyChecklistPreset ? "blank" : parsed.data.template, selectedTheme.tokens);
       const design = { ...themedDesign(selectedTheme.tokens), ...(parsed.data.kind === "widget" ? { size: defaultWidgetSize(visualType!) } : {}) };
       applyDesign(definition, design, selectedTheme.state, selectedTemplate?.id);
       if (parsed.data.kind === "checklist" && isChecklistDefinition(definition) && (parsed.data.template === "blank" || isLegacyChecklistPreset)) applyOnsiteDocument(definition.builder,createOnsiteChecklistDocument(definition),"checklist",undefined,definition);
@@ -658,7 +703,9 @@ export function registerExperienceRoutes(app: FastifyInstance, db: Db) {
     const draft = versions.find((version) => version.state === "draft");
     if (!draft) return reply.code(409).send({ error: "draft_not_found" });
     if (parsed.data.definition !== undefined || parsed.data.settings !== undefined) {
-      if (parsed.data.definition !== undefined && row.builderMode !== "grapesjs" && row.builderMode !== "geo_agent") return reply.code(409).send({ error: "builder_mode_mismatch" });
+      const stored = draft.definition as ExperienceDefinition;
+      const structuredSurvey = "survey" in stored && stored.survey?.presentation === "structured";
+      if (parsed.data.definition !== undefined && row.builderMode !== "grapesjs" && row.builderMode !== "geo_agent" && !structuredSurvey) return reply.code(409).send({ error: "builder_mode_mismatch" });
       if (draft.revision !== parsed.data.revision) return reply.code(409).send({ error: "draft_conflict", currentRevision: draft.revision });
       let candidate = parsed.data.settings
         ? { ...(draft.definition as ExperienceDefinition), targeting: parsed.data.settings.targeting }
@@ -681,6 +728,44 @@ export function registerExperienceRoutes(app: FastifyInstance, db: Db) {
     }
     const [updated] = await db.update(experiences).set({ ...(parsed.data.name ? { name: parsed.data.name } : {}), updatedAt: new Date() }).where(eq(experiences.id, row.id)).returning();
     return reply.send(await serializeExperience(db, updated));
+  });
+
+  app.post("/orgs/:orgId/sites/:siteId/experiences/:experienceId/survey-proposal", { preHandler: [authenticate, requireOrgRole(db, "ADMIN")] }, async (request, reply) => {
+    const { siteId, experienceId } = request.params as { siteId: string; experienceId: string };
+    const site = await loadSiteInOrg(db, siteId, request.membership!.orgId);
+    const experience = site && await loadExperience(db, site.id, experienceId);
+    if (!site || experience?.widgetType !== "survey") return reply.code(404).send({ error: "survey_not_found" });
+    const input = z.object({ revision: z.number().int().nonnegative(), prompt: z.string().trim().min(1).max(4000) }).strict().safeParse(request.body);
+    if (!input.success) return reply.code(400).send({ error: "invalid_body" });
+    const [draft] = await db.select().from(experienceVersions).where(and(eq(experienceVersions.experienceId, experience.id), eq(experienceVersions.state, "draft"))).limit(1);
+    if (!draft || draft.revision !== input.data.revision) return reply.code(409).send({ error: "draft_conflict" });
+    const definition = definitionSchemaFor("widget", "survey").safeParse(draft.definition);
+    if (!definition.success || !("survey" in definition.data) || definition.data.survey?.presentation !== "structured") return reply.code(409).send({ error: "structured_survey_required" });
+    if (!aiProvider) return reply.code(503).send({ error: "ai_disabled", message: "Survey AI is unavailable." });
+    try { await assertSubscriptionActive(db, site.orgId); } catch (error) { return sendEntitlementError(reply, error); }
+    const dayStart = new Date();
+    dayStart.setUTCHours(0, 0, 0, 0);
+    const [usage] = await db.select({ tokens: sql<number>`coalesce(sum(${aiProviderUsage.totalTokens}), 0)` }).from(aiProviderUsage)
+      .where(and(eq(aiProviderUsage.orgId, site.orgId), gte(aiProviderUsage.createdAt, dayStart)));
+    if (Number(usage.tokens) >= env.AI_DAILY_TOKEN_LIMIT) return reply.code(429).send({ error: "ai_daily_limit", message: "This workspace reached its daily AI usage limit." });
+    try {
+      const metered: AiProvider = {
+        name: aiProvider.name, model: aiProvider.model,
+        async generate(input) {
+          const result = await aiProvider.generate(input);
+          await db.insert(aiProviderUsage).values({ orgId: site.orgId, siteId: site.id, userId: request.user!.id,
+            provider: result.provider, model: result.model, ...result.usage });
+          return result;
+        },
+      };
+      const survey = await generateSurveyProposal(metered, definition.data.survey, input.data.prompt, AbortSignal.timeout(30_000));
+      const [latest] = await db.select({ revision: experienceVersions.revision, state: experienceVersions.state }).from(experienceVersions).where(eq(experienceVersions.id, draft.id)).limit(1);
+      if (latest?.state !== "draft" || latest.revision !== draft.revision) return reply.code(409).send({ error: "draft_conflict" });
+      return reply.send({ survey });
+    } catch (error) {
+      request.log.warn({ error: error instanceof Error ? error.name : "UnknownError" }, "Structured survey proposal failed");
+      return reply.code(422).send({ error: "survey_proposal_failed", message: "The survey proposal could not be validated. Try again with a more focused request." });
+    }
   });
 
   app.delete("/orgs/:orgId/sites/:siteId/experiences/:experienceId", { preHandler: [authenticate, requireOrgRole(db, "ADMIN")] }, async (request, reply) => {
@@ -770,7 +855,9 @@ export function registerExperienceRoutes(app: FastifyInstance, db: Db) {
     if (!row) return reply.code(404).send({ error: "experience_not_found" });
     if (row.widgetType === "geo_agent") return reply.code(400).send({ error: "geo_agent_uses_dashboard_editor" });
     if (row.kind === "checklist" && row.builderMode !== "onsite") return reply.code(400).send({ error: "checklist_live_editor_unsupported" });
-    if (!row.buildUrl || !urlBelongsToSite(row.buildUrl, site.domain)) return reply.code(400).send({ error: "invalid_build_url" });
+    const canvasUrl = row.buildUrl ?? (row.widgetType === "survey" && site.domain
+      ? (/^https?:\/\//i.test(site.domain) ? site.domain : `https://${site.domain}`) : null);
+    if (!canvasUrl || !urlBelongsToSite(canvasUrl, site.domain)) return reply.code(400).send({ error: "invalid_build_url" });
     const rawToken = crypto.randomBytes(32).toString("base64url");
     const tokenHash = crypto.createHash("sha256").update(rawToken).digest("hex");
     const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
@@ -778,13 +865,13 @@ export function registerExperienceRoutes(app: FastifyInstance, db: Db) {
       ? await db.select().from(guideCaptureCheckpoints).where(eq(guideCaptureCheckpoints.experienceId, row.id)).limit(1)
       : [];
     if (capture && row.createdBy !== request.user!.id) return reply.code(403).send({ error: "guide_capture_unavailable" });
-    const sessionValues = { experienceId: row.id, siteId: site.id, dashboardUserId: request.user!.id, tokenHash, allowedOrigin: new URL(row.buildUrl).origin, expiresAt };
+    const sessionValues = { experienceId: row.id, siteId: site.id, dashboardUserId: request.user!.id, tokenHash, allowedOrigin: new URL(canvasUrl).origin, expiresAt };
     const session = capture ? await runEntitlementTransaction(db, async tx => {
       const [created] = await tx.insert(experienceEditorSessions).values(sessionValues).returning();
       await tx.update(guideCaptureCheckpoints).set({ editorSessionId: created.id }).where(eq(guideCaptureCheckpoints.experienceId, row.id));
       return created;
     }) : (await db.insert(experienceEditorSessions).values(sessionValues).returning())[0];
-    const launch = new URL(row.buildUrl);
+    const launch = new URL(canvasUrl);
     launch.searchParams.set("movcues_editor_token", rawToken);
     return reply.code(201).send({ sessionId: session.id, launchUrl: launch.toString(), expiresAt: expiresAt.toISOString() });
   });

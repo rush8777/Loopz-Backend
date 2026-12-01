@@ -1,3 +1,6 @@
+import { eq } from "drizzle-orm";
+import { experienceVersions } from "../src/db/schema.js";
+import { applyOnsiteDocument, createOnsiteSurveyDocument } from "../src/lib/experiences/onsiteDocument.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createTestApp, signup } from "./helpers.js";
 import type { AiProvider } from "../src/lib/ai/providers/types.js";
@@ -6,6 +9,15 @@ import { aiConversations, aiMessages, aiProviderUsage, aiToolExecutions } from "
 const provider: AiProvider = {
   name: "mock", model: "editor-test",
   async generate(input) {
+    if (input.system.startsWith("Return one complete structured survey")) {
+      const { current } = JSON.parse(input.prompt);
+      const first = current.steps[0];
+      const final = { id: "new_end", content: { heading: "Follow up", body: "" }, questions: [] };
+      first.questions.push({ id: "new_interest", type: "single_choice", required: true, label: "Interested?", options: [{ id: "new_yes", label: "Yes" }, { id: "new_no", label: "No" }] });
+      first.branching = { rules: [{ questionId: "new_interest", operator: "equals", value: "new_yes", nextStepId: "new_end" }] };
+      current.steps.push(final);
+      return { text: JSON.stringify(current), provider: "mock", model: "editor-test", usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 } };
+    }
     if (input.prompt.includes("invalid twice")) return { text: "{}", provider: "mock", model: "editor-test", usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 } };
     if (input.prompt.includes("force failure")) throw new Error("editor_ai_invalid_response");
     if (input.prompt.includes('"kind":"checklist"') && input.prompt.includes('"authoringSurface":"source"')) {
@@ -81,11 +93,46 @@ describe("editor-session AI route", () => {
     expect(unsafe.statusCode).toBe(400);
   });
 
+  it("proposes a revision-bound structured survey and remaps new branch IDs before saving", async () => {
+    const owner = await signup(ctx.app);
+    const headers = { authorization: `Bearer ${owner.accessToken}` };
+    const site = (await ctx.app.inject({ method: "POST", url: `/orgs/${owner.org.id}/sites`, headers, payload: { name: "Dashboard survey", domain: "dashboard-survey.example.test" } })).json();
+    const base = `/orgs/${owner.org.id}/sites/${site.id}/experiences`;
+    const created = await ctx.app.inject({ method: "POST", url: base, headers, payload: { kind: "widget", widgetType: "survey", builderMode: "onsite", name: "Research", template: "blank" } });
+    expect(created.statusCode).toBe(201);
+    const { id, draftVersion } = created.json();
+    const url = `${base}/${id}/survey-proposal`;
+    const input = { revision: draftVersion.revision, prompt: "Add a follow-up for interested respondents." };
+    const result = await ctx.app.inject({ method: "POST", url, headers, payload: input });
+    expect(result.statusCode, result.body).toBe(200);
+    const { survey } = result.json();
+    const first = survey.steps[0];
+    expect(first.id).toBe(draftVersion.definition.survey.steps[0].id);
+    expect(first.questions[0].id).toBe(draftVersion.definition.survey.steps[0].questions[0].id);
+    const question = first.questions.at(-1);
+    expect(question.id).toMatch(/^question_/);
+    expect(first.branching.rules[0]).toMatchObject({ questionId: question.id, value: question.options[0].id, nextStepId: survey.steps.at(-1).id });
+    const untouched = await ctx.app.inject({ method: "GET", url: `${base}/${id}`, headers });
+    expect(untouched.json().draftVersion.definition.survey).toEqual(draftVersion.definition.survey);
+    const saved = await ctx.app.inject({ method: "PATCH", url: `${base}/${id}`, headers, payload: { revision: input.revision, definition: { ...draftVersion.definition, survey } } });
+    expect(saved.statusCode, saved.body).toBe(200);
+    expect((await ctx.app.inject({ method: "POST", url, headers, payload: input })).statusCode).toBe(409);
+  });
+
   it("accepts a sanitized Survey context and returns a server-validated Survey proposal", async () => {
     const owner = await signup(ctx.app); const headers = { authorization: `Bearer ${owner.accessToken}` };
     const site = (await ctx.app.inject({ method: "POST", url: `/orgs/${owner.org.id}/sites`, headers, payload: { name: "Survey AI", domain: "survey-ai.example.test" } })).json();
     const base = `/orgs/${owner.org.id}/sites/${site.id}/experiences`;
     const created = (await ctx.app.inject({ method: "POST", url: base, headers, payload: { kind: "widget", widgetType: "survey", builderMode: "onsite", name: "Research", buildUrl: "https://survey-ai.example.test", template: "blank", useBuildPageAsTarget: false } })).json();
+    // Restore a pre-refactor draft to exercise the legacy editor API.
+    const definition = created.draftVersion.definition;
+    delete definition.survey.presentation;
+    for (const step of definition.survey.steps) {
+      step.builder = { version: 1, projectData: {}, html: "", css: "" };
+      const context = { questions: step.questions, submitLabel: definition.survey.submitLabel };
+      step.content = applyOnsiteDocument(step.builder, createOnsiteSurveyDocument(step.questions, step.content), "survey", context).content;
+    }
+    await ctx.db.update(experienceVersions).set({ definition }).where(eq(experienceVersions.id, created.draftVersion.id));
     const session = (await ctx.app.inject({ method: "POST", url: `${base}/${created.id}/editor-sessions`, headers })).json();
     const exchange = await ctx.app.inject({ method: "POST", url: "/public/experience-editor/exchange", headers: { origin: "https://survey-ai.example.test" }, payload: { token: new URL(session.launchUrl).searchParams.get("movcues_editor_token") } });
     const editorHeaders = { origin: "https://survey-ai.example.test", authorization: `Bearer ${exchange.json().accessToken}` };

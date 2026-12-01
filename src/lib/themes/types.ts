@@ -1,6 +1,6 @@
 export interface ThemeShadow { x: number; y: number; blur: number; spread: number; color: string }
 
-export type ThemeControl = "primaryButton" | "secondaryButton" | "input" | "selection" | "progress" | "closeButton" | "checklistItem" | "navigation";
+export type ThemeControl = "primaryButton" | "secondaryButton" | "input" | "selection" | "progress" | "closeButton" | "checklistItem" | "navigation" | "validation";
 export interface ThemeControlStyle { radius?: number; minHeight?: number; background?: string; foreground?: string }
 export interface ThemeComponentStyle {
   spacing?: number; radius?: number; buttonRadius?: number; width?: number;
@@ -25,6 +25,7 @@ export interface SiteThemeTokens {
   spacing?: number;
   width?: number;
   motion?: "system" | "off";
+  surfaceFinish?: "glass";
   focusColor?: string;
   shared?: Partial<Record<ThemeControl, ThemeControlStyle>>;
   components?: Partial<Record<ThemeComponent, ThemeComponentStyle>>;
@@ -32,7 +33,7 @@ export interface SiteThemeTokens {
 
 export const THEME_COMPONENTS = ["modal", "anchored_card", "survey", "checklist", "banner", "slideout", "toast", "hotspot", "cursor_follow", "guide", "geo_agent"] as const;
 export type ThemeComponent = typeof THEME_COMPONENTS[number];
-export const THEME_CONTROLS = ["primaryButton", "secondaryButton", "input", "selection", "progress", "closeButton", "checklistItem", "navigation"] as const;
+export const THEME_CONTROLS = ["primaryButton", "secondaryButton", "input", "selection", "progress", "closeButton", "checklistItem", "navigation", "validation"] as const;
 
 export function componentTheme(tokens: SiteThemeTokens, component: ThemeComponent): SiteThemeTokens {
   const { components, ...base } = structuredClone(tokens);

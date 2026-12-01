@@ -64,7 +64,7 @@ export type OnsiteBlock =
   | (BlockBase & { type: "spacer"; size: number })
   | (BlockBase & { type: "icon"; icon: OnsiteIcon; size: number; color?: string });
 export type OnsiteIcon = "check" | "star" | "info" | "warning" | "sparkles" | "arrow" | "heart" | "rocket";
-export interface OnsiteDocument { schemaVersion: 2 | 3 | 4; id: string; root: OnsiteCell }
+export interface OnsiteDocument { schemaVersion: 2 | 3 | 4; id: string; root: OnsiteCell; checklistPresentation?: "minimal" }
 export interface CompiledOnsiteDocument { html: string; css: string; content: ExperienceContent; actionBindings: Record<string, OnsiteButtonAction> }
 export interface OnsiteValidationResult { valid: boolean; errors: string[] }
 
@@ -151,15 +151,32 @@ export function duplicateSurveyCell(document: OnsiteDocument, questions: SurveyQ
 
 
 export function createOnsiteChecklistDocument(context: OnsiteChecklistContext): OnsiteDocument {
-  const text = (role: ChecklistTextRole, size = 14): OnsiteCell => emptyCell({ id: onsiteId('block'), type: 'checklist_text', role, fontSize: size });
-  const control = (role: ChecklistControlRole): OnsiteCell => emptyCell({ id: onsiteId('block'), type: 'checklist_control', role, fontSize: 14 });
-  const group = (role: ChecklistView | 'items', children: OnsiteCell[]): OnsiteCell => ({...emptyCell(), checklistRole:role, sizing:{mode:'hug'}, padding:role === 'items'?{top:0,right:0,bottom:0,left:0}:{top:16,right:16,bottom:16,left:16}, children});
-  const items=group('items',context.items.map(item=>emptyCell({id:onsiteId('block'),type:'checklist_task',itemId:item.id,fontSize:14,indicator:'check'})));
-  return {schemaVersion:4,id:onsiteId('document'),root:{...emptyCell(),sizing:{mode:'hug'},gap:0,children:[
-    group('expanded',[text('title',20),text('description'),emptyCell({id:onsiteId('block'),type:'checklist_progress',fontSize:12}),items,{...emptyCell(),direction:'row',sizing:{mode:'hug'},children:[control('collapse'),control('dismiss')]}]),
-    group('launcher',[emptyCell({id:onsiteId('block'),type:'icon',icon:'check',size:20}),text('launcher-label'),text('remaining-count')]),
-    group('completion',[emptyCell({id:onsiteId('block'),type:'icon',icon:'check',size:28}),text('completion-title',20),text('completion-description'),control('completion-acknowledge')])
-  ]}};
+  const text = (role: ChecklistTextRole, fontSize = 13): OnsiteCell =>
+    emptyCell({ id: onsiteId("block"), type: "checklist_text", role, fontSize });
+  const control = (role: ChecklistControlRole): OnsiteCell =>
+    ({ ...emptyCell({ id: onsiteId("block"), type: "checklist_control", role, fontSize: 14 }), sizing: { mode: "hug" } });
+  const group = (checklistRole: ChecklistView | "items", children: OnsiteCell[], gap = 10): OnsiteCell =>
+    ({ ...emptyCell(), checklistRole, sizing: { mode: "hug" }, gap, children });
+  const checkmark = () => emptyCell({ id: onsiteId("block"), type: "icon", icon: "check", size: 14 });
+  const header: OnsiteCell = {
+    ...emptyCell(), direction: "row", align: "center", gap: 4, children: [text("title", 21), control("collapse"), control("dismiss")],
+  };
+  const items = group("items", context.items.map(item => emptyCell({
+    id: onsiteId("block"), type: "checklist_task", itemId: item.id, fontSize: 14, indicator: "check",
+  })), 0);
+  const launcher = group("launcher", [
+    { ...checkmark(), sizing: { mode: "hug" } }, text("launcher-label"), { ...text("remaining-count", 12), sizing: { mode: "hug" } },
+  ]);
+  launcher.direction = "row";
+  launcher.align = "center";
+  return {
+    schemaVersion: 4, id: onsiteId("document"), checklistPresentation: "minimal",
+    root: { ...emptyCell(), sizing: { mode: "hug" }, gap: 0, children: [
+      group("expanded", [header, text("description"), emptyCell({ id: onsiteId("block"), type: "checklist_progress", fontSize: 12 }), items]),
+      launcher,
+      group("completion", [checkmark(), text("completion-title", 21), text("completion-description"), control("completion-acknowledge")]),
+    ] },
+  };
 }
 
 export function validateOnsiteChecklistDocument(document: OnsiteDocument, context: OnsiteChecklistContext): string[] {
@@ -288,7 +305,8 @@ export function compileOnsiteDocument(document: OnsiteDocument, widgetType: stri
     ...(legacy[0] ? { primaryAction: legacy[0] as ExperienceAction } : {}),
     ...(legacy[1]?.type === "dismiss" ? { secondaryAction: { label: legacy[1].label, type: "dismiss" as const } } : {}),
   };
-  return { html: `<section class="movcues-widget movcues-widget--${escapeAttribute(widgetType)}" data-movcues-widget-type="${escapeAttribute(widgetType)}" data-movcues-document-version="${document.schemaVersion}"${checklist ? ' data-movcues-checklist-role="root"' : ""}>${html}</section>`, css: css.join(""), content, actionBindings };
+  const presentationClass = document.checklistPresentation === "minimal" ? " movcues-checklist--minimal-layout" : "";
+  return { html: `<section class="movcues-widget movcues-widget--${escapeAttribute(widgetType)}${presentationClass}" data-movcues-widget-type="${escapeAttribute(widgetType)}" data-movcues-document-version="${document.schemaVersion}"${checklist ? ' data-movcues-checklist-role="root"' : ""}>${html}</section>`, css: css.join(""), content, actionBindings };
 }
 
 function renderCell(cell: OnsiteCell, css: string[], depth: number, survey: OnsiteSurveyContext | undefined, checklist: OnsiteChecklistContext | undefined, cssVersion: "current" | "legacy"): string {
@@ -337,7 +355,10 @@ function renderBlock(block: OnsiteBlock, css: string[], survey: OnsiteSurveyCont
 export function validateOnsiteDocument(value: unknown): OnsiteValidationResult {
   const errors: string[] = [];
   if (!isOnsiteDocumentShape(value)) return { valid: false, errors: ["On-site document must use schemaVersion 2, 3 or 4 and contain one root cell."] };
-  unexpectedKeys(value as unknown as Record<string, unknown>, ["schemaVersion", "id", "root"], "Document", errors);
+  unexpectedKeys(value as unknown as Record<string, unknown>, ["schemaVersion", "id", "root", "checklistPresentation"], "Document", errors);
+  if (value.checklistPresentation !== undefined && (value.schemaVersion !== 4 || value.checklistPresentation !== "minimal")) {
+    errors.push("The minimal Checklist presentation requires a version 4 document.");
+  }
   const ids = new Set<string>(); const seen = new Set<object>(); let count = 0;
   const addId = (id: unknown, path: string) => { if (typeof id !== "string" || !ID_PATTERN.test(id)) errors.push(`${path} has an invalid ID.`); else if (ids.has(id)) errors.push(`${path} reuses ID ${id}.`); else ids.add(id); };
   const number = (input: unknown, min: number, max: number, path: string) => { if (typeof input !== "number" || !Number.isFinite(input) || input < min || input > max) errors.push(`${path} must be between ${min} and ${max}.`); };

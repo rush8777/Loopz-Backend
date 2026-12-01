@@ -71,10 +71,14 @@ export async function saveExperienceDraft(db: Db, site: typeof sites.$inferSelec
   const result = definitionSchemaFor(experience.kind as ExperienceKind, experience.widgetType).safeParse(candidate);
   if (!result.success) throw new DraftWriteError(400, "invalid_definition");
   const definition = result.data as ExperienceDefinition;
+  const previous = draft.definition as ExperienceDefinition;
+  const structuredSurvey = "survey" in definition && definition.survey?.presentation === "structured";
+  const previousStructuredSurvey = "survey" in previous && previous.survey?.presentation === "structured";
+  if (structuredSurvey !== previousStructuredSurvey) throw new DraftWriteError(409, "survey_presentation_locked");
   if (experience.builderMode === "onsite" && isChecklistDefinition(definition)) {
     if (rawOnsiteDocument(definition.builder) === undefined || validateCompiledOnsiteBuilder(definition.builder,{heading:definition.title,body:definition.description??""},"checklist",false,undefined,definition).length) throw new DraftWriteError(400,"inconsistent_onsite_content");
   }
-  if (experience.builderMode === "onsite" && !isChecklistDefinition(definition) && !("geoAgent" in definition)) {
+  if (experience.builderMode === "onsite" && !isChecklistDefinition(definition) && !("geoAgent" in definition) && !structuredSurvey) {
     const survey = "survey" in definition ? definition.survey : undefined;
     const parts = "steps" in definition ? definition.steps : survey?.steps ?? [definition];
     if (parts.some(part => !part.builder || (rawOnsiteDocument(part.builder) !== undefined

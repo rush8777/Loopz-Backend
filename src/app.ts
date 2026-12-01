@@ -87,7 +87,7 @@ export async function buildApp(db: Db, options: { verifyGoogleCredential?: Verif
   registerAnonymousUserRoutes(app, db);
   registerSegmentRoutes(app, db);
   registerFunnelRoutes(app, db);
-  registerExperienceRoutes(app, db);
+  registerExperienceRoutes(app, db, aiProvider);
   registerDashboardRoutes(app, db);
   registerAnalyticsRoutes(app, db);
   registerSdkVerificationRoutes(app, db);

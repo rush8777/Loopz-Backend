@@ -29,7 +29,7 @@ describe("experience analytics", () => {
     const owner = await signup(ctx.app, { email: "survey-results@example.com" }); const authorization = { authorization: `Bearer ${owner.accessToken}` };
     const site = (await ctx.app.inject({ method: "POST", url: `/orgs/${owner.org.id}/sites`, headers: authorization, payload: { name: "Survey Results", domain: "survey-results.example.com" } })).json();
     const created = (await ctx.app.inject({ method: "POST", url: `/orgs/${owner.org.id}/sites/${site.id}/experiences`, headers: authorization, payload: { kind: "widget", widgetType: "survey", name: "Onboarding feedback", buildUrl: "https://survey-results.example.com/task", template: "blank", useBuildPageAsTarget: false } })).json();
-    const definition = created.draftVersion.definition; definition.survey.steps[0].builder.html = definition.survey.steps[0].builder.html.replace('class="movcues-survey-footer"', 'class="movcues-survey-footer" data-movcues-survey-controls="builder"');
+    const definition = created.draftVersion.definition; definition.survey.instructions = "Tell us about onboarding.";
     expect((await ctx.app.inject({ method: "PATCH", url: `/orgs/${owner.org.id}/sites/${site.id}/experiences/${created.id}`, headers: authorization, payload: { definition, revision: created.draftVersion.revision } })).statusCode).toBe(200);
     const published = (await publishReviewed(ctx.app, { method: "POST", url: `/orgs/${owner.org.id}/sites/${site.id}/experiences/${created.id}/publish`, headers: authorization })).json();
     const versionId = published.publishedVersion.id; const rating = definition.survey.steps[0].questions[0]; const text = definition.survey.steps[0].questions[1];

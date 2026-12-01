@@ -5,6 +5,7 @@ import type { ExperienceDefinition, GuideStep, GuideStepPattern, SurveyQuestion,
 export type ExperienceLayout =
   | { kind: "guide"; steps: Array<{ pattern: GuideStepPattern; document: OnsiteDocument }> }
   | { kind: "checklist"; document: OnsiteDocument; items: string[] }
+  | { kind: "survey"; structured: true; questions: SurveyQuestion[][] }
   | { kind: "survey"; steps: Array<{ document: OnsiteDocument; questions: SurveyQuestion[] }> }
   | { kind: "widget"; widgetType: WidgetType; document: OnsiteDocument };
 
@@ -25,7 +26,7 @@ function cleanDocument(builder: WidgetBuilderState | undefined, guide = false): 
   return document;
 }
 
-function remapQuestions(document: OnsiteDocument, questions: SurveyQuestion[]): SurveyQuestion[] {
+function remapQuestions(document: OnsiteDocument | undefined, questions: SurveyQuestion[]): SurveyQuestion[] {
   const ids = new Map<string, string>();
   const result = questions.map((question, index) => {
     const id = onsiteId("question");
@@ -41,7 +42,7 @@ function remapQuestions(document: OnsiteDocument, questions: SurveyQuestion[]): 
       case "long_text": return { ...base, type: question.type };
     }
   });
-  for (const block of listBlocks(document.root)) if (block.type === "question") {
+  for (const block of document ? listBlocks(document.root) : []) if (block.type === "question") {
     const id = ids.get(block.questionId);
     if (!id) throw new Error("Unknown template question");
     block.questionId = id;
@@ -67,6 +68,9 @@ export function captureExperienceLayout(definition: ExperienceDefinition, widget
   if ("items" in definition) {
     const document = cleanDocument(definition.builder);
     return { kind: "checklist", document, items: remapItems(document, definition.items.map(item => item.id)) };
+  }
+  if (definition.survey?.presentation === "structured") {
+    return { kind: "survey", structured: true, questions: definition.survey.steps.map(step => remapQuestions(undefined, step.questions)) };
   }
   if (definition.survey) {
     return { kind: "survey", steps: definition.survey.steps.map(step => {
@@ -101,6 +105,15 @@ export function applyExperienceLayout(definition: ExperienceDefinition, layout: 
     applyOnsiteDocument(definition.builder, document, "checklist", undefined, definition);
   } else if (layout.kind === "survey" && "content" in definition && definition.survey) {
     const { submitLabel } = definition.survey;
+    if ("structured" in layout) {
+      definition.survey.steps = layout.questions.map((questions, index) => ({
+        id: onsiteId("step"), content: { heading: `Step ${index + 1}`, body: "" },
+        questions: remapQuestions(undefined, questions),
+      }));
+      definition.survey.showProgress = layout.questions.length > 1;
+      return;
+    }
+    delete definition.survey.presentation;
     definition.survey.steps = layout.steps.map(step => {
       const document = duplicateDocument(step.document);
       const questions = remapQuestions(document, step.questions);
