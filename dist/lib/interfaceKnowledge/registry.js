@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { interfacePages as pages } from "../../db/schema.js";
-import { interfaceDefinition, matchInterfaceRoute } from "./contracts.js";
+import { interfaceDefinition, MAX_ELEMENTS, matchInterfaceRoute } from "./contracts.js";
 import { isInterfaceDevUrl, isLoopback, sameInterfaceEnvironment } from "./pageUrl.js";
 export const pageScope = (scope) => and(eq(pages.orgId, scope.orgId), eq(pages.siteId, scope.siteId));
 export async function currentInterfacePage(db, scope, url, verified) {
@@ -44,32 +44,42 @@ export function restrictActive(active, draft) {
 }
 export function rescan(page, input, now) {
     const elements = [...page.draft.elements];
-    const differences = { unchanged: 0, added: 0, missing: 0, changed: 0 };
+    const differences = { unchanged: 0, added: 0, missing: 0, changed: 0, ambiguous: 0, overflow: 0 };
     const seen = new Set();
     for (const candidate of input.elements) {
         const selectors = new Set(candidate.selectors);
-        const matches = elements.filter(element => element.role === candidate.role && (element.label === candidate.label && element.container === candidate.container
-            || element.selectors.some(selector => selectors.has(selector))));
-        if (matches.length > 1)
+        const sameRole = elements.filter(element => element.role === candidate.role);
+        const locatorMatches = sameRole.filter(element => element.selectors.some(selector => selectors.has(selector)));
+        const matches = locatorMatches.length ? locatorMatches : sameRole.filter(element => (!element.selectors.length || !candidate.selectors.length)
+            && element.label === candidate.label && element.container === candidate.container);
+        if (matches.length > 1) {
+            differences.ambiguous++;
             continue;
+        }
         const previous = matches[0];
         if (previous) {
-            if (seen.has(previous.id))
+            if (seen.has(previous.id)) {
+                differences.ambiguous++;
                 continue;
+            }
             seen.add(previous.id);
             const changed = previous.label !== candidate.label || previous.container !== candidate.container
+                || previous.parentLabel !== candidate.parentLabel || previous.destination !== candidate.destination
                 || JSON.stringify(previous.selectors) !== JSON.stringify(candidate.selectors);
             const index = elements.indexOf(previous);
-            elements[index] = { ...previous, ...candidate, description: candidate.description || previous.description,
+            elements[index] = { ...previous, region: undefined, parentLabel: undefined, destination: undefined, ...candidate, description: previous.description && candidate.description === `${candidate.role[0].toUpperCase()}${candidate.role.slice(1)} labeled ${candidate.label}.`
+                    ? previous.description : candidate.description || previous.description,
                 readable: !changed && previous.readable, lastObservedAt: now.toISOString() };
             differences[changed ? "changed" : "unchanged"]++;
         }
-        else if (elements.length < 60) {
+        else if (elements.length < MAX_ELEMENTS) {
             const id = randomUUID();
             seen.add(id);
             elements.push({ ...candidate, id, readable: false, lastObservedAt: now.toISOString() });
             differences.added++;
         }
+        else
+            differences.overflow++;
     }
     // Missing elements stay available in the previous revision until curated.
     differences.missing = page.draft.elements.filter(element => !seen.has(element.id)).length;

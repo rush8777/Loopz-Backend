@@ -143,3 +143,27 @@ The registry stores optional parent labels, coarse scan regions and declared des
 Live screen access still uses the conversation's opt-in, current route, approved revision and single-use ticket. The reader tries explicit locators before bounded DOM traversal. An incomplete observation carries `complete: false` and reports only independently resolved catalog controls and safe structural signals. Missing observations are not interpreted as absence. Read live additionally permits generic landmark observations within developer-marked `data-movcues-readable="true"` scopes. Dynamic labels and values remain outside that policy. Provider evidence includes only bounded approved excerpts and structured facts. Locators, raw routes and DOM content stay out of provider evidence.
 
 These phases use existing registry storage, scanner authorization, SDK loader and optional enrichment endpoints. No dependency or database migration is required. Deterministic scan suggestions and simple observed-state responses use zero model calls.
+
+### Phase 4.7.1–4.7.4 verification
+
+The starting coordinated heads were SDK `4463fea` (including the shared dock), backend `a81e0a7`, and dashboard `2dcfe10`. The three repositories continue on `dev/geo-agent-intelligent-interface`. Builds and type checks passed in the SDK, backend and dashboard. The combined browser test passed in Chromium, Firefox and WebKit. It verified nested text, icon-only labels, associated form labels, retention of a closed menu option, the exact reviewed draft payload, and a consented partial snapshot on a 10,000-node visitor page. All 33 Guided Capture and dock regression tests passed across those engines. Provider behavior was tested with an isolated local provider. No paid model calls were made.
+
+| Synthetic Chromium fixture | Previous reader | Updated reader |
+| --- | --- | --- |
+| 50 ordinary nodes | 0.2 ms, 1 observation | 0.2 ms, 1 observation |
+| 1,000 ordinary nodes | 1.1 ms, 1 observation | 1.2 ms, 1 observation |
+| 5,000 ordinary nodes | 1.7 ms, no snapshot | 1.8 ms, 1 partial observation |
+| 10,000 ordinary nodes | 2.6 ms, no snapshot | 2.0 ms, 1 partial observation |
+
+Timings are medians across nine local reads of one approved target. The isolated partial result took 164 bytes and the ticketed integration payload took 325 bytes. These figures measure synthetic reader capture. They do not estimate full-product naming coverage or production latency.
+
+| Minified asset | Starting gzip bytes | Updated gzip bytes |
+| --- | ---: | ---: |
+| Core | 15,072 | 15,072 |
+| Experiences | 25,365 | 25,365 |
+| Geo Agent | 13,443 | 13,443 |
+| Interface reader | 2,989 | 3,818 |
+| Administrative scanner | 9,562 | 12,000 |
+| Visual editor | 149,954 | 149,954 |
+
+The reader remained under the 6 KB gzip target. The scanner's additional code covers bounded discovery, local review, relationships and locator validation. The SDK package dry run contained 181 entries.

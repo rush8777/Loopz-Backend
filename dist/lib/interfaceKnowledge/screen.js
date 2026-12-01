@@ -28,7 +28,7 @@ export async function consumeScreen(db, conversation, raw, page, requestId, now)
     const elements = [];
     for (const element of data.elements) {
         const approved = permitted.get(element.id);
-        if (!approved || seen.has(element.id))
+        if (!approved || seen.has(element.id) || data.complete === false && !approved.selectors.length)
             return undefined;
         if (element.required !== undefined && !["textbox", "combobox", "checkbox", "radio"].includes(approved.role))
             return undefined;

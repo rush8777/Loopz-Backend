@@ -407,8 +407,16 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                     } : undefined;
                     const interfacePage = !revoked && await approvedPage(db, runtime, browserUrl);
                     const validObservation = interfacePage && observed && interfacePage.revision === observed.revision ? observed.data : undefined;
+                    const related = interfacePage ? await Promise.all([...new Set(interfacePage.active.elements.flatMap(element => element.readable && element.destination && element.destination !== interfacePage.route ? [element.destination] : []))].slice(0, 4).map(async (path) => {
+                        const target = new URL(path, browserUrl).toString();
+                        const targetAgent = await loadPublishedAgent(db, agent.site.id, agent.experience.id, target, agent.origin);
+                        if (!targetAgent || targetAgent.version.id !== agent.version.id)
+                            return null;
+                        return approvedPage(db, runtime, target);
+                    })) : [];
                     const interfaceContext = interfacePage ? { name: interfacePage.name, definition: interfacePage.active,
-                        observation: validObservation?.elements, structure: validObservation?.structure } : undefined;
+                        observation: validObservation?.elements, structure: validObservation?.structure,
+                        related: related.flatMap(page => page ? [{ name: page.name, route: page.route, definition: page.active }] : []) } : undefined;
                     const result = await answerFromKnowledge({
                         db, scope: { orgId: agent.site.orgId, siteId: agent.site.id }, config: agent.definition.geoAgent, provider, embedder,
                         publicOnly: true, question, history, productContext, interfaceContext, signal,

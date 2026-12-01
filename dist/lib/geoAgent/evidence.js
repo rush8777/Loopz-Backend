@@ -8,7 +8,7 @@ export function providerEvidence(evidence) {
         case "document": return { ...base, title: evidence.citation.title, section: evidence.section };
         case "skill": return { ...base, name: evidence.name, intentExamples: evidence.intentExamples };
         case "interface":
-        case "observation": return { ...base, label: evidence.label, role: evidence.role };
+        case "observation": return { ...base, label: evidence.label, role: evidence.role, context: evidence.context };
         case "walkthrough": return { ...base, ...evidence.context };
     }
 }
