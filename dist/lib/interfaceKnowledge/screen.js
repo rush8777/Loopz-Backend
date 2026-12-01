@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { geoAgentConversations as conversations } from "../../db/schema.js";
 import { MAX_SCREEN_BYTES, observationInput } from "./contracts.js";
 export const SCREEN_CONSENT_MS = 20 * 60_000;
 export const SCREEN_TICKET_MS = 15_000;
+const reference = (ticket, id) => createHash("sha256").update(JSON.stringify([ticket, id])).digest("hex").slice(0, 32);
 export async function consumeScreen(db, conversation, raw, page, requestId, now) {
     const access = conversation.screenAccess;
     if (!access || !raw || conversation.guidanceRevokedAt || !page.active.liveEnabled || access.pageId !== page.id
@@ -16,8 +18,9 @@ export async function consumeScreen(db, conversation, raw, page, requestId, now)
     if (data.ticket !== access.ticket || data.page !== page.route || data.revision !== page.revision
         || data.capturedAt < now - SCREEN_TICKET_MS || data.capturedAt > now + 1000)
         return undefined;
-    const permitted = new Map(page.active.elements.filter(element => element.readable).map(element => [element.id, element]));
+    const permitted = new Map(page.active.elements.filter(element => element.readable).map(element => [reference(data.ticket, element.id), element]));
     const seen = new Set();
+    const elements = [];
     for (const element of data.elements) {
         const approved = permitted.get(element.id);
         if (!approved || seen.has(element.id))
@@ -29,6 +32,7 @@ export async function consumeScreen(db, conversation, raw, page, requestId, now)
         if (element.enabled !== undefined && ["navigation", "heading", "table", "form", "note", "option", "menu", "dialog"].includes(approved.role))
             return undefined;
         seen.add(element.id);
+        elements.push({ ...element, id: approved.id });
     }
     if (data.structure?.length && page.active.mode !== "live")
         return undefined;
@@ -36,11 +40,11 @@ export async function consumeScreen(db, conversation, raw, page, requestId, now)
             consent: access.consent, pageId: access.pageId, revision: access.revision, expiresAt: access.expiresAt,
         } }).where(and(eq(conversations.id, conversation.id), sql `json_extract(${conversations.screenAccess}, '$.ticket') = ${access.ticket}`))
         .returning({ id: conversations.id });
-    return updated ? { elements: data.elements, structure: data.structure ?? [] } : undefined;
+    return updated ? { elements, structure: data.structure ?? [] } : undefined;
 }
-export function readPolicy(page) {
+export function readPolicy(page, ticket) {
     return { page: page.route, revision: page.revision, mode: page.active.mode,
         elements: page.active.elements.filter(element => element.readable)
-            .map(({ id, role, label, selectors, container }) => ({ id, role, label, selectors, container })) };
+            .map(({ id, role, label, selectors, container }) => ({ id: reference(ticket, id), role, label, selectors, container })) };
 }
 //# sourceMappingURL=screen.js.map

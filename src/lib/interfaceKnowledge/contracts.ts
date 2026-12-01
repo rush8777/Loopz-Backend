@@ -75,7 +75,7 @@ export const observationInput = z.object({
   capturedAt: z.number().int().positive(),
   structure: z.array(approvedStructure).max(5).optional(),
   elements: z.array(z.object({
-    id: z.uuid(), enabled: z.boolean().optional(), expanded: z.boolean().optional(), required: z.boolean().optional(),
+    id: z.string().regex(/^[a-f0-9]{32}$/), enabled: z.boolean().optional(), expanded: z.boolean().optional(), required: z.boolean().optional(),
   }).strict()).max(MAX_OBSERVATIONS),
 }).strict();
 export type InterfaceObservation = z.infer<typeof observationInput>;

@@ -129,7 +129,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 const ticket = randomUUID();
                 await tx.update(conversations).set({ screenAccess: { ...access, ticket, requestId: input.requestId, ticketExpiresAt: Date.now() + SCREEN_TICKET_MS } })
                     .where(eq(conversations.id, conversation.id));
-                return { ticket, policy: readPolicy(page) };
+                return { ticket, policy: readPolicy(page, ticket) };
             });
         });
         async function activeGuidance(request, instanceId, connection) {

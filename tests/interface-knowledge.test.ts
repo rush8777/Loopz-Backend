@@ -148,8 +148,9 @@ describe("visitor screen access", () => {
       const ticketResponse = await getTicket(consent, requestId);
       expect(ticketResponse.statusCode, ticketResponse.body).toBe(200);
       const { ticket, policy } = ticketResponse.json();
-      expect(policy).toMatchObject({ page: "/projects/:projectId", mode: "live", elements: [{ id: element.id, label: element.label }] });
-      const snapshot = { schemaVersion: 1, page: policy.page, revision, ticket, capturedAt: Date.now(), elements: [{ id: element.id, expanded: true }] };
+      expect(policy).toMatchObject({ page: "/projects/:projectId", mode: "live", elements: [{ id: expect.stringMatching(/^[a-f0-9]{32}$/), label: element.label }] });
+      expect(policy.elements[0].id).not.toBe(element.id);
+      const snapshot = { schemaVersion: 1, page: policy.page, revision, ticket, capturedAt: Date.now(), elements: [{ id: policy.elements[0].id, expanded: true }] };
       expect(await ask(randomUUID(), snapshot)).toContain("can’t verify its current state");
       expect(await ask(requestId, snapshot)).toBe("“Project filter” appears open.");
       expect(await ask(randomUUID(), snapshot)).toContain("can’t verify its current state");
@@ -157,14 +158,15 @@ describe("visitor screen access", () => {
 
       const forgedRequest = randomUUID();
       const forged = (await getTicket(consent, forgedRequest)).json();
-      expect(await ask(forgedRequest, { ...snapshot, ticket: forged.ticket, elements: [{ id: randomUUID(), expanded: true }] })).toContain("can’t verify");
+      expect(await ask(forgedRequest, { ...snapshot, ticket: forged.ticket, elements: [{ id: "a".repeat(32), expanded: true }] })).toContain("can’t verify");
       const rawRequest = randomUUID();
       const raw = (await getTicket(consent, rawRequest)).json();
-      expect(await ask(rawRequest, { ...snapshot, ticket: raw.ticket, elements: [{ id: element.id, value: "private fixture" }] })).toContain("can’t verify");
+      expect(raw.policy.elements[0].id).not.toBe(policy.elements[0].id);
+      expect(await ask(rawRequest, { ...snapshot, ticket: raw.ticket, elements: [{ id: raw.policy.elements[0].id, value: "private fixture" }] })).toContain("can’t verify");
 
       const staleRequest = randomUUID();
       const stale = (await getTicket(consent, staleRequest)).json();
-      expect(await ask(staleRequest, { ...snapshot, ticket: stale.ticket, capturedAt: Date.now() - 60_000 })).toContain("can’t verify");
+      expect(await ask(staleRequest, { ...snapshot, ticket: stale.ticket, capturedAt: Date.now() - 60_000, elements: [{ id: stale.policy.elements[0].id, expanded: true }] })).toContain("can’t verify");
       expect((await call("DELETE", cap, { consent }, origin + "/projects/item")).statusCode).toBe(204);
       expect((await getTicket(consent, randomUUID())).statusCode).toBe(403);
       const beforeWithdrawal = (await call("POST", cap, { revision }, origin + "/projects/item")).json().consent;
@@ -172,7 +174,7 @@ describe("visitor screen access", () => {
       const withdrawnTicket = (await getTicket(beforeWithdrawal, withdrawnRequest)).json();
       const disabled = await ctx.app.inject({ method: "PATCH", url: pageUrl, headers: ctx.headers, payload: { version: 3, enabled: false } });
       expect(disabled.statusCode).toBe(200);
-      expect(await ask(withdrawnRequest, { ...snapshot, ticket: withdrawnTicket.ticket })).not.toContain("appears open");
+      expect(await ask(withdrawnRequest, { ...snapshot, ticket: withdrawnTicket.ticket, elements: [{ id: withdrawnTicket.policy.elements[0].id, expanded: true }] })).not.toContain("appears open");
       expect((await getTicket(beforeWithdrawal, randomUUID())).statusCode).toBe(403);
       const stored = await ctx.db.query.geoAgentTurns.findMany();
       const serialized = JSON.stringify(stored);
