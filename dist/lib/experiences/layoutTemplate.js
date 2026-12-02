@@ -39,7 +39,7 @@ function remapQuestions(document, questions) {
             case "long_text": return { ...base, type: question.type };
         }
     });
-    for (const block of listBlocks(document.root))
+    for (const block of document ? listBlocks(document.root) : [])
         if (block.type === "question") {
             const id = ids.get(block.questionId);
             if (!id)
@@ -68,6 +68,9 @@ export function captureExperienceLayout(definition, widgetType) {
     if ("items" in definition) {
         const document = cleanDocument(definition.builder);
         return { kind: "checklist", document, items: remapItems(document, definition.items.map(item => item.id)) };
+    }
+    if (definition.survey?.presentation === "structured") {
+        return { kind: "survey", structured: true, questions: definition.survey.steps.map(step => remapQuestions(undefined, step.questions)) };
     }
     if (definition.survey) {
         return { kind: "survey", steps: definition.survey.steps.map(step => {
@@ -105,6 +108,15 @@ export function applyExperienceLayout(definition, layout) {
     }
     else if (layout.kind === "survey" && "content" in definition && definition.survey) {
         const { submitLabel } = definition.survey;
+        if ("structured" in layout) {
+            definition.survey.steps = layout.questions.map((questions, index) => ({
+                id: onsiteId("step"), content: { heading: `Step ${index + 1}`, body: "" },
+                questions: remapQuestions(undefined, questions),
+            }));
+            definition.survey.showProgress = layout.questions.length > 1;
+            return;
+        }
+        delete definition.survey.presentation;
         definition.survey.steps = layout.steps.map(step => {
             const document = duplicateDocument(step.document);
             const questions = remapQuestions(document, step.questions);

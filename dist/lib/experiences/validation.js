@@ -212,6 +212,8 @@ const surveyStepSchema = z.object({
     }
 });
 export const surveyConfigSchema = z.object({
+    presentation: z.literal("structured").optional(),
+    instructions: z.string().trim().max(2000).optional(),
     steps: z.array(surveyStepSchema).min(1).max(20),
     showProgress: z.boolean(),
     allowBack: z.boolean(),
@@ -221,11 +223,15 @@ export const surveyConfigSchema = z.object({
     const stepIds = new Set();
     const questionIds = new Set();
     survey.steps.forEach((step, stepIndex) => {
+        if (survey.presentation === "structured" && step.id === "submit")
+            ctx.addIssue({ code: "custom", path: ["steps", stepIndex, "id"], message: "Submit is reserved for survey completion" });
         if (stepIds.has(step.id))
             ctx.addIssue({ code: "custom", path: ["steps", stepIndex, "id"], message: "step IDs must be unique" });
         stepIds.add(step.id);
         step.questions.forEach((question, questionIndex) => { if (questionIds.has(question.id))
             ctx.addIssue({ code: "custom", path: ["steps", stepIndex, "questions", questionIndex, "id"], message: "question IDs must be unique across the survey" }); questionIds.add(question.id); });
+        if (survey.presentation === "structured" && (step.builder || step.size || step.behavior))
+            ctx.addIssue({ code: "custom", path: ["steps", stepIndex], message: "Structured survey steps inherit the survey design" });
         if (step.builder && rawOnsiteDocument(step.builder) !== undefined)
             validateCompiledOnsiteBuilder(step.builder, step.content, "survey", false, { questions: step.questions, submitLabel: survey.submitLabel }).forEach(message => ctx.addIssue({ code: "custom", path: ["steps", stepIndex, "builder"], message }));
     });
@@ -361,7 +367,9 @@ export const createExperienceSchema = z.object({
         ctx.addIssue({ code: "custom", path: ["builderMode"], message: "Geo Agent requires its configuration editor" });
     if (geo && (value.buildPageId || value.buildUrl || value.useBuildPageAsTarget || value.theme))
         ctx.addIssue({ code: "custom", path: ["buildUrl"], message: "Configure Geo Agent placement after creation" });
-    if (!geo && (value.kind !== "checklist" || value.builderMode === "onsite") && !value.buildPageId && !value.buildUrl)
+    if (value.widgetType === "survey" && value.useBuildPageAsTarget && !value.buildPageId && !value.buildUrl)
+        ctx.addIssue({ code: "custom", path: ["buildUrl"], message: "Choose a page to use it as a targeting rule" });
+    if (!geo && value.widgetType !== "survey" && (value.kind !== "checklist" || value.builderMode === "onsite") && !value.buildPageId && !value.buildUrl)
         ctx.addIssue({ code: "custom", path: ["buildUrl"], message: "a build page or URL is required" });
     const legacyChecklistPreset = value.kind === "checklist" && ["default", "minimal", "soft", "compact"].includes(value.template);
     if (value.template !== "blank" && !legacyChecklistPreset && !SAVED_LAYOUT_ID.test(value.template) && !resolveTemplate(value.template, value.kind, geo ? null : value.widgetType))
@@ -457,6 +465,8 @@ export function definitionSchemaFor(kind, widgetType) {
     return widgetDefinitionSchema.superRefine((definition, ctx) => {
         if (widgetType === "survey" && !definition.survey)
             ctx.addIssue({ code: "custom", path: ["survey"], message: "survey config is required for survey widgets" });
+        if (definition.survey?.presentation === "structured" && definition.builder)
+            ctx.addIssue({ code: "custom", path: ["builder"], message: "Structured surveys use the shared survey container" });
         if (widgetType !== "survey" && definition.survey)
             ctx.addIssue({ code: "custom", path: ["survey"], message: "survey config is only supported by survey widgets" });
         if (definition.builder && rawOnsiteDocument(definition.builder) !== undefined)

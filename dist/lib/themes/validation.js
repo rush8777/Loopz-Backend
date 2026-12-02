@@ -54,6 +54,7 @@ export const foundationPatchSchema = z.object({
 }).partial().strict();
 export const designSystemSchema = z.object({
     version: z.literal(2), colors: designColors, typography: designTypography, radii, shadows: designShadows,
+    surfaceFinish: z.literal("glass").optional(),
     spacing: spacing.optional(), width: z.number().int().min(200).max(960).optional(), focusColor: designColor.optional(), motion: motion.optional(), shared: shared.optional(), components: components.optional(),
 }).strict();
 const legacyTheme = z.object({

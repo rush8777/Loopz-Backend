@@ -121,15 +121,29 @@ export function duplicateSurveyCell(document, questions, id) {
     return { document: candidate, questions: nextQuestions, cellId };
 }
 export function createOnsiteChecklistDocument(context) {
-    const text = (role, size = 14) => emptyCell({ id: onsiteId('block'), type: 'checklist_text', role, fontSize: size });
-    const control = (role) => emptyCell({ id: onsiteId('block'), type: 'checklist_control', role, fontSize: 14 });
-    const group = (role, children) => ({ ...emptyCell(), checklistRole: role, sizing: { mode: 'hug' }, padding: role === 'items' ? { top: 0, right: 0, bottom: 0, left: 0 } : { top: 16, right: 16, bottom: 16, left: 16 }, children });
-    const items = group('items', context.items.map(item => emptyCell({ id: onsiteId('block'), type: 'checklist_task', itemId: item.id, fontSize: 14, indicator: 'check' })));
-    return { schemaVersion: 4, id: onsiteId('document'), root: { ...emptyCell(), sizing: { mode: 'hug' }, gap: 0, children: [
-                group('expanded', [text('title', 20), text('description'), emptyCell({ id: onsiteId('block'), type: 'checklist_progress', fontSize: 12 }), items, { ...emptyCell(), direction: 'row', sizing: { mode: 'hug' }, children: [control('collapse'), control('dismiss')] }]),
-                group('launcher', [emptyCell({ id: onsiteId('block'), type: 'icon', icon: 'check', size: 20 }), text('launcher-label'), text('remaining-count')]),
-                group('completion', [emptyCell({ id: onsiteId('block'), type: 'icon', icon: 'check', size: 28 }), text('completion-title', 20), text('completion-description'), control('completion-acknowledge')])
-            ] } };
+    const text = (role, fontSize = 13) => emptyCell({ id: onsiteId("block"), type: "checklist_text", role, fontSize });
+    const control = (role) => ({ ...emptyCell({ id: onsiteId("block"), type: "checklist_control", role, fontSize: 14 }), sizing: { mode: "hug" } });
+    const group = (checklistRole, children, gap = 10) => ({ ...emptyCell(), checklistRole, sizing: { mode: "hug" }, gap, children });
+    const checkmark = () => emptyCell({ id: onsiteId("block"), type: "icon", icon: "check", size: 14 });
+    const header = {
+        ...emptyCell(), direction: "row", align: "center", gap: 4, children: [text("title", 21), control("collapse"), control("dismiss")],
+    };
+    const items = group("items", context.items.map(item => emptyCell({
+        id: onsiteId("block"), type: "checklist_task", itemId: item.id, fontSize: 14, indicator: "check",
+    })), 0);
+    const launcher = group("launcher", [
+        { ...checkmark(), sizing: { mode: "hug" } }, text("launcher-label"), { ...text("remaining-count", 12), sizing: { mode: "hug" } },
+    ]);
+    launcher.direction = "row";
+    launcher.align = "center";
+    return {
+        schemaVersion: 4, id: onsiteId("document"), checklistPresentation: "minimal",
+        root: { ...emptyCell(), sizing: { mode: "hug" }, gap: 0, children: [
+                group("expanded", [header, text("description"), emptyCell({ id: onsiteId("block"), type: "checklist_progress", fontSize: 12 }), items]),
+                launcher,
+                group("completion", [checkmark(), text("completion-title", 21), text("completion-description"), control("completion-acknowledge")]),
+            ] },
+    };
 }
 export function validateOnsiteChecklistDocument(document, context) {
     const errors = [];
@@ -320,7 +334,8 @@ export function compileOnsiteDocument(document, widgetType, survey, checklist, c
         ...(legacy[0] ? { primaryAction: legacy[0] } : {}),
         ...(legacy[1]?.type === "dismiss" ? { secondaryAction: { label: legacy[1].label, type: "dismiss" } } : {}),
     };
-    return { html: `<section class="movcues-widget movcues-widget--${escapeAttribute(widgetType)}" data-movcues-widget-type="${escapeAttribute(widgetType)}" data-movcues-document-version="${document.schemaVersion}"${checklist ? ' data-movcues-checklist-role="root"' : ""}>${html}</section>`, css: css.join(""), content, actionBindings };
+    const presentationClass = document.checklistPresentation === "minimal" ? " movcues-checklist--minimal-layout" : "";
+    return { html: `<section class="movcues-widget movcues-widget--${escapeAttribute(widgetType)}${presentationClass}" data-movcues-widget-type="${escapeAttribute(widgetType)}" data-movcues-document-version="${document.schemaVersion}"${checklist ? ' data-movcues-checklist-role="root"' : ""}>${html}</section>`, css: css.join(""), content, actionBindings };
 }
 function renderCell(cell, css, depth, survey, checklist, cssVersion) {
     const selector = `.movcues-widget [data-movcues-node-id="${cell.id}"]`;
@@ -394,7 +409,10 @@ export function validateOnsiteDocument(value) {
     const errors = [];
     if (!isOnsiteDocumentShape(value))
         return { valid: false, errors: ["On-site document must use schemaVersion 2, 3 or 4 and contain one root cell."] };
-    unexpectedKeys(value, ["schemaVersion", "id", "root"], "Document", errors);
+    unexpectedKeys(value, ["schemaVersion", "id", "root", "checklistPresentation"], "Document", errors);
+    if (value.checklistPresentation !== undefined && (value.schemaVersion !== 4 || value.checklistPresentation !== "minimal")) {
+        errors.push("The minimal Checklist presentation requires a version 4 document.");
+    }
     const ids = new Set();
     const seen = new Set();
     let count = 0;
