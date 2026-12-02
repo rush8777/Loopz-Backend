@@ -17,6 +17,9 @@ export function highlightId(binding) {
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 export function isLocationQuestion(question) {
-    return /^(?:where\b|show me where\b|how (?:do|can|should) (?:i|we)\b|how to\b)/i.test(question.trim());
+    const request = question.trim();
+    if (/^(?:please )?use (?:the )?show me (?:where )?(?:(?:guidance )?skill )?to (?:locate|find|highlight)\b/i.test(request))
+        return true;
+    return /^(?:where\b|show me where\b|how (?:do|can|should) (?:i|we)\b|how to\b)/i.test(request);
 }
 //# sourceMappingURL=highlight.js.map

@@ -26,5 +26,7 @@ export function highlightId(binding: {
 }
 
 export function isLocationQuestion(question: string) {
-  return /^(?:where\b|show me where\b|how (?:do|can|should) (?:i|we)\b|how to\b)/i.test(question.trim());
+  const request = question.trim();
+  if (/^(?:please )?use (?:the )?show me (?:where )?(?:(?:guidance )?skill )?to (?:locate|find|highlight)\b/i.test(request)) return true;
+  return /^(?:where\b|show me where\b|how (?:do|can|should) (?:i|we)\b|how to\b)/i.test(request);
 }

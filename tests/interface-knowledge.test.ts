@@ -233,7 +233,7 @@ describe("visitor screen access", () => {
       expect(await ask(randomUUID(), snapshot)).toContain("can’t verify its current state");
       expect(ctx.generate).not.toHaveBeenCalled();
 
-      const location = await call("POST", path + "/messages", { question: "Where is the project filter?", requestId: randomUUID() });
+      const location = await call("POST", path + "/messages", { question: "Use the show me guidance skill to locate Project filter", requestId: randomUUID() });
       const [action] = JSON.parse(location.body.trim().split("\n").at(-1)!).result.actions;
       expect(action).toMatchObject({ type: "highlight_element", label: "Show me where" });
       expect(Object.keys(action)).toHaveLength(4);
