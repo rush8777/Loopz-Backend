@@ -8,7 +8,7 @@ export async function currentInterfacePage(db, scope, url, verified) {
     if (isLoopback(url) && !isInterfaceDevUrl(url))
         return null;
     const available = and(pageScope(scope), eq(pages.enabled, true), eq(pages.archived, false), isNotNull(pages.revision), verified ? undefined : sql `json_extract(${pages.active}, '$.audience') = 'all'`);
-    const rows = await db.select({ id: pages.id, route: pages.route, launchUrl: pages.launchUrl }).from(pages).where(available).limit(100);
+    const rows = await db.select({ id: pages.id, route: pages.route, launchUrl: pages.launchUrl }).from(pages).where(available).limit(250);
     const matches = rows.filter(page => sameInterfaceEnvironment(page.launchUrl, url) && matchInterfaceRoute(page.route, url.pathname));
     if (matches.length !== 1)
         return null;
@@ -37,7 +37,9 @@ export function restrictActive(active, draft) {
     const next = new Map(draft.elements.map(element => [element.id, element]));
     const elements = active.elements.map(element => {
         const updated = next.get(element.id);
-        return element.readable && (!updated?.readable) ? { ...element, readable: false } : element;
+        if (element.readable && !updated?.readable)
+            return { ...element, readable: false };
+        return element.destination && element.destination !== updated?.destination ? { ...element, destination: undefined } : element;
     });
     return { ...active, elements, liveEnabled: active.liveEnabled && draft.liveEnabled,
         audience: draft.audience === "verified" ? "verified" : active.audience };

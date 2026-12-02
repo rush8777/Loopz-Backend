@@ -106,6 +106,16 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
           eq(agentSkills.siteId, params.siteId), eq(agentSkills.orgId, params.orgId), inArray(agentSkills.id, draft.skillIds),
         )) : [];
         if (found.length !== new Set(draft.skillIds).size) return "skills";
+        const previous = new Map(page.draft.elements.map(element => [element.id, element.destination]));
+        const destinations = [...new Set(draft.elements.flatMap(element => element.destination && element.destination !== previous.get(element.id)
+          ? [element.destination] : []))];
+        if (destinations.length) {
+          const targets = await tx.select({ route: pages.route, launchUrl: pages.launchUrl, id: pages.id }).from(pages)
+            .where(and(pageScope(params), inArray(pages.route, destinations)));
+          const origin = new URL(page.launchUrl).origin;
+          if (destinations.some(route => !targets.some(target => target.route === route && target.id !== page.id && new URL(target.launchUrl).origin === origin))
+            || draft.elements.some(element => element.destination && destinations.includes(element.destination) && element.role !== "link")) return "destination";
+        }
         const active = restrictActive(page.active, draft);
         const permissionChanged = JSON.stringify(active) !== JSON.stringify(page.active) || input.enabled !== undefined || input.archived !== undefined;
         const [updated] = await tx.update(pages).set({
@@ -114,7 +124,7 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
         }).where(and(eq(pages.id, page.id), eq(pages.version, input.version))).returning();
         return updated ?? "conflict";
       });
-      if (typeof result === "string") return reply.code(result === "missing" ? 404 : result === "skills" ? 400 : 409).send({ error: "interface_" + result });
+      if (typeof result === "string") return reply.code(result === "missing" ? 404 : result === "skills" || result === "destination" ? 400 : 409).send({ error: "interface_" + result });
       return { page: { ...summarizePage(result), draft: result.draft, active: result.active } };
     });
     routes.post(pagePath + "/approve", async (request, reply) => {

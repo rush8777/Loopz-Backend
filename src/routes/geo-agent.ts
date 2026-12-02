@@ -1,3 +1,4 @@
+import { buildNavigationGraph, eligibleNavigationPages, navigationSummary } from "../lib/interfaceKnowledge/navigation.js";
 import { canHighlight, highlightAction, highlightId } from "../lib/geoAgent/highlight.js";
 import { consumeScreen, readPolicy, SCREEN_CONSENT_MS, SCREEN_TICKET_MS } from "../lib/interfaceKnowledge/screen.js";
 import { currentInterfacePage } from "../lib/interfaceKnowledge/registry.js";
@@ -159,7 +160,8 @@ export function registerGeoAgentRoutes(
         if (!page || !page.active.liveEnabled || !access || access.consent !== input.consent || access.expiresAt <= Date.now() ||
           access.pageId !== page.id || access.revision !== page.revision) throw new GeoError(403, "screen_unavailable");
         const [guide] = await tx.select({ id: guidanceSessions.id }).from(guidanceSessions).where(and(
-          sessionScope(runtime, conversation.id), inArray(guidanceSessions.state, liveGuidanceStates), gte(guidanceSessions.expiresAt, new Date()),
+          eq(guidanceSessions.siteId, runtime.agent.site.id), eq(guidanceSessions.owner, runtime.claims.sub),
+          inArray(guidanceSessions.state, liveGuidanceStates), gte(guidanceSessions.expiresAt, new Date()),
         )).limit(1);
         if (guide) throw new GeoError(409, "guidance_already_active");
         const [turn] = await tx.select({ id: turns.id, answer: turns.answer }).from(turns).where(and(
@@ -173,8 +175,14 @@ export function registerGeoAgentRoutes(
           revision: page.revision, element: element.id, expiresAt: action.data.expiresAt,
         }));
         if (!target) throw new GeoError(410, "highlight_expired");
-        const { label, role, container, selectors, parentLabel } = target;
-        return { page: page.route, revision: page.revision, target: { label, role, container, selectors, parentLabel },
+        if (target.destination) {
+          const targetUrl = new URL(target.destination, runtime.agent.origin);
+          const rules = runtime.agent.definition.targeting.pageRules;
+          const destination = (!rules.length || matchesRules(targetUrl.pathname, rules)) && await approvedPage(tx, runtime, targetUrl.href);
+          if (!destination || destination.route !== target.destination) throw new GeoError(410, "highlight_expired");
+        }
+        const { label, role, container, selectors, parentLabel, destination } = target;
+        return { page: page.route, revision: page.revision, target: { label, role, container, selectors, parentLabel, destination },
           expiresAt: Math.min(action.data.expiresAt, access.expiresAt, Date.now() + 20_000) };
       });
     });
@@ -446,20 +454,17 @@ export function registerGeoAgentRoutes(
           } : undefined;
           const interfacePage = !revoked && await approvedPage(db, runtime, browserUrl);
           const validObservation = interfacePage && observed && interfacePage.revision === observed.revision ? observed.data : undefined;
-          const related = interfacePage ? await Promise.all([...new Set(interfacePage.active.elements.flatMap(element =>
-            element.readable && element.destination && element.destination !== interfacePage.route ? [element.destination] : [],
-          ))].slice(0, 4).map(async path => {
-            const target = new URL(path, browserUrl).toString();
-            const targetAgent = await loadPublishedAgent(db, agent.site.publicId, agent.experience.id, target, agent.origin);
-            if (!targetAgent || targetAgent.version.id !== agent.version.id) return null;
-            return approvedPage(db, runtime, target);
-          })) : [];
-          const interfaceContext = interfacePage ? { name: interfacePage.name, definition: interfacePage.active,
+          const registered = interfacePage ? await eligibleNavigationPages(db, { orgId: agent.site.orgId, siteId: agent.site.id },
+            new URL(browserUrl), !!runtime.claims.identity, path => path === interfacePage.route || !path.includes(":")
+              && (!agent.definition.targeting.pageRules.length || matchesRules(path, agent.definition.targeting.pageRules))) : [];
+          const graph = interfacePage ? buildNavigationGraph(registered) : undefined;
+          const current = interfacePage && graph?.pages.find(page => page.id === interfacePage.id && page.revision === interfacePage.revision);
+          const interfaceContext = current ? { name: current.name, definition: current.definition,
             observation: validObservation?.elements, structure: validObservation?.structure,
-            related: related.flatMap(page => page ? [{ name: page.name, route: page.route, definition: page.active }] : []) } : undefined;
+            related: (graph?.edges.get(current.id) ?? []).slice(0, 4).flatMap(({ to }) => graph?.pages.find(page => page.id === to.id) ?? []) } : undefined;
           const result = await answerFromKnowledge({
             db, scope: { orgId: agent.site.orgId, siteId: agent.site.id }, config: agent.definition.geoAgent, provider, embedder,
-            publicOnly: true, question, history, productContext, interfaceContext, signal,
+            publicOnly: true, question, history, productContext, interfaceContext, navigation: graph && current ? { graph, source: current.id } : undefined, signal,
             skillAccess: { origin: agent.origin, verifiedIdentity: runtime.claims.identity, permitted: !revoked }, onDelta(text) {
               signal.throwIfAborted();
               firstDeltaMs ??= Math.round(performance.now() - started);
@@ -491,7 +496,8 @@ export function registerGeoAgentRoutes(
               }
             }
             if (!answer.actions.length && !workflow && !revoked && interfacePage && interfacePage.active.liveEnabled && result.highlight) {
-              const target = interfacePage.active.elements.find(element => element.id === result.highlight && canHighlight(element));
+              const freshPage = await approvedPage(tx, runtime, browserUrl);
+              const target = freshPage?.revision === interfacePage.revision && freshPage.active.elements.find(element => element.id === result.highlight && canHighlight(element));
               if (target && result.message.includes(target.label)) {
                 const expiresAt = Date.now() + recommendationDurationMs;
                 answer.actions = [highlightAction.parse({ type: "highlight_element", label: "Show me where", expiresAt,
@@ -615,10 +621,16 @@ export function registerGeoAgentRoutes(
     }
     const previewPage = permitted && evaluation?.url && origin && new URL(evaluation.url).origin === origin
       ? await currentInterfacePage(db, params, new URL(evaluation.url), !!verifiedIdentity) : null;
-    const interfaceContext = previewPage ? { name: previewPage.name, definition: previewPage.active } : undefined;
+    const previewGraph = previewPage && evaluation?.url ? buildNavigationGraph(await eligibleNavigationPages(db, params,
+      new URL(evaluation.url), !!verifiedIdentity, path => path === previewPage.route || !path.includes(":")
+        && (!evaluation.targeting?.pageRules.length || matchesRules(path, evaluation.targeting.pageRules)))) : undefined;
+    const previewCurrent = previewPage && previewGraph?.pages.find(page => page.id === previewPage.id && page.revision === previewPage.revision);
+    const interfaceContext = previewCurrent ? { name: previewCurrent.name, definition: previewCurrent.definition,
+      related: (previewGraph?.edges.get(previewCurrent.id) ?? []).slice(0, 4)
+        .flatMap(({ to }) => previewGraph?.pages.find(page => page.id === to.id) ?? []) } : undefined;
     const result = await answerFromKnowledge({
       db, scope: params, config: permitted ? config : { ...config, sourceIds: [] }, question, provider, embedder,
-      publicOnly: true, interfaceContext, history: evaluation?.priorQuestion ? [{ question: evaluation.priorQuestion, message: "" }] : [],
+      publicOnly: true, interfaceContext, navigation: previewGraph && previewCurrent ? { graph: previewGraph, source: previewCurrent.id } : undefined, history: evaluation?.priorQuestion ? [{ question: evaluation.priorQuestion, message: "" }] : [],
       skillAccess: { origin, verifiedIdentity, inspect: true, permitted }, signal: AbortSignal.timeout(TIMEOUT), onDelta() {},
     });
     const recommendation = result.diagnostics?.recommendation;
@@ -632,7 +644,14 @@ export function registerGeoAgentRoutes(
       const entry = guide && page.origin === origin && entryDecision(guide.definition, page, guide.skill.entryPath, guide.guide.buildUrl);
       guidance = entry ? { available: true, label: "Guide me", entry } : { available: false, reason: "guidance_entry_unavailable" };
     }
+    const highlight = previewPage?.active.liveEnabled && result.highlight
+      ? previewPage.active.elements.find(element => element.id === result.highlight && canHighlight(element)) : undefined;
     return { message: result.message, citations: result.citations, decision: recommendation, guidance,
+      highlight: highlight ? { available: true, label: highlight.label } : {
+        available: false, reason: !previewPage ? "No eligible approved page" : !previewPage.active.liveEnabled
+          ? "Screen access is unavailable on this page" : "No unique approved control matched the question",
+      },
+      navigation: result.navigation && navigationSummary(result.navigation),
       candidates: result.candidates, documentation: result.documentation, retrievalMs: result.retrievalMs, reasoning: result.reasoning, permitted };
   });
   app.get(`${adminPath}/metrics`, { preHandler: admin, errorHandler: respondError }, async request => {

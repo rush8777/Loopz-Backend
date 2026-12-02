@@ -1,3 +1,4 @@
+import { planNavigation, type NavigationGraph } from "../interfaceKnowledge/navigation.js";
 import type { HighlightAction } from "./highlight.js";
 import { interfaceEvidence, type ApprovedInterface } from "../interfaceKnowledge/reasoning.js";
 import type { GuidanceAction } from "./guidanceContract.js";
@@ -33,6 +34,7 @@ export async function answerFromKnowledge(options: {
   db: Db; scope: KnowledgeScope; config: GeoAgentConfig; provider: AiProvider | null; embedder: KnowledgeEmbedder | null;
   question: string; history: GeoHistoryTurn[]; signal: AbortSignal; onDelta: (text: string) => void;
   publicOnly: boolean; productContext?: WalkthroughContext; interfaceContext?: ApprovedInterface;
+  navigation?: { graph: NavigationGraph; source: string };
   skillAccess?: { origin?: string; verifiedIdentity?: string; inspect?: boolean; permitted?: boolean };
 }) {
   const { db, scope, config, provider, question, history, signal, onDelta, publicOnly, productContext, skillAccess } = options;
@@ -61,7 +63,9 @@ export async function answerFromKnowledge(options: {
     message: accepted.join("\n"), citations: [...citationsById.values()],
     tokens: embeddings.usage.tokens + (usage?.usage.totalTokens ?? 0),
     provider: usage?.provider ?? null, model: usage?.model ?? null,
-    highlight: interfaceResult?.highlight,
+    highlight: usedNavigation?.kind === "planned" ? usedNavigation.plan.steps[0]?.control.id
+      : usedNavigation ? undefined : interfaceResult?.highlight,
+    navigation: usedNavigation,
     diagnostics, retrievalMs,
     reasoning: { flags: [...flags], providerCalls, embeddingCalls: embeddings.usage.calls,
       interfaceFacts: interfaceResult?.evidence.filter(item => item.kind === "interface").length ?? 0,
@@ -70,6 +74,15 @@ export async function answerFromKnowledge(options: {
       outputTokens: usage?.usage.completionTokens ?? 0, firstDeltaMs, totalMs: Math.round(performance.now() - started) },
   });
   const interfaceResult = options.interfaceContext && interfaceEvidence(options.interfaceContext, turn.query);
+  const navigation = !productContext && !turn.selected && options.navigation
+    ? planNavigation(options.navigation.graph, options.navigation.source, turn.query) : undefined;
+  let usedNavigation: typeof navigation;
+  const respondWithNavigation = (plan: NonNullable<typeof navigation>) => {
+    usedNavigation = plan;
+    context.response = plan.kind === "clarify" ? "clarification" : "answer";
+    flags.add(plan.kind === "clarify" ? "ambiguous_intent" : "grounded");
+    add(plan.message);
+  };
   const walkthrough = productContext && {
     schemaVersion: 1, kind: "walkthrough", id: "W1", context: productContext,
     excerpt: [walkthroughStatus(productContext), productContext.instruction].filter(Boolean).join(" "),
@@ -113,6 +126,10 @@ export async function answerFromKnowledge(options: {
     add(interfaceResult.direct);
     return { ...baseResult(), retrievedCount: 0, candidates: [], documentation: [] };
   }
+  if (navigation && (!config.guidance?.enabled || !config.skillIds?.length || /^where\b|^show me where\b/i.test(question.trim()))) {
+    respondWithNavigation(navigation);
+    return { ...baseResult(), retrievedCount: 0, candidates: [], documentation: [] };
+  }
   const selectedIds = turn.selected ? config.skillIds?.filter(id => id === turn.selected?.id) : config.skillIds;
   const knowledgeQuery = { ...scope, publicOnly, question: turn.query, sourceIds: config.sourceIds, topK: 6, signal };
   const [knowledge, skills] = await Promise.all([
@@ -153,6 +170,10 @@ export async function answerFromKnowledge(options: {
     return { ...baseResult(), retrievedCount: 0, candidates: skills?.candidates ?? [], documentation: [] };
   }
 
+  if (navigation?.kind === "planned" && !eligible) {
+    respondWithNavigation(navigation);
+    return { ...baseResult(), retrievedCount: 0, candidates: skills?.candidates ?? [], documentation: [] };
+  }
   const documents = knowledge.matches.map(match => ({ ...match, excerpt: clipEvidence(match.content, 1300) }))
     .filter(match => !!match.excerpt);
   const evidence: GeoEvidence[] = documents.map((match, index) => ({

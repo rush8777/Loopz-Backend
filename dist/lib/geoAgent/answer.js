@@ -1,3 +1,4 @@
+import { planNavigation } from "../interfaceKnowledge/navigation.js";
 import { interfaceEvidence } from "../interfaceKnowledge/reasoning.js";
 import { skillClarificationPrefix } from "../skills/ranking.js";
 import { retrieveSkills, skillStillEligible } from "../skills/retrieval.js";
@@ -38,7 +39,9 @@ export async function answerFromKnowledge(options) {
         message: accepted.join("\n"), citations: [...citationsById.values()],
         tokens: embeddings.usage.tokens + (usage?.usage.totalTokens ?? 0),
         provider: usage?.provider ?? null, model: usage?.model ?? null,
-        highlight: interfaceResult?.highlight,
+        highlight: usedNavigation?.kind === "planned" ? usedNavigation.plan.steps[0]?.control.id
+            : usedNavigation ? undefined : interfaceResult?.highlight,
+        navigation: usedNavigation,
         diagnostics, retrievalMs,
         reasoning: { flags: [...flags], providerCalls, embeddingCalls: embeddings.usage.calls,
             interfaceFacts: interfaceResult?.evidence.filter(item => item.kind === "interface").length ?? 0,
@@ -47,6 +50,15 @@ export async function answerFromKnowledge(options) {
             outputTokens: usage?.usage.completionTokens ?? 0, firstDeltaMs, totalMs: Math.round(performance.now() - started) },
     });
     const interfaceResult = options.interfaceContext && interfaceEvidence(options.interfaceContext, turn.query);
+    const navigation = !productContext && !turn.selected && options.navigation
+        ? planNavigation(options.navigation.graph, options.navigation.source, turn.query) : undefined;
+    let usedNavigation;
+    const respondWithNavigation = (plan) => {
+        usedNavigation = plan;
+        context.response = plan.kind === "clarify" ? "clarification" : "answer";
+        flags.add(plan.kind === "clarify" ? "ambiguous_intent" : "grounded");
+        add(plan.message);
+    };
     const walkthrough = productContext && {
         schemaVersion: 1, kind: "walkthrough", id: "W1", context: productContext,
         excerpt: [walkthroughStatus(productContext), productContext.instruction].filter(Boolean).join(" "),
@@ -90,6 +102,10 @@ export async function answerFromKnowledge(options) {
         context.response = "answer";
         flags.add("grounded");
         add(interfaceResult.direct);
+        return { ...baseResult(), retrievedCount: 0, candidates: [], documentation: [] };
+    }
+    if (navigation && (!config.guidance?.enabled || !config.skillIds?.length || /^where\b|^show me where\b/i.test(question.trim()))) {
+        respondWithNavigation(navigation);
         return { ...baseResult(), retrievedCount: 0, candidates: [], documentation: [] };
     }
     const selectedIds = turn.selected ? config.skillIds?.filter(id => id === turn.selected?.id) : config.skillIds;
@@ -136,6 +152,10 @@ export async function answerFromKnowledge(options) {
         context.response = "redirect";
         delete context.goal;
         add("That workflow is no longer available. Tell me what you would like to do next.");
+        return { ...baseResult(), retrievedCount: 0, candidates: skills?.candidates ?? [], documentation: [] };
+    }
+    if (navigation?.kind === "planned" && !eligible) {
+        respondWithNavigation(navigation);
         return { ...baseResult(), retrievedCount: 0, candidates: skills?.candidates ?? [], documentation: [] };
     }
     const documents = knowledge.matches.map(match => ({ ...match, excerpt: clipEvidence(match.content, 1300) }))
