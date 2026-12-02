@@ -1,9 +1,11 @@
+import { documentedPlan, graphPlan, wantsAdaptiveTask } from "./task.js";
 import { planNavigation } from "../interfaceKnowledge/navigation.js";
 import { interfaceEvidence } from "../interfaceKnowledge/reasoning.js";
 import { skillClarificationPrefix } from "../skills/ranking.js";
 import { retrieveSkills, skillStillEligible } from "../skills/retrieval.js";
 import { z } from "zod";
-import { retrieveKnowledge } from "../knowledge/retrieval.js";
+import { retrieveGeoKnowledge, withinSignal } from "./adaptiveRetrieval.js";
+import { env } from "../../config.js";
 import { clipEvidence, plainEvidence, providerEvidence, supportsClaim, walkthroughStatus } from "./evidence.js";
 import { MAX_CHOICE_AGE_MS, resolveGeoTurn, seenClarification } from "./conversation.js";
 import { requestEmbeddings } from "./queryEmbeddings.js";
@@ -15,6 +17,8 @@ const answerOnly = { schemaVersion: 1, decision: "answer_only" };
 export async function answerFromKnowledge(options) {
     const { db, scope, config, provider, question, history, signal, onDelta, publicOnly, productContext, skillAccess } = options;
     const turn = resolveGeoTurn(question, history);
+    const adaptiveIntent = wantsAdaptiveTask(question);
+    const routeFirst = !adaptiveIntent || /^(?:please )?(?:guide me to |help me (?:get to|navigate to|find|locate|open) )/i.test(question.trim());
     const started = performance.now();
     let retrievalMs = 0;
     let firstDeltaMs = null;
@@ -23,7 +27,12 @@ export async function answerFromKnowledge(options) {
     const accepted = [];
     const citationsById = new Map();
     const flags = new Set();
-    const embeddings = requestEmbeddings(options.embedder, signal);
+    const deadline = AbortSignal.timeout(env.GEO_AGENT_REASONING_MS);
+    const workSignal = AbortSignal.any([signal, deadline]);
+    const embeddings = requestEmbeddings(options.embedder, workSignal);
+    let taskInstruction;
+    let retrievalRounds = 0;
+    let retrievalLimitReached = false;
     const diagnostics = {
         recommendation: answerOnly, eligibleCount: 0, retrievalMs: 0, embeddingTokens: 0, degraded: false,
         conversation: { schemaVersion: 1, goal: turn.goal, response: "fallback" },
@@ -39,11 +48,14 @@ export async function answerFromKnowledge(options) {
         message: accepted.join("\n"), citations: [...citationsById.values()],
         tokens: embeddings.usage.tokens + (usage?.usage.totalTokens ?? 0),
         provider: usage?.provider ?? null, model: usage?.model ?? null,
-        highlight: usedNavigation?.kind === "planned" ? usedNavigation.plan.steps[0]?.control.id
-            : usedNavigation ? undefined : interfaceResult?.highlight,
+        highlight: options.taskContext?.highlight ?? (usedNavigation?.kind === "planned" ? usedNavigation.plan.steps[0]?.control.id
+            : usedNavigation ? undefined : interfaceResult?.highlight),
         navigation: usedNavigation,
+        taskPlan, taskInstruction,
         diagnostics, retrievalMs,
-        reasoning: { flags: [...flags], providerCalls, embeddingCalls: embeddings.usage.calls,
+        reasoning: { flags: [...flags], providerCalls, retrievalRounds,
+            path: taskPlan || retrievalRounds > 1 ? "adaptive" : retrievalRounds || providerCalls || embeddings.usage.calls ? "standard" : "fast",
+            fallbackReason: flags.has("reasoning_timeout") ? "deadline" : retrievalLimitReached ? "additional_retrieval_deadline" : usedNavigation && usedNavigation.kind !== "planned" ? usedNavigation.kind : undefined, embeddingCalls: embeddings.usage.calls,
             interfaceFacts: interfaceResult?.evidence.filter(item => item.kind === "interface").length ?? 0,
             liveFacts: interfaceResult?.evidence.filter(item => item.kind === "observation").length ?? 0,
             embeddingTokens: embeddings.usage.tokens, inputTokens: usage?.usage.promptTokens ?? 0,
@@ -51,10 +63,13 @@ export async function answerFromKnowledge(options) {
     });
     const interfaceResult = options.interfaceContext && interfaceEvidence(options.interfaceContext, turn.query);
     const navigation = !productContext && !turn.selected && options.navigation
-        ? planNavigation(options.navigation.graph, options.navigation.source, turn.query) : undefined;
+        ? planNavigation(options.navigation.graph, options.navigation.source, adaptiveIntent ? `Where can I ${turn.query}` : turn.query) : undefined;
     let usedNavigation;
+    let taskPlan;
     const respondWithNavigation = (plan) => {
         usedNavigation = plan;
+        if (plan.kind === "planned" && adaptiveIntent && routeFirst && !plan.plan.control)
+            taskPlan = graphPlan(plan.plan);
         context.response = plan.kind === "clarify" ? "clarification" : "answer";
         flags.add(plan.kind === "clarify" ? "ambiguous_intent" : "grounded");
         add(plan.message);
@@ -98,31 +113,39 @@ export async function answerFromKnowledge(options) {
         }
         return { ...baseResult(), retrievedCount: 0, candidates: [], documentation: [] };
     }
+    if (options.taskContext && statusQuestion.test(question.trim())) {
+        context.response = "answer";
+        flags.add("grounded");
+        add(options.taskContext.instruction);
+        return { ...baseResult(), retrievedCount: 0, candidates: [], documentation: [] };
+    }
     if (interfaceResult?.direct) {
         context.response = "answer";
         flags.add("grounded");
         add(interfaceResult.direct);
         return { ...baseResult(), retrievedCount: 0, candidates: [], documentation: [] };
     }
-    if (navigation && (!config.guidance?.enabled || !config.skillIds?.length || /^where\b|^show me where\b/i.test(question.trim()))) {
+    if (navigation?.kind === "planned" && routeFirst && (!config.guidance?.enabled || !config.skillIds?.length || /^where\b|^show me where\b/i.test(question.trim()))) {
         respondWithNavigation(navigation);
         return { ...baseResult(), retrievedCount: 0, candidates: [], documentation: [] };
     }
     const selectedIds = turn.selected ? config.skillIds?.filter(id => id === turn.selected?.id) : config.skillIds;
-    const knowledgeQuery = { ...scope, publicOnly, question: turn.query, sourceIds: config.sourceIds, topK: 6, signal };
-    const [knowledge, skills] = await Promise.all([
-        retrieveKnowledge(db, embeddings.embedder, knowledgeQuery).catch(error => {
-            signal.throwIfAborted();
-            if (!embeddings.embedder)
-                throw error;
-            flags.add("embedding_failure");
-            return retrieveKnowledge(db, null, knowledgeQuery);
-        }),
+    const knowledgeQuery = { ...scope, publicOnly, question: turn.query, sourceIds: config.sourceIds, topK: 6, signal: workSignal };
+    const [knowledge, skills] = await withinSignal(Promise.all([
+        retrieveGeoKnowledge(db, embeddings.embedder, knowledgeQuery, (!routeFirst || navigation?.kind !== "planned") && (!!navigation || adaptiveIntent), () => flags.add("embedding_failure")),
         skillAccess && selectedIds?.length
-            ? retrieveSkills(db, scope, selectedIds, turn.query, skillAccess, embeddings.embedder, signal, turn.selected?.versionId)
-                .catch(() => { signal.throwIfAborted(); return null; })
+            ? retrieveSkills(db, scope, selectedIds, turn.query, skillAccess, embeddings.embedder, workSignal, turn.selected?.versionId)
+                .catch(() => { workSignal.throwIfAborted(); return null; })
             : null,
-    ]).finally(embeddings.finish);
+    ]), workSignal).catch(error => {
+        signal.throwIfAborted();
+        if (!deadline.aborted)
+            throw error;
+        flags.add("reasoning_timeout");
+        return [{ matches: [], rounds: config.sourceIds?.length === 0 ? 0 : 1, extraTimedOut: false }, null];
+    }).finally(embeddings.finish);
+    retrievalRounds = knowledge.rounds;
+    retrievalLimitReached = knowledge.extraTimedOut;
     signal.throwIfAborted();
     diagnostics.recommendation = skills?.recommendation ?? answerOnly;
     diagnostics.eligibleCount = skills?.eligibleCount ?? 0;
@@ -143,7 +166,7 @@ export async function answerFromKnowledge(options) {
         flags.add("missing_context");
     const selected = skills?.selected;
     const eligible = skillAccess && selected
-        && await skillStillEligible(db, scope, selected, skillAccess).catch(() => false) ? selected : undefined;
+        && await withinSignal(skillStillEligible(db, scope, selected, skillAccess), workSignal).catch(() => false) ? selected : undefined;
     if (selected && !eligible)
         diagnostics.recommendation = answerOnly;
     retrievalMs = Math.round(performance.now() - started);
@@ -153,6 +176,21 @@ export async function answerFromKnowledge(options) {
         delete context.goal;
         add("That workflow is no longer available. Tell me what you would like to do next.");
         return { ...baseResult(), retrievedCount: 0, candidates: skills?.candidates ?? [], documentation: [] };
+    }
+    if (!eligible && !productContext && (adaptiveIntent || navigation && navigation.kind !== "planned")) {
+        const procedure = documentedPlan(knowledge.matches, turn.query);
+        if (procedure) {
+            if (adaptiveIntent) {
+                taskPlan = procedure.plan;
+                taskInstruction = procedure.steps[0];
+            }
+            citationsById.set("procedure", procedure.citation);
+            for (const instruction of procedure.steps)
+                add(instruction);
+            flags.add("grounded");
+            context.response = "answer";
+            return { ...baseResult(), retrievedCount: 1, candidates: skills?.candidates ?? [], documentation: [{ title: procedure.citation.title, url: procedure.citation.url, excerpt: procedure.steps.join(" "), score: procedure.score }] };
+        }
     }
     if (navigation?.kind === "planned" && !eligible) {
         respondWithNavigation(navigation);
@@ -201,7 +239,7 @@ export async function answerFromKnowledge(options) {
                 history: history.slice(-4).map(({ question, message }) => ({ question: question.slice(0, 500), message: message.slice(0, 700) })),
                 question,
             }),
-            maxOutputTokens: 640, signal,
+            maxOutputTokens: 640, signal: workSignal,
         };
         let partial = "";
         let uncited = "";
@@ -241,6 +279,8 @@ export async function answerFromKnowledge(options) {
                 publishLine(text, approved);
         };
         const delta = (text) => {
+            if (workSignal.aborted)
+                return;
             partial += text;
             const lines = partial.split("\n");
             partial = lines.pop() ?? "";
@@ -253,9 +293,9 @@ export async function answerFromKnowledge(options) {
         try {
             providerCalls++;
             if (provider.streamText)
-                usage = await provider.streamText(input, delta);
+                usage = await withinSignal(provider.streamText(input, delta), workSignal);
             else {
-                usage = await provider.generate({ ...input, system: `${SYSTEM} Return a JSON object with a single lines array of strings.` });
+                usage = await withinSignal(provider.generate({ ...input, system: `${SYSTEM} Return a JSON object with a single lines array of strings.` }), workSignal);
                 try {
                     const parsed = outputSchema.safeParse(JSON.parse(usage.text));
                     if (parsed.success)
@@ -276,17 +316,17 @@ export async function answerFromKnowledge(options) {
         }
         catch (error) {
             signal.throwIfAborted();
-            flags.add("provider_failure");
-            if (!walkthrough && !eligible && !interfaceResult?.fallback && !skillAccess?.inspect)
+            flags.add(deadline.aborted ? "reasoning_timeout" : "provider_failure");
+            if (!deadline.aborted && !navigation && !walkthrough && !eligible && !interfaceResult?.fallback && !skillAccess?.inspect)
                 throw error;
         }
     }
     else if (evidence.length && !provider) {
         flags.add("provider_failure");
-        if (!walkthrough && !eligible && !interfaceResult?.fallback && !skillAccess?.inspect)
+        if (!navigation && !walkthrough && !eligible && !interfaceResult?.fallback && !skillAccess?.inspect)
             throw new Error("geo_agent_provider_unavailable");
     }
-    if (eligible && skillAccess && !await skillStillEligible(db, scope, eligible, skillAccess).catch(() => false)) {
+    if (eligible && skillAccess && !await withinSignal(skillStillEligible(db, scope, eligible, skillAccess), workSignal).catch(() => false)) {
         diagnostics.recommendation = answerOnly;
         eligibleAfterGeneration = undefined;
     }
@@ -306,6 +346,10 @@ export async function answerFromKnowledge(options) {
         flags.add("grounded");
         add(walkthroughStatus(walkthrough.context));
     }
+    if (!accepted.length && navigation && navigation.kind !== "planned" && !eligibleAfterGeneration) {
+        respondWithNavigation(navigation);
+        return { ...baseResult(), retrievedCount, candidates: skills?.candidates ?? [], documentation: [] };
+    }
     if (!accepted.length && interfaceResult?.fallback) {
         flags.add("grounded");
         add(interfaceResult.fallback);
@@ -314,7 +358,7 @@ export async function answerFromKnowledge(options) {
         context.response = "answer";
     else if (skills?.clarificationSkills?.length && skillAccess) {
         const choices = (await Promise.all(skills.clarificationSkills.map(async (skill) => {
-            if (!await skillStillEligible(db, scope, skill, skillAccess).catch(() => false))
+            if (!await withinSignal(skillStillEligible(db, scope, skill, skillAccess), workSignal).catch(() => false))
                 return null;
             const { id, versionId, name } = skill;
             return { id, versionId, name };

@@ -1,5 +1,6 @@
-import { buildNavigationGraph, eligibleNavigationPages, navigationSummary } from "../lib/interfaceKnowledge/navigation.js";
-import { canHighlight, highlightAction, highlightId } from "../lib/geoAgent/highlight.js";
+import { acceptsNewTask, activeDocumentSteps, graphPlan, taskEvent, taskOffer, taskStatus, wantsAdaptiveTask } from "../lib/geoAgent/task.js";
+import { buildNavigationGraph, eligibleNavigationPages, navigationSummary, planNavigation, shortestPaths } from "../lib/interfaceKnowledge/navigation.js";
+import { canHighlight, highlightAction, highlightId, isLocationQuestion } from "../lib/geoAgent/highlight.js";
 import { consumeScreen, readPolicy, SCREEN_CONSENT_MS, SCREEN_TICKET_MS } from "../lib/interfaceKnowledge/screen.js";
 import { currentInterfacePage } from "../lib/interfaceKnowledge/registry.js";
 import { acceptGuidance, guidanceAction, guidanceClaim, guidanceEvent, liveGuidanceStates, recommendationDurationMs } from "../lib/geoAgent/guidanceContract.js";
@@ -134,6 +135,145 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 return { ticket, policy: readPolicy(page, ticket) };
             });
         });
+        function verifyFreshIdentity(runtime, identityToken) {
+            const key = runtime.agent.definition.geoAgent.identityPublicKey;
+            if (runtime.claims.identity && (!key || !identityToken ||
+                verifyCustomerIdentity(identityToken, key, runtime.agent.site.publicId) !== runtime.claims.identity)) {
+                throw new GeoError(401, "invalid_visitor_identity");
+            }
+        }
+        function taskPages(tx, runtime, page, ids) {
+            const { agent, claims } = runtime;
+            return eligibleNavigationPages(tx, { orgId: agent.site.orgId, siteId: agent.site.id }, new URL(agent.origin), !!claims.identity, path => path === page || !path.includes(":") &&
+                (!agent.definition.targeting.pageRules.length || matchesRules(path, agent.definition.targeting.pageRules)), ids);
+        }
+        function taskHighlight(runtime, task, page, element) {
+            return { type: "highlight_element", label: "Show me where", expiresAt: task.expiresAt,
+                actionId: highlightId({ turn: task.id + ":" + task.revision, owner: runtime.claims.sub, widgetVersion: runtime.agent.version.id,
+                    page: page.id, revision: page.revision, element, expiresAt: task.expiresAt }) };
+        }
+        function activeVisitorGuide(tx, runtime) {
+            return tx.select({ id: guidanceSessions.id }).from(guidanceSessions).where(and(eq(guidanceSessions.siteId, runtime.agent.site.id), eq(guidanceSessions.owner, runtime.claims.sub), inArray(guidanceSessions.state, liveGuidanceStates), gte(guidanceSessions.expiresAt, new Date()))).limit(1);
+        }
+        async function taskInstruction(tx, runtime, task, page) {
+            if (task.plan.kind === "document") {
+                const steps = await activeDocumentSteps(tx, {
+                    orgId: runtime.agent.site.orgId, siteId: runtime.agent.site.id, sourceIds: runtime.agent.definition.geoAgent.sourceIds,
+                }, task.plan.chunk);
+                const instruction = steps[task.step];
+                if (!instruction)
+                    return { valid: steps.length > 1, done: steps.length > 1, partial: steps.length === 1, instruction: "" };
+                const matches = page?.active.elements.filter(element => canHighlight(element)
+                    && element.label.toLowerCase() === instruction.target?.toLowerCase()) ?? [];
+                const candidate = matches.length === 1 ? matches[0] : undefined;
+                const destination = candidate?.destination;
+                const rules = runtime.agent.definition.targeting.pageRules;
+                const linkedPage = destination && (!rules.length || matchesRules(destination, rules))
+                    ? await approvedPage(tx, runtime, new URL(destination, runtime.agent.origin).href) : null;
+                const expected = linkedPage && linkedPage.id !== page?.id && linkedPage.route === destination ? linkedPage.id : undefined;
+                return { valid: true, done: false, instruction: instruction.text, expected,
+                    target: !destination || expected ? candidate?.id : undefined };
+            }
+            const step = task.plan.steps[task.step];
+            if (!page || !step || step.page !== page.id || step.revision !== page.revision)
+                return { valid: false, done: false, instruction: "" };
+            const graph = buildNavigationGraph(await taskPages(tx, runtime, page.route, [page.id, step.destination]));
+            const edge = graph.edges.get(page.id)?.find(item => item.to.id === step.destination && item.control.id === step.control);
+            return edge ? { valid: true, done: false, instruction: `On ${edge.from.name}, select “${edge.control.label}” to open ${edge.to.name}.`,
+                expected: edge.to.id, target: edge.control.id } : { valid: false, done: false, instruction: "" };
+        }
+        routes.post("/conversations/:conversationId/task", { config: { rateLimit: { max: 30, timeWindow: "1 minute" } } }, async (request) => {
+            const { conversationId } = request.params;
+            const { url } = z.object({ url: pageSchema }).parse(request.query);
+            const input = taskEvent.parse(request.body);
+            return runEntitlementTransaction(db, async (tx) => {
+                const runtime = await authorize(request, false, tx);
+                const conversation = await loadConversation(tx, runtime, conversationId);
+                verifyFreshIdentity(runtime, input.identityToken);
+                const previous = conversation.adaptiveTask;
+                if (conversation.guidanceRevokedAt || !previous || previous.id !== input.taskId)
+                    throw new GeoError(404, "task_not_found");
+                const task = structuredClone(previous);
+                const status = taskStatus(task);
+                if (status === "expired" || status === "completed" || status === "cancelled") {
+                    return { id: task.id, revision: task.revision, status, instruction: "", expiresAt: task.expiresAt };
+                }
+                const stale = input.event !== "accept" && input.revision !== task.revision;
+                if (stale && input.event !== "arrive")
+                    throw new GeoError(409, "task_revision_changed");
+                if (input.event !== "accept" && task.status === "ready") {
+                    throw new GeoError(409, "task_conflict");
+                }
+                if (input.event === "cancel")
+                    task.status = "cancelled";
+                else if (input.event === "pause")
+                    task.status = "paused";
+                else if (input.event === "accept" && task.status === "ready" || input.event === "resume")
+                    task.status = "guiding";
+                let instruction = "";
+                let element;
+                let reason;
+                let page = null;
+                if (task.status === "guiding" || task.status === "blocked") {
+                    if ((await activeVisitorGuide(tx, runtime)).length)
+                        throw new GeoError(409, "guidance_already_active");
+                    page = await approvedPage(tx, runtime, url);
+                    const plan = task.plan;
+                    if (plan.kind === "document") {
+                        if (!stale && task.status === "guiding" && (input.event === "continue" || input.event === "arrive" && page && task.expectedPage === page.id))
+                            task.step++;
+                    }
+                    else if (!stale && page?.id === plan.destination) {
+                        task.status = "completed";
+                        instruction = "You reached the requested page.";
+                    }
+                    else if (!stale && page?.id === plan.steps[task.step]?.destination) {
+                        task.step++;
+                    }
+                    if (task.status !== "completed") {
+                        let next = await taskInstruction(tx, runtime, task, page);
+                        if (!stale && !next.valid && page && (plan.kind === "route" || next.partial)) {
+                            const graph = buildNavigationGraph(await taskPages(tx, runtime, page.route));
+                            const suggested = plan.kind === "document" ? planNavigation(graph, page.id, "Where can I " + task.goal) : undefined;
+                            const steps = plan.kind === "route" ? shortestPaths(graph, page.id).get(plan.destination)
+                                : suggested?.kind === "planned" && !suggested.plan.control ? suggested.plan.steps : undefined;
+                            if (steps?.length) {
+                                task.plan = graphPlan({ schemaVersion: 1, destination: steps.at(-1).to, steps });
+                                task.step = 0;
+                                next = await taskInstruction(tx, runtime, task, page);
+                                reason = "Route updated for your current page.";
+                            }
+                        }
+                        if (!stale)
+                            task.expectedPage = next.expected;
+                        if (!next.valid) {
+                            task.status = "blocked";
+                            reason = plan.kind === "document" && !next.partial ? "The approved procedure is no longer available."
+                                : "This page has no verified next step toward your goal.";
+                        }
+                        else if (next.done) {
+                            task.status = "completed";
+                            instruction = "You confirmed the documented steps.";
+                        }
+                        else {
+                            task.status = "guiding";
+                            instruction = next.instruction;
+                            element = next.target;
+                        }
+                    }
+                }
+                if (!stale && JSON.stringify(task) !== JSON.stringify(previous)) {
+                    task.revision++;
+                    const [updated] = await tx.update(conversations).set({ adaptiveTask: task }).where(and(conversationScope(runtime, conversation.id), sql `json_extract(${conversations.adaptiveTask}, '$.revision') = ${previous.revision}`, sql `json_extract(${conversations.adaptiveTask}, '$.id') = ${previous.id}`)).returning({ id: conversations.id });
+                    if (!updated)
+                        throw new GeoError(409, "task_revision_changed");
+                }
+                return { id: task.id, revision: task.revision, status: task.status, instruction, reason, step: task.step + 1, expiresAt: task.expiresAt,
+                    canConfirm: task.plan.kind === "document",
+                    highlight: !stale && page?.active.liveEnabled && element ? taskHighlight(runtime, task, page, element) : undefined,
+                    screen: page?.active.liveEnabled ? { page: page.route, revision: page.revision } : undefined };
+            });
+        });
         const highlightPath = "/conversations/:conversationId/highlight";
         routes.post(highlightPath, { config: { rateLimit: { max: 30, timeWindow: "1 minute" } } }, async (request) => {
             const { conversationId } = request.params;
@@ -142,27 +282,35 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
             return runEntitlementTransaction(db, async (tx) => {
                 const runtime = await authorize(request, false, tx);
                 const conversation = await loadConversation(tx, runtime, conversationId);
-                const key = runtime.agent.definition.geoAgent.identityPublicKey;
-                if (runtime.claims.identity && (!key || !input.identityToken ||
-                    verifyCustomerIdentity(input.identityToken, key, runtime.agent.site.publicId) !== runtime.claims.identity)) {
-                    throw new GeoError(401, "invalid_visitor_identity");
-                }
+                verifyFreshIdentity(runtime, input.identityToken);
                 const page = !conversation.guidanceRevokedAt && await approvedPage(tx, runtime, url);
                 const access = conversation.screenAccess;
                 if (!page || !page.active.liveEnabled || !access || access.consent !== input.consent || access.expiresAt <= Date.now() ||
                     access.pageId !== page.id || access.revision !== page.revision)
                     throw new GeoError(403, "screen_unavailable");
-                const [guide] = await tx.select({ id: guidanceSessions.id }).from(guidanceSessions).where(and(eq(guidanceSessions.siteId, runtime.agent.site.id), eq(guidanceSessions.owner, runtime.claims.sub), inArray(guidanceSessions.state, liveGuidanceStates), gte(guidanceSessions.expiresAt, new Date()))).limit(1);
-                if (guide)
+                if ((await activeVisitorGuide(tx, runtime)).length)
                     throw new GeoError(409, "guidance_already_active");
-                const [turn] = await tx.select({ id: turns.id, answer: turns.answer }).from(turns).where(and(eq(turns.conversationId, conversation.id), eq(turns.status, "completed"), sql `json_extract(${turns.answer}, '$.actions[0].actionId') = ${input.actionId}`)).limit(1);
-                const action = highlightAction.safeParse(turn?.answer?.actions?.[0]);
-                if (!turn || !action.success || action.data.expiresAt <= Date.now())
-                    throw new GeoError(410, "highlight_expired");
-                const target = page.active.elements.find(element => canHighlight(element) && input.actionId === highlightId({
-                    turn: turn.id, owner: runtime.claims.sub, widgetVersion: runtime.agent.version.id, page: page.id,
-                    revision: page.revision, element: element.id, expiresAt: action.data.expiresAt,
-                }));
+                const task = conversation.adaptiveTask;
+                let target;
+                let expiresAt = 0;
+                if (task && taskStatus(task) === "guiding") {
+                    const next = await taskInstruction(tx, runtime, task, page);
+                    if (next.target && taskHighlight(runtime, task, page, next.target).actionId === input.actionId) {
+                        expiresAt = task.expiresAt;
+                        target = page.active.elements.find(element => element.id === next.target && canHighlight(element));
+                    }
+                }
+                if (!target) {
+                    const [turn] = await tx.select({ id: turns.id, answer: turns.answer }).from(turns).where(and(eq(turns.conversationId, conversation.id), eq(turns.status, "completed"), sql `json_extract(${turns.answer}, '$.actions[0].actionId') = ${input.actionId}`)).limit(1);
+                    const action = highlightAction.safeParse(turn?.answer?.actions?.[0]);
+                    if (!turn || !action.success || action.data.expiresAt <= Date.now())
+                        throw new GeoError(410, "highlight_expired");
+                    expiresAt = action.data.expiresAt;
+                    target = page.active.elements.find(element => canHighlight(element) && input.actionId === highlightId({
+                        turn: turn.id, owner: runtime.claims.sub, widgetVersion: runtime.agent.version.id, page: page.id,
+                        revision: page.revision, element: element.id, expiresAt,
+                    }));
+                }
                 if (!target)
                     throw new GeoError(410, "highlight_expired");
                 if (target.destination) {
@@ -174,7 +322,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 }
                 const { label, role, container, selectors, parentLabel, destination } = target;
                 return { page: page.route, revision: page.revision, target: { label, role, container, selectors, parentLabel, destination },
-                    expiresAt: Math.min(action.data.expiresAt, access.expiresAt, Date.now() + 20_000) };
+                    expiresAt: Math.min(expiresAt, access.expiresAt, Date.now() + 20_000) };
             });
         });
         async function activeGuidance(request, instanceId, connection) {
@@ -273,6 +421,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 const session = await createGuidance(tx, runtime, conversation.id, turn.id, instanceId, guide);
                 if (!session)
                     throw new GeoError(409, "guidance_already_active");
+                await tx.update(conversations).set({ adaptiveTask: null }).where(eq(conversations.id, conversation.id));
                 return { guidanceId: session.id, expiresAt: session.expiresAt.getTime(), entry };
             });
         });
@@ -284,7 +433,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 const now = new Date();
                 if (conversation.guidanceRevokedAt)
                     return;
-                await tx.update(conversations).set({ guidanceRevokedAt: now, screenAccess: null }).where(eq(conversations.id, conversation.id));
+                await tx.update(conversations).set({ guidanceRevokedAt: now, screenAccess: null, adaptiveTask: null }).where(eq(conversations.id, conversation.id));
                 await tx.update(turns).set({ skillDiagnostics: null }).where(eq(turns.conversationId, conversation.id));
                 await tx.update(turns).set({ status: "cancelled", updatedAt: now }).where(and(eq(turns.conversationId, conversation.id), eq(turns.status, "running")));
                 await tx.update(guidanceSessions).set({ state: "cancelled", updatedAt: now }).where(and(sessionScope(runtime, conversation.id), inArray(guidanceSessions.state, liveGuidanceStates)));
@@ -368,8 +517,8 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
             const { agent } = runtime;
             const now = new Date();
             const usageDay = day(now);
-            const { turn, revoked, observed } = await runEntitlementTransaction(db, async (tx) => {
-                const [conversation] = await tx.select({ id: conversations.id, guidanceRevokedAt: conversations.guidanceRevokedAt, screenAccess: conversations.screenAccess })
+            const { turn, revoked, observed, adaptiveTask } = await runEntitlementTransaction(db, async (tx) => {
+                const [conversation] = await tx.select({ id: conversations.id, guidanceRevokedAt: conversations.guidanceRevokedAt, screenAccess: conversations.screenAccess, adaptiveTask: conversations.adaptiveTask })
                     .from(conversations).where(conversationScope(runtime, conversationId, now));
                 const revoked = !!conversation?.guidanceRevokedAt;
                 if (!conversation || revoked && runtime.claims.identity)
@@ -379,7 +528,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 if (previous?.question !== undefined && previous.question !== question)
                     throw new GeoError(409, "request_id_conflict");
                 if (previous?.status === "completed")
-                    return { turn: previous, revoked, observed: undefined };
+                    return { turn: previous, revoked, observed: undefined, adaptiveTask: conversation.adaptiveTask };
                 const [running] = await tx.select({ id: turns.id }).from(turns).where(and(eq(turns.conversationId, conversation.id), eq(turns.status, "running")));
                 if (running)
                     throw new GeoError(409, "response_in_progress");
@@ -400,13 +549,13 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 if (previous) {
                     const [retry] = await tx.update(turns).set({ status: "running", attempt: previous.attempt + 1, reservedTokens: RESERVATION, updatedAt: now })
                         .where(eq(turns.id, previous.id)).returning();
-                    return { turn: retry, revoked, observed };
+                    return { turn: retry, revoked, observed, adaptiveTask: conversation.adaptiveTask };
                 }
                 const [added] = await tx.insert(turns).values({
                     conversationId: conversation.id, siteId: agent.site.id, requestId, question, status: "running",
                     reservedTokens: RESERVATION, createdAt: now, updatedAt: now,
                 }).returning();
-                return { turn: added, revoked, observed };
+                return { turn: added, revoked, observed, adaptiveTask: conversation.adaptiveTask };
             });
             reply.header("X-Accel-Buffering", "no");
             if (turn.status === "completed") {
@@ -452,16 +601,23 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                     } : undefined;
                     const interfacePage = !revoked && await approvedPage(db, runtime, browserUrl);
                     const validObservation = interfacePage && observed && interfacePage.revision === observed.revision ? observed.data : undefined;
-                    const registered = interfacePage ? await eligibleNavigationPages(db, { orgId: agent.site.orgId, siteId: agent.site.id }, new URL(browserUrl), !!runtime.claims.identity, path => path === interfacePage.route || !path.includes(":")
+                    const needsGraph = interfacePage && (wantsAdaptiveTask(question) || isLocationQuestion(question)
+                        || interfacePage.active.elements.some(element => element.readable && element.destination));
+                    const registered = needsGraph ? await eligibleNavigationPages(db, { orgId: agent.site.orgId, siteId: agent.site.id }, new URL(browserUrl), !!runtime.claims.identity, path => path === interfacePage.route || !path.includes(":")
                         && (!agent.definition.targeting.pageRules.length || matchesRules(path, agent.definition.targeting.pageRules))) : [];
-                    const graph = interfacePage ? buildNavigationGraph(registered) : undefined;
-                    const current = interfacePage && graph?.pages.find(page => page.id === interfacePage.id && page.revision === interfacePage.revision);
+                    const graph = needsGraph ? buildNavigationGraph(registered) : undefined;
+                    const current = interfacePage && (graph ? graph.pages.find(page => page.id === interfacePage.id && page.revision === interfacePage.revision)
+                        : { id: interfacePage.id, name: interfacePage.name, definition: interfacePage.active });
                     const interfaceContext = current ? { name: current.name, definition: current.definition,
                         observation: validObservation?.elements, structure: validObservation?.structure,
                         related: (graph?.edges.get(current.id) ?? []).slice(0, 4).flatMap(({ to }) => graph?.pages.find(page => page.id === to.id) ?? []) } : undefined;
+                    const taskProgressQuestion = /^(?:continue|resume|what(?:'s| is) next|how do i continue)[?.! ]*$/i.test(question.trim());
+                    const currentTask = !revoked && !workflow && taskProgressQuestion && adaptiveTask && taskStatus(adaptiveTask) === "guiding"
+                        ? await taskInstruction(db, runtime, adaptiveTask, interfacePage || null) : undefined;
+                    const taskContext = currentTask?.valid && currentTask.instruction ? { instruction: currentTask.instruction, highlight: currentTask.target } : undefined;
                     const result = await answerFromKnowledge({
                         db, scope: { orgId: agent.site.orgId, siteId: agent.site.id }, config: agent.definition.geoAgent, provider, embedder,
-                        publicOnly: true, question, history, productContext, interfaceContext, navigation: graph && current ? { graph, source: current.id } : undefined, signal,
+                        publicOnly: true, question, history, productContext, interfaceContext, taskContext, navigation: graph && current ? { graph, source: current.id } : undefined, signal,
                         skillAccess: { origin: agent.origin, verifiedIdentity: runtime.claims.identity, permitted: !revoked }, onDelta(text) {
                             signal.throwIfAborted();
                             firstDeltaMs ??= Math.round(performance.now() - started);
@@ -493,7 +649,17 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                                 }
                             }
                         }
-                        if (!answer.actions.length && !workflow && !revoked && interfacePage && interfacePage.active.liveEnabled && result.highlight) {
+                        if (!answer.actions.length && !workflow && !revoked && result.taskPlan) {
+                            const conversation = await loadConversation(tx, runtime, turn.conversationId);
+                            if (!conversation.guidanceRevokedAt && acceptsNewTask(conversation.adaptiveTask)) {
+                                const expiresAt = Math.min(Date.now() + 20 * 60_000, conversation.expiresAt.getTime());
+                                const task = { schemaVersion: 1, id: randomUUID(), goal: question, plan: result.taskPlan,
+                                    revision: 1, step: 0, status: "ready", expiresAt };
+                                await tx.update(conversations).set({ adaptiveTask: task }).where(eq(conversations.id, conversation.id));
+                                answer.actions = [taskOffer.parse({ type: "start_task", actionId: task.id, label: "Guide me through this", expiresAt })];
+                            }
+                        }
+                        if (!answer.actions.length && !workflow && !revoked && !taskContext && interfacePage && interfacePage.active.liveEnabled && result.highlight) {
                             const freshPage = await approvedPage(tx, runtime, browserUrl);
                             const target = freshPage?.revision === interfacePage.revision && freshPage.active.elements.find(element => element.id === result.highlight && canHighlight(element));
                             if (target && result.message.includes(target.label)) {
@@ -656,6 +822,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                     ? "Screen access is unavailable on this page" : "No unique approved control matched the question",
             },
             navigation: result.navigation && navigationSummary(result.navigation),
+            adaptiveTask: result.taskPlan && { source: result.taskPlan.kind, available: true, instruction: result.taskInstruction },
             candidates: result.candidates, documentation: result.documentation, retrievalMs: result.retrievalMs, reasoning: result.reasoning, permitted };
     });
     app.get(`${adminPath}/metrics`, { preHandler: admin, errorHandler: respondError }, async (request) => {

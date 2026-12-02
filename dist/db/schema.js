@@ -1269,6 +1269,7 @@ export const geoAgentConversations = sqliteTable("geo_agent_conversations", {
     updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
     screenAccess: text("screen_access", { mode: "json" }).$type(),
     guidanceRevokedAt: integer("guidance_revoked_at", { mode: "timestamp_ms" }),
+    adaptiveTask: text("adaptive_task", { mode: "json" }).$type(),
     expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
 }, table => [
     index("geo_agent_conversations_owner_idx").on(table.siteId, table.experienceId, table.owner, table.updatedAt),

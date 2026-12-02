@@ -45,6 +45,16 @@ function textIn(root: HtmlNode): string {
       length++;
     }
     const nodes = children(node);
+    if (element(node) && node.tagName === "ol" && !attr(node, "start") && attr(node, "reversed") === undefined) {
+      const items = nodes.filter(child => element(child) && child.tagName === "li");
+      if (items.length >= 2 && items.length <= 6 && items.every(item => element(item) && attr(item, "value") === undefined
+        && attr(item, "hidden") === undefined && attr(item, "aria-hidden") !== "true"
+        && !children(item).some(child => element(child) && BLOCK.has(child.tagName)))) {
+        const numbered = items.map((item, index) => `${index + 1}. ${textIn(item)}`).join("\n");
+        pending.push(numbered);
+        continue;
+      }
+    }
     for (let i = nodes.length - 1; i >= 0; i--) pending.push(nodes[i]);
   }
   return clean(pieces.join("").slice(0, MAX_TEXT).replace(/[^\S\n]+/g, " ").replace(/ *\n */g, "\n").replace(/\n{3,}/g, "\n\n"));
@@ -120,7 +130,7 @@ export function chunkDocument(document: KnowledgeDocument, size = 360, overlap =
   if (overlap < 0 || overlap >= size) throw new Error("invalid_chunk_window");
   const chunks: { heading: string | null; content: string }[] = [];
   for (const section of document.sections) {
-    const segments = section.content.split(/\n{2,}|(?<=[.!?])\s+(?=\p{Lu})/u).flatMap(segment => {
+    const segments = section.content.split(/\n{2,}|\n(?=\d{1,2}[.)][^\S\n])|(?<=[.!?])\s+(?=\p{Lu})/u).flatMap(segment => {
       const pieces: string[] = [];
       const words = segment.match(/\S+/g) ?? [];
       for (let start = 0; start < words.length; start += size) pieces.push(words.slice(start, start + size).join(" "));

@@ -3,11 +3,12 @@ import { eq } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import { createTestApp, signup } from "./helpers.js";
 import { env } from "../src/config.js";
-import { pageDefinitions, sessionEvents, sites } from "../src/db/schema.js";
+import { knowledgeSources, pageDefinitions, sessionEvents, sites } from "../src/db/schema.js";
 import { matchInterfaceRoute, observationInput } from "../src/lib/interfaceKnowledge/contracts.js";
 import { currentInterfacePage } from "../src/lib/interfaceKnowledge/registry.js";
 import { interfaceEvidence } from "../src/lib/interfaceKnowledge/reasoning.js";
 import { supportsClaim } from "../src/lib/geoAgent/evidence.js";
+import { processKnowledgeJob } from "../src/lib/knowledge/jobs.js";
 
 const origin = "https://example.test";
 const button = { role: "button", category: "Controls", label: "Create project", description: "Opens the project creation form.", selectors: [] };
@@ -268,6 +269,102 @@ describe("visitor screen access", () => {
       const stored = await ctx.db.query.geoAgentTurns.findMany();
       const serialized = JSON.stringify(stored);
       for (const forbidden of ["private fixture", "example-record", ticket, element.id]) expect(serialized).not.toContain(forbidden);
+    } finally { await ctx.app.close(); ctx.cleanup(); }
+  });
+});
+
+describe("adaptive guidance", () => {
+  it("retrieves approved docs despite a missing route and revalidates the task on every request", async () => {
+    const ctx = await setup();
+    try {
+      const admin = `/orgs/${ctx.owner.org.id}/sites/${ctx.site.id}`;
+      const createPage = async (name: string, route: string, destination?: string) => {
+        const registered = await ctx.app.inject({ method: "POST", url: ctx.base, headers: ctx.headers, payload: { name, route, url: origin + route } });
+        expect(registered.statusCode, registered.body).toBe(201);
+        const url = `${ctx.base}/${registered.json().page.id}`;
+        if (destination) {
+          const { page } = (await ctx.app.inject({ url, headers: ctx.headers })).json();
+          const edited = await ctx.app.inject({ method: "PATCH", url, headers: ctx.headers, payload: { version: 1, draft: { ...page.draft, elements: [{
+            id: randomUUID(), role: "link", category: "Navigation", label: "Security shortcut", readable: true,
+            description: "", selectors: [], destination,
+          }] } } });
+          expect(edited.statusCode, edited.body).toBe(200);
+        }
+        const approved = await ctx.app.inject({ method: "POST", url: url + "/approve", headers: ctx.headers, payload: { version: destination ? 2 : 1 } });
+        expect(approved.statusCode, approved.body).toBe(200);
+      };
+      await createPage("Dashboard", "/dashboard");
+      await createPage("Two-factor authentication", "/security");
+      await createPage("Account options", "/account-options", "/security");
+      await createPage("Workspace tools", "/workspace-tools", "/security");
+      const source = await ctx.app.inject({ method: "POST", url: admin + "/knowledge/sources", headers: ctx.headers, payload: {
+        type: "manual", visibility: "public", name: "Two-factor authentication", config: {
+          title: "Two-factor authentication", content: "1. Open Settings.\n2. Select Security.\n3. Find Two-factor authentication.",
+        },
+      } });
+      expect(source.statusCode, source.body).toBe(201);
+      await processKnowledgeJob(ctx.db, null, new AbortController().signal);
+      const created = await ctx.app.inject({ method: "POST", url: admin + "/experiences", headers: ctx.headers,
+        payload: { kind: "widget", widgetType: "geo_agent", name: "Adaptive Geo", builderMode: "geo_agent" } });
+      expect(created.statusCode, created.body).toBe(201);
+      const widget = created.json();
+      const draft = (await ctx.app.inject({ url: `${admin}/experiences/${widget.id}`, headers: ctx.headers })).json().draftVersion;
+      const changed = await ctx.app.inject({ method: "PATCH", url: `${admin}/experiences/${widget.id}`, headers: ctx.headers,
+        payload: { revision: draft.revision, definition: { ...draft.definition, geoAgent: { ...draft.definition.geoAgent, sourceIds: [source.json().source.id] } } } });
+      expect(changed.statusCode, changed.body).toBe(200);
+      const revision = changed.json().draftVersion.revision;
+      const published = await ctx.app.inject({ method: "POST", url: `${admin}/experiences/${widget.id}/publish`, headers: ctx.headers,
+        payload: { draftVersionId: draft.id, revision } });
+      expect(published.statusCode, published.body).toBe(200);
+      const base = `/public/sites/${ctx.site.siteId}/geo-agent/${widget.id}`;
+      const session = (await ctx.app.inject({ method: "POST", url: base + "/session", headers: { origin }, payload: { url: origin + "/dashboard" } })).json();
+      const headers = { origin, authorization: "Bearer " + session.token };
+      const request = (path: string, payload?: object, route = "/dashboard") =>
+        ctx.app.inject({ method: "POST", url: base + path + "?url=" + encodeURIComponent(origin + route), headers, payload });
+      const { conversationId } = (await request("/conversations")).json();
+      const path = `/conversations/${conversationId}`;
+      const information = await request(path + "/messages", { question: "Where can I configure two-factor authentication?", requestId: randomUUID() });
+      const informationAnswer = JSON.parse(information.body.trim().split("\n").at(-1)!).result;
+      expect(informationAnswer.message).toContain("Select Security.");
+      expect(informationAnswer.actions).toEqual([]);
+      expect((await ctx.db.query.geoAgentConversations.findFirst()).adaptiveTask).toBeNull();
+      const response = await request(path + "/messages", { question: "Help me configure two-factor authentication", requestId: randomUUID() });
+      const answer = JSON.parse(response.body.trim().split("\n").at(-1)!).result;
+      expect(answer.message).toContain("Select Security.");
+      expect(answer.citations).toHaveLength(1);
+      const [offer] = answer.actions;
+      expect(offer).toMatchObject({ type: "start_task", label: "Guide me through this" });
+      const send = (event: string, revision?: number, route?: string) => request(path + "/task", { event, taskId: offer.actionId, revision }, route);
+      expect((await send("arrive", 1)).statusCode).toBe(409);
+      const accepted = await send("accept");
+      expect(accepted.statusCode, accepted.body).toBe(200);
+      expect(accepted.json()).toMatchObject({ status: "guiding", instruction: "Open Settings.", revision: 2 });
+      const replay = await send("accept");
+      expect(replay.json()).toMatchObject({ revision: 2, step: 1 });
+      const arrived = await send("arrive", 2, "/unregistered");
+      expect(arrived.json()).toMatchObject({ step: 1, instruction: "Open Settings." });
+      expect(arrived.json()).not.toHaveProperty("highlight");
+      const next = await send("continue", 2, "/unregistered");
+      expect(next.json()).toMatchObject({ step: 2, instruction: "Select Security.", revision: 3 });
+      expect((await send("continue", 2, "/unregistered")).statusCode).toBe(409);
+      await ctx.db.update(knowledgeSources).set({ enabled: false }).where(eq(knowledgeSources.id, source.json().source.id));
+      const blocked = await send("arrive", 3, "/security");
+      expect(blocked.json()).toMatchObject({ status: "blocked", reason: "The approved procedure is no longer available." });
+      expect((await send("cancel", blocked.json().revision)).json()).toMatchObject({ status: "cancelled" });
+      const routeAnswer = await request(path + "/messages", { question: "Guide me to Two-factor authentication", requestId: randomUUID() }, "/account-options");
+      const [routeOffer] = JSON.parse(routeAnswer.body.trim().split("\n").at(-1)!).result.actions;
+      expect(routeOffer).toMatchObject({ type: "start_task" });
+      const routeEvent = (event: string, route: string, revision?: number) =>
+        request(path + "/task", { event, taskId: routeOffer.actionId, revision }, route);
+      const routeAccepted = await routeEvent("accept", "/account-options");
+      expect(routeAccepted.json()).toMatchObject({ status: "guiding", revision: 2, step: 1 });
+      const samePage = await routeEvent("continue", "/account-options", 2);
+      expect(samePage.json()).toMatchObject({ status: "guiding", revision: 2, step: 1 });
+      const replanned = await routeEvent("arrive", "/workspace-tools", 2);
+      expect(replanned.json()).toMatchObject({ status: "guiding", revision: 3, reason: "Route updated for your current page." });
+      const completed = await routeEvent("arrive", "/security", 3);
+      expect(completed.json()).toMatchObject({ status: "completed", instruction: "You reached the requested page." });
+      expect(ctx.generate).not.toHaveBeenCalled();
     } finally { await ctx.app.close(); ctx.cleanup(); }
   });
 });

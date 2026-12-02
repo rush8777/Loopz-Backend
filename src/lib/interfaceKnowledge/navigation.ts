@@ -1,4 +1,4 @@
-import { and, asc, eq, isNotNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import type { DbExecutor } from "../../db/client.js";
 import { interfacePages } from "../../db/schema.js";
 import { isLocationQuestion } from "../geoAgent/highlight.js";
@@ -13,11 +13,11 @@ type Edge = { from: Page; to: Page; control: InterfaceElement };
 export type NavigationGraph = ReturnType<typeof buildNavigationGraph>;
 
 export async function eligibleNavigationPages(db: DbExecutor, scope: { orgId: string; siteId: string }, origin: URL,
-  verified: boolean, eligiblePath: (path: string) => boolean): Promise<Page[]> {
+  verified: boolean, eligiblePath: (path: string) => boolean, pageIds?: string[]): Promise<Page[]> {
   const rows = await db.select({ id: interfacePages.id, name: interfacePages.name, route: interfacePages.route,
     revision: interfacePages.revision, active: interfacePages.active, launchUrl: interfacePages.launchUrl })
     .from(interfacePages).where(and(pageScope(scope), eq(interfacePages.enabled, true), eq(interfacePages.archived, false),
-      isNotNull(interfacePages.revision), verified ? undefined : sql`json_extract(${interfacePages.active}, '$.audience') = 'all'`))
+      pageIds ? inArray(interfacePages.id, pageIds) : undefined, isNotNull(interfacePages.revision), verified ? undefined : sql`json_extract(${interfacePages.active}, '$.audience') = 'all'`))
     .orderBy(asc(interfacePages.route)).limit(MAX_NAVIGATION_PAGES);
   return rows.flatMap(row => {
     if (!row.revision || !sameInterfaceEnvironment(row.launchUrl, origin) || new URL(row.launchUrl).origin !== origin.origin

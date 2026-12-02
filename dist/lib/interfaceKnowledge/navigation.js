@@ -1,4 +1,4 @@
-import { and, asc, eq, isNotNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { interfacePages } from "../../db/schema.js";
 import { isLocationQuestion } from "../geoAgent/highlight.js";
 import { interfaceDefinition } from "./contracts.js";
@@ -6,10 +6,10 @@ import { pageScope } from "./registry.js";
 import { sameInterfaceEnvironment } from "./pageUrl.js";
 export const MAX_NAVIGATION_PAGES = 250;
 const MAX_HOPS = 6;
-export async function eligibleNavigationPages(db, scope, origin, verified, eligiblePath) {
+export async function eligibleNavigationPages(db, scope, origin, verified, eligiblePath, pageIds) {
     const rows = await db.select({ id: interfacePages.id, name: interfacePages.name, route: interfacePages.route,
         revision: interfacePages.revision, active: interfacePages.active, launchUrl: interfacePages.launchUrl })
-        .from(interfacePages).where(and(pageScope(scope), eq(interfacePages.enabled, true), eq(interfacePages.archived, false), isNotNull(interfacePages.revision), verified ? undefined : sql `json_extract(${interfacePages.active}, '$.audience') = 'all'`))
+        .from(interfacePages).where(and(pageScope(scope), eq(interfacePages.enabled, true), eq(interfacePages.archived, false), pageIds ? inArray(interfacePages.id, pageIds) : undefined, isNotNull(interfacePages.revision), verified ? undefined : sql `json_extract(${interfacePages.active}, '$.audience') = 'all'`))
         .orderBy(asc(interfacePages.route)).limit(MAX_NAVIGATION_PAGES);
     return rows.flatMap(row => {
         if (!row.revision || !sameInterfaceEnvironment(row.launchUrl, origin) || new URL(row.launchUrl).origin !== origin.origin
