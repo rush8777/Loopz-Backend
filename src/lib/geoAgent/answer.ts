@@ -1,3 +1,4 @@
+import type { HighlightAction } from "./highlight.js";
 import { interfaceEvidence, type ApprovedInterface } from "../interfaceKnowledge/reasoning.js";
 import type { GuidanceAction } from "./guidanceContract.js";
 import { skillClarificationPrefix } from "../skills/ranking.js";
@@ -15,7 +16,7 @@ import { requestEmbeddings } from "./queryEmbeddings.js";
 
 export type { Citation } from "./evidence.js";
 export type GeoAgentAnswer = {
-  schemaVersion: 1; conversationId: string; messageId: string; message: string; citations: Citation[]; actions: GuidanceAction[];
+  schemaVersion: 1; conversationId: string; messageId: string; message: string; citations: Citation[]; actions: (GuidanceAction | HighlightAction)[];
 };
 
 type Diagnostic =
@@ -60,6 +61,7 @@ export async function answerFromKnowledge(options: {
     message: accepted.join("\n"), citations: [...citationsById.values()],
     tokens: embeddings.usage.tokens + (usage?.usage.totalTokens ?? 0),
     provider: usage?.provider ?? null, model: usage?.model ?? null,
+    highlight: interfaceResult?.highlight,
     diagnostics, retrievalMs,
     reasoning: { flags: [...flags], providerCalls, embeddingCalls: embeddings.usage.calls,
       interfaceFacts: interfaceResult?.evidence.filter(item => item.kind === "interface").length ?? 0,

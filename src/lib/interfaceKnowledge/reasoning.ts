@@ -1,3 +1,4 @@
+import { canHighlight, isLocationQuestion } from "../geoAgent/highlight.js";
 import type { GeoEvidence } from "../geoAgent/evidence.js";
 import type { InterfaceDefinition, InterfaceObservation } from "./contracts.js";
 
@@ -28,7 +29,7 @@ export function interfaceEvidence(context: ApprovedInterface, question: string) 
       const score = terms.reduce((total, term) => total + scoreTerm(term), 0)
         + supportingTerms.reduce((total, term) => total + scoreTerm(term) * 0.5, 0);
       const destination = context.related?.find(related => related.route === element.destination)?.name;
-      return { element, page: page.name, parent, destination, score, live: page === context ? observations.get(element.id) : undefined };
+      return { element, page: page.name, current: page === context, parent, destination, score, live: page === context ? observations.get(element.id) : undefined };
     });
   }).filter(match => match.score >= 4).sort((a, b) => b.score - a.score).slice(0, 4);
   const evidence: GeoEvidence[] = [];
@@ -76,5 +77,8 @@ export function interfaceEvidence(context: ApprovedInterface, question: string) 
   const immutable = evidence.filter(item => item.kind === "interface");
   // A state question without a fresh matching signal may still use documentation
   // or approved interface metadata, but cannot assert that a control is visible.
-  return { evidence: stateQuestion && !direct ? immutable : evidence, direct, fallback };
+  const best = ranked[0];
+  const highlight = !stateQuestion && isLocationQuestion(request) && best?.current && best.score > (ranked[1]?.score ?? 0)
+    && canHighlight(best.element) && best.live?.enabled !== false ? best.element.id : undefined;
+  return { highlight, evidence: stateQuestion && !direct ? immutable : evidence, direct, fallback };
 }

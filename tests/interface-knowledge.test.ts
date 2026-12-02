@@ -233,6 +233,17 @@ describe("visitor screen access", () => {
       expect(await ask(randomUUID(), snapshot)).toContain("can’t verify its current state");
       expect(ctx.generate).not.toHaveBeenCalled();
 
+      const location = await call("POST", path + "/messages", { question: "Where is the project filter?", requestId: randomUUID() });
+      const [action] = JSON.parse(location.body.trim().split("\n").at(-1)!).result.actions;
+      expect(action).toMatchObject({ type: "highlight_element", label: "Show me where" });
+      expect(Object.keys(action)).toHaveLength(4);
+      expect((await call("POST", path + "/highlight", { actionId: randomUUID(), consent })).statusCode).toBe(410);
+      expect((await call("POST", path + "/highlight", { actionId: action.actionId, consent: randomUUID() })).statusCode).toBe(403);
+      expect((await call("POST", path + "/highlight", { actionId: action.actionId, consent, selectors: [".secret"] })).statusCode).toBe(400);
+      const target = await call("POST", path + "/highlight", { actionId: action.actionId, consent });
+      expect(target.statusCode, target.body).toBe(200);
+      expect(target.json().target).toMatchObject({ label: "Project filter", role: "combobox" });
+
       const forgedRequest = randomUUID();
       const forged = (await getTicket(consent, forgedRequest)).json();
       expect(await ask(forgedRequest, { ...snapshot, ticket: forged.ticket, elements: [{ id: "a".repeat(32), expanded: true }] })).toContain("can’t verify");
@@ -253,6 +264,7 @@ describe("visitor screen access", () => {
       expect(disabled.statusCode).toBe(200);
       expect(await ask(withdrawnRequest, { ...snapshot, ticket: withdrawnTicket.ticket, elements: [{ id: withdrawnTicket.policy.elements[0].id, expanded: true }] })).not.toContain("appears open");
       expect((await getTicket(beforeWithdrawal, randomUUID())).statusCode).toBe(403);
+      expect((await call("POST", path + "/highlight", { actionId: action.actionId, consent: beforeWithdrawal })).statusCode).toBe(403);
       const stored = await ctx.db.query.geoAgentTurns.findMany();
       const serialized = JSON.stringify(stored);
       for (const forbidden of ["private fixture", "example-record", ticket, element.id]) expect(serialized).not.toContain(forbidden);

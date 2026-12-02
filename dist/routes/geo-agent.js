@@ -1,3 +1,4 @@
+import { canHighlight, highlightAction, highlightId } from "../lib/geoAgent/highlight.js";
 import { consumeScreen, readPolicy, SCREEN_CONSENT_MS, SCREEN_TICKET_MS } from "../lib/interfaceKnowledge/screen.js";
 import { currentInterfacePage } from "../lib/interfaceKnowledge/registry.js";
 import { acceptGuidance, guidanceAction, guidanceClaim, guidanceEvent, liveGuidanceStates, recommendationDurationMs } from "../lib/geoAgent/guidanceContract.js";
@@ -130,6 +131,42 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 await tx.update(conversations).set({ screenAccess: { ...access, ticket, requestId: input.requestId, ticketExpiresAt: Date.now() + SCREEN_TICKET_MS } })
                     .where(eq(conversations.id, conversation.id));
                 return { ticket, policy: readPolicy(page, ticket) };
+            });
+        });
+        const highlightPath = "/conversations/:conversationId/highlight";
+        routes.post(highlightPath, { config: { rateLimit: { max: 30, timeWindow: "1 minute" } } }, async (request) => {
+            const { conversationId } = request.params;
+            const { url } = z.object({ url: pageSchema }).parse(request.query);
+            const input = z.object({ actionId: z.uuid(), consent: z.uuid(), identityToken: z.string().max(5000).optional() }).strict().parse(request.body);
+            return runEntitlementTransaction(db, async (tx) => {
+                const runtime = await authorize(request, false, tx);
+                const conversation = await loadConversation(tx, runtime, conversationId);
+                const key = runtime.agent.definition.geoAgent.identityPublicKey;
+                if (runtime.claims.identity && (!key || !input.identityToken ||
+                    verifyCustomerIdentity(input.identityToken, key, runtime.agent.site.publicId) !== runtime.claims.identity)) {
+                    throw new GeoError(401, "invalid_visitor_identity");
+                }
+                const page = !conversation.guidanceRevokedAt && await approvedPage(tx, runtime, url);
+                const access = conversation.screenAccess;
+                if (!page || !page.active.liveEnabled || !access || access.consent !== input.consent || access.expiresAt <= Date.now() ||
+                    access.pageId !== page.id || access.revision !== page.revision)
+                    throw new GeoError(403, "screen_unavailable");
+                const [guide] = await tx.select({ id: guidanceSessions.id }).from(guidanceSessions).where(and(sessionScope(runtime, conversation.id), inArray(guidanceSessions.state, liveGuidanceStates), gte(guidanceSessions.expiresAt, new Date()))).limit(1);
+                if (guide)
+                    throw new GeoError(409, "guidance_already_active");
+                const [turn] = await tx.select({ id: turns.id, answer: turns.answer }).from(turns).where(and(eq(turns.conversationId, conversation.id), eq(turns.status, "completed"), sql `json_extract(${turns.answer}, '$.actions[0].actionId') = ${input.actionId}`)).limit(1);
+                const action = highlightAction.safeParse(turn?.answer?.actions?.[0]);
+                if (!turn || !action.success || action.data.expiresAt <= Date.now())
+                    throw new GeoError(410, "highlight_expired");
+                const target = page.active.elements.find(element => canHighlight(element) && input.actionId === highlightId({
+                    turn: turn.id, owner: runtime.claims.sub, widgetVersion: runtime.agent.version.id, page: page.id,
+                    revision: page.revision, element: element.id, expiresAt: action.data.expiresAt,
+                }));
+                if (!target)
+                    throw new GeoError(410, "highlight_expired");
+                const { label, role, container, selectors, parentLabel } = target;
+                return { page: page.route, revision: page.revision, target: { label, role, container, selectors, parentLabel },
+                    expiresAt: Math.min(action.data.expiresAt, access.expiresAt, Date.now() + 20_000) };
             });
         });
         async function activeGuidance(request, instanceId, connection) {
@@ -409,7 +446,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                     const validObservation = interfacePage && observed && interfacePage.revision === observed.revision ? observed.data : undefined;
                     const related = interfacePage ? await Promise.all([...new Set(interfacePage.active.elements.flatMap(element => element.readable && element.destination && element.destination !== interfacePage.route ? [element.destination] : []))].slice(0, 4).map(async (path) => {
                         const target = new URL(path, browserUrl).toString();
-                        const targetAgent = await loadPublishedAgent(db, agent.site.id, agent.experience.id, target, agent.origin);
+                        const targetAgent = await loadPublishedAgent(db, agent.site.publicId, agent.experience.id, target, agent.origin);
                         if (!targetAgent || targetAgent.version.id !== agent.version.id)
                             return null;
                         return approvedPage(db, runtime, target);
@@ -449,6 +486,16 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                                         answer.message = result.message + entryNotice;
                                     }
                                 }
+                            }
+                        }
+                        if (!answer.actions.length && !workflow && !revoked && interfacePage && interfacePage.active.liveEnabled && result.highlight) {
+                            const target = interfacePage.active.elements.find(element => element.id === result.highlight && canHighlight(element));
+                            if (target && result.message.includes(target.label)) {
+                                const expiresAt = Date.now() + recommendationDurationMs;
+                                answer.actions = [highlightAction.parse({ type: "highlight_element", label: "Show me where", expiresAt,
+                                        actionId: highlightId({ turn: turn.id, owner: runtime.claims.sub, widgetVersion: agent.version.id,
+                                            page: interfacePage.id, revision: interfacePage.revision, element: target.id, expiresAt }),
+                                    })];
                             }
                         }
                         const [updated] = await tx.update(turns).set({

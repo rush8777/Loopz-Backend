@@ -38,6 +38,7 @@ export async function answerFromKnowledge(options) {
         message: accepted.join("\n"), citations: [...citationsById.values()],
         tokens: embeddings.usage.tokens + (usage?.usage.totalTokens ?? 0),
         provider: usage?.provider ?? null, model: usage?.model ?? null,
+        highlight: interfaceResult?.highlight,
         diagnostics, retrievalMs,
         reasoning: { flags: [...flags], providerCalls, embeddingCalls: embeddings.usage.calls,
             interfaceFacts: interfaceResult?.evidence.filter(item => item.kind === "interface").length ?? 0,
