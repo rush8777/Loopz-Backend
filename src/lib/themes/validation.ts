@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { presentationsSchema } from "./presentation.js";
 import { THEME_COMPONENTS, THEME_CONTROLS } from "./types.js";
 
 const color = z.string().trim().min(1).max(40).regex(/^(#[0-9a-f]{3,8}|(?:rgb|hsl)a?\([0-9.,%\s-]+\)|[a-z]{1,20})$/i);
@@ -53,7 +54,7 @@ export const foundationPatchSchema = z.object({
 export const designSystemSchema = z.object({
   version: z.literal(2), colors: designColors, typography: designTypography, radii, shadows: designShadows,
   surfaceFinish: z.literal("glass").optional(),
-  spacing: spacing.optional(), width: z.number().int().min(200).max(960).optional(), focusColor: designColor.optional(), motion: motion.optional(), shared: shared.optional(), components: components.optional(),
+  spacing: spacing.optional(), width: z.number().int().min(200).max(960).optional(), focusColor: designColor.optional(), motion: motion.optional(), shared: shared.optional(), components: components.optional(), presentations: presentationsSchema.optional(),
 }).strict();
 
 const legacyTheme = z.object({

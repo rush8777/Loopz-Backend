@@ -1,3 +1,4 @@
+import { defaultThemeLayoutKey } from "../lib/themes/presentation.js";
 import { generateSurveyProposal } from "../lib/experiences/structuredSurveyAi.js";
 import type { AiProvider } from "../lib/ai/providers/types.js";
 import { deliveryConfig, geoAgentConfig } from "../lib/geoAgent/config.js";
@@ -35,7 +36,7 @@ import { onsiteId } from "../lib/experiences/onsiteDocument.js";
 import { EXPERIENCE_TEMPLATES, SAVED_LAYOUT_ID, resolveTemplate, templatesFor, type ExperienceTemplateSummary, type VisualPresetId } from "../lib/experiences/templateRegistry.js";
 import { applyExperienceLayout, captureExperienceLayout, type ExperienceLayout } from "../lib/experiences/layoutTemplate.js";
 import { presetTokens } from "../lib/themes/presets.js";
-import { authoringThemeSnapshot, componentTheme, THEME_COMPONENTS, type ThemeComponent, type VisualThemeState } from "../lib/themes/types.js";
+import { authoringThemeSnapshot, THEME_COMPONENTS, type ThemeComponent, type VisualThemeState } from "../lib/themes/types.js";
 import { siteThemeTokensSchema } from "../lib/themes/validation.js";
 
 const SUPPORTED_WIDGET_TYPES: ExperienceWidgetType[] = ["anchored_card", "toast", "cursor_follow", "modal", "slideout", "hotspot", "banner", "survey", "geo_agent"];
@@ -162,6 +163,7 @@ function onsiteBuilder(content: ExperienceContent, widgetType: string, template?
   }
   const builder: WidgetBuilderState = { version: 1, projectData: {}, html: "", css: "" };
   applyOnsiteDocument(builder, inheritThemeDefaults(document), widgetType as WidgetType);
+  builder.projectData.defaultThemeLayout = defaultThemeLayoutKey(builder.html, builder.css);
   return builder;
 }
 
@@ -410,6 +412,8 @@ function matchesLayout(layout: ExperienceLayout, kind: ExperienceKind, widgetTyp
   return layout.kind === kind && (layout.kind !== "widget" || layout.widgetType === widgetType);
 }
 
+const themePreviewSamples = new Map<string, { definition: ExperienceDefinition; stepId?: string }>();
+
 function themePreview(component: ThemeComponent, theme: SiteThemeTokens) {
   if (component === "geo_agent") {
     const config = geoAgentConfig.parse({ schemaVersion: 1, themeSnapshot: theme, appearance: {
@@ -419,24 +423,31 @@ function themePreview(component: ThemeComponent, theme: SiteThemeTokens) {
     return { id: component, versionId: "theme-preview", kind: "widget" as const, widgetType: "geo_agent" as const, priority: 0,
       definition: { configuration: deliveryConfig(config) } };
   }
-  const tokens = componentTheme(theme, component);
+  const tokens = authoringThemeSnapshot(theme, component);
   const kind = component === "guide" || component === "checklist" ? component : "widget";
-  const widgetType = component === "guide" || component === "checklist" ? null : component;
+  const widgetType = kind === "widget" ? component as WidgetType : null;
   const template = templatesFor(kind, widgetType)[0];
-  const base = initialDefinition(kind, widgetType, [], tokens, "onsite");
-  const definition = instantiateTemplate(base, kind, widgetType, template?.id ?? "blank", tokens);
+  const sampleKey = component === "modal" && theme.surfaceFinish === "glass" ? "modal-glass" : component;
+  let sample = themePreviewSamples.get(sampleKey);
+  if (!sample) {
+    const base = initialDefinition(kind, widgetType, [], undefined, "onsite");
+    const definition = instantiateTemplate(base, kind, widgetType, template?.id ?? "blank", tokens);
+    let stepId: string | undefined;
+    if ("steps" in definition) {
+      const step = definition.steps.find(step => step.pattern === "anchored_card") ?? definition.steps[0];
+      step.pattern = "anchored_card";
+      step.target = PREVIEW_TARGET;
+      step.builder = onsiteBuilder(step.content, "anchored_card");
+      stepId = step.id;
+    }
+    if ("content" in definition && (widgetType === "anchored_card" || widgetType === "hotspot")) definition.target = PREVIEW_TARGET;
+    sample = { definition, stepId };
+    themePreviewSamples.set(sampleKey, sample);
+  }
+  const definition = structuredClone(sample.definition);
   const { state } = visualTheme(template ?? null, component, { source: "site" }, tokens);
   applyDesign(definition, { ...themedDesign(tokens), ...(widgetType ? { size: defaultWidgetSize(widgetType) } : {}) }, state, template?.id);
-  let stepId: string | undefined;
-  if ("steps" in definition) {
-    const step = definition.steps.find(step => step.pattern === "anchored_card") ?? definition.steps[0];
-    step.pattern = "anchored_card";
-    step.target = PREVIEW_TARGET;
-    step.builder = onsiteBuilder(step.content, "anchored_card");
-    stepId = step.id;
-  }
-  if ("content" in definition && (widgetType === "anchored_card" || widgetType === "hotspot")) definition.target = PREVIEW_TARGET;
-  return { id: component, versionId: "theme-preview", kind, widgetType, priority: 0, definition, stepId };
+  return { id: component, versionId: "theme-preview", kind, widgetType, definition, stepId: sample.stepId };
 }
 
 async function serializeExperience(db: Db, row: typeof experiences.$inferSelect) {
@@ -643,6 +654,11 @@ export function registerExperienceRoutes(app: FastifyInstance, db: Db, aiProvide
       layout = saved.layout;
     }
     const selectedTheme = visualTheme(selectedTemplate, component, theme?.source === "saved" ? undefined : theme, activeTheme, savedStyle);
+    if ("geoAgent" in definition && (savedStyle || activeTheme) && selectedTheme.state.source !== "template") {
+      const themeSnapshot = selectedTheme.tokens;
+      definition.geoAgent = geoAgentConfig.parse({ ...definition.geoAgent, themeSnapshot,
+        appearance: { ...definition.geoAgent.appearance, brandColor: /^#[0-9a-f]{6}$/i.test(themeSnapshot.colors.primary) ? themeSnapshot.colors.primary : definition.geoAgent.appearance.brandColor } });
+    }
     if (parsed.data.builderMode === "onsite" || visualType === "survey") {
       if (layout) applyExperienceLayout(definition, layout);
       else if (!parsed.data.guideCreation) definition = instantiateTemplate(definition, parsed.data.kind, visualType, isLegacyChecklistPreset ? "blank" : parsed.data.template, selectedTheme.tokens);

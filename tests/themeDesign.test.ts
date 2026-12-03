@@ -3,7 +3,7 @@ import { createTestApp, signup } from "./helpers.js";
 import type { AiGenerateInput, AiGenerateResult } from "../src/lib/ai/providers/types.js";
 import { fallbackTheme } from "../src/lib/themes/designSystem.js";
 import { componentTheme } from "../src/lib/themes/types.js";
-import type { CapturedDesign } from "../src/lib/themes/validation.js";
+import { designSystemSchema, type CapturedDesign } from "../src/lib/themes/validation.js";
 
 const evidence: CapturedDesign = {
   version: 2,
@@ -138,6 +138,64 @@ describe("Geo Theme Studio", () => {
     generate.mockResolvedValueOnce(output(JSON.stringify({ scope: "foundation", changes: { colors: { primary: "#333333" } }, explanation: "Changed all buttons." })));
     expect((await ctx.app.inject({ method: "POST", url, headers, payload })).statusCode).toBe(502);
     expect((await ctx.app.inject({ method: "GET", url: `${root}/style-presets`, headers })).json()).toEqual({ presets: [] });
+  });
+
+  it("validates and applies a combined scoped redesign atomically", async () => {
+    const tokens = fallbackTheme(evidence);
+    const url = `${root}/theme-proposals`;
+    const html = '<section class="movcues-widget" data-movcues-widget-type="modal" data-movcues-document-version="1">'
+      + ["heading", "body", "image", "primary", "secondary"].map(slot => `<div data-movcues-content="${slot}"></div>`).join("") + "</section>";
+    const modal = { version: 1, html, css: ".movcues-widget{display:grid;gap:16px;background:linear-gradient(45deg,#123456,#abcabc)} @media (max-width: 420px){.movcues-widget{gap:8px}}" };
+    const checklist = { version: 1, css: ".movcues-widget .movcues-checklist__item{border-radius:12px}" };
+    const proposal = { scope: "widgets", widgets: {
+      modal: { replace_markup: modal, changes: { width: 640 } }, checklist: { replace_markup: checklist },
+    }, explanation: "Coordinated layout and task cards." };
+    generate.mockResolvedValueOnce(output(JSON.stringify(proposal)));
+    const payload = { tokens, revision: 4, request: "Use a bento layout", scope: { widgets: ["modal", "checklist"] } };
+    const response = await ctx.app.inject({ method: "POST", url, headers, payload });
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json()).toMatchObject({ revision: 4, tokens: {
+      colors: tokens.colors, presentations: { modal, checklist }, components: { modal: { width: 640 } },
+    } });
+    const result = response.json().tokens;
+    expect(componentTheme(result, "modal").presentations).toEqual({ modal });
+    const saved = await ctx.app.inject({ method: "POST", url: `${root}/style-presets`, headers, payload: { name: "Bento", tokens: result } });
+    expect(saved.statusCode, saved.body).toBe(201);
+    generate.mockResolvedValueOnce(output(JSON.stringify({ ...proposal, widgets: {
+      ...proposal.widgets, checklist: { replace_markup: { ...checklist, css: "body{color:red}" } },
+    } })));
+    expect((await ctx.app.inject({ method: "POST", url, headers, payload })).statusCode).toBe(502);
+    generate.mockResolvedValueOnce(output(JSON.stringify(proposal)));
+    expect((await ctx.app.inject({ method: "POST", url, headers, payload: { ...payload, scope: "modal" } })).statusCode).toBe(502);
+    expect((await ctx.app.inject({ method: "GET", url: `${root}/style-presets`, headers })).json().presets).toHaveLength(1);
+  });
+
+  it("enforces element scope and forwards only the selected widget source and image", async () => {
+    const tokens = fallbackTheme(evidence);
+    tokens.presentations = { banner: { version: 1, css: ".movcues-widget{color:rebeccapurple}" } };
+    const image = { mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB" };
+    const payload = { tokens, image, request: "Use this orange for the heading", revision: 8, scope: { widget: "modal", element: "heading" } };
+    const url = `${root}/theme-proposals`;
+    generate.mockResolvedValueOnce(output(JSON.stringify({ scope: "element", declarations: "color:#ff8822", explanation: "Changed the heading." })));
+    const response = await ctx.app.inject({ method: "POST", url, headers, payload });
+    expect(response.statusCode, response.body).toBe(200);
+    expect(generate.mock.calls[0][0].image).toEqual(image);
+    expect(generate.mock.calls[0][0].prompt).not.toContain("rebeccapurple");
+    expect(response.json().tokens.presentations.modal.css).toContain('[data-movcues-content="heading"]{color:#ff8822}');
+    generate.mockResolvedValueOnce(output(JSON.stringify({ scope: "element", declarations: "color:orange} .movcues-widget{background:red", explanation: "Invalid scope." })));
+    expect((await ctx.app.inject({ method: "POST", url, headers, payload })).statusCode).toBe(502);
+    expect((await ctx.app.inject({ method: "POST", url, headers, payload: { ...payload, image: { ...image, mimeType: "image/jpeg" } } })).statusCode).toBe(400);
+  });
+
+  it.each([
+    'body .movcues-widget{color:red}',
+    '.movcues-widget{background:url(https://external.example/red)}',
+    '.movcues-widget{position:fixed}',
+    '.movcues-widget button{display:none}',
+    '.movcues-widget button{font-size:0px}',
+    '@keyframes smile{.movcues-widget{color:red}}',
+  ])("rejects unsafe persisted theme CSS %s", css => {
+    expect(designSystemSchema.safeParse({ ...fallbackTheme(evidence), presentations: { modal: { version: 1, css } } }).success).toBe(false);
   });
 
   it("resolves inherited controls before component overrides and retains legacy input", () => {

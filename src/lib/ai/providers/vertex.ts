@@ -33,7 +33,7 @@ export class VertexAiProvider implements AiProvider {
       headers: { authorization: `Bearer ${token.token}`, "content-type": "application/json" },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: input.system }] },
-        contents: [{ role: "user", parts: [{ text: input.prompt }] }],
+        contents: [{ role: "user", parts: [{ text: input.prompt }, ...(input.image ? [{ inlineData: input.image }] : [])] }],
         generationConfig: { responseMimeType: "application/json", maxOutputTokens: input.maxOutputTokens ?? 1800, temperature: 0.2 },
       }),
       signal: input.signal,

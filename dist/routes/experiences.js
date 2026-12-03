@@ -1,3 +1,4 @@
+import { defaultThemeLayoutKey } from "../lib/themes/presentation.js";
 import { generateSurveyProposal } from "../lib/experiences/structuredSurveyAi.js";
 import { deliveryConfig, geoAgentConfig } from "../lib/geoAgent/config.js";
 import { skillRegistration } from "../lib/skills/contracts.js";
@@ -29,7 +30,7 @@ import { onsiteId } from "../lib/experiences/onsiteDocument.js";
 import { EXPERIENCE_TEMPLATES, SAVED_LAYOUT_ID, resolveTemplate, templatesFor } from "../lib/experiences/templateRegistry.js";
 import { applyExperienceLayout, captureExperienceLayout } from "../lib/experiences/layoutTemplate.js";
 import { presetTokens } from "../lib/themes/presets.js";
-import { authoringThemeSnapshot, componentTheme, THEME_COMPONENTS } from "../lib/themes/types.js";
+import { authoringThemeSnapshot, THEME_COMPONENTS } from "../lib/themes/types.js";
 import { siteThemeTokensSchema } from "../lib/themes/validation.js";
 const SUPPORTED_WIDGET_TYPES = ["anchored_card", "toast", "cursor_follow", "modal", "slideout", "hotspot", "banner", "survey", "geo_agent"];
 async function loadSiteInOrg(db, siteId, orgId) {
@@ -153,6 +154,7 @@ function onsiteBuilder(content, widgetType, template) {
     }
     const builder = { version: 1, projectData: {}, html: "", css: "" };
     applyOnsiteDocument(builder, inheritThemeDefaults(document), widgetType);
+    builder.projectData.defaultThemeLayout = defaultThemeLayoutKey(builder.html, builder.css);
     return builder;
 }
 function applyFlowSettings(definition, flow) {
@@ -404,6 +406,7 @@ function matchesLayout(layout, kind, widgetType) {
         return layout.kind === "survey";
     return layout.kind === kind && (layout.kind !== "widget" || layout.widgetType === widgetType);
 }
+const themePreviewSamples = new Map();
 function themePreview(component, theme) {
     if (component === "geo_agent") {
         const config = geoAgentConfig.parse({ schemaVersion: 1, themeSnapshot: theme, appearance: {
@@ -413,25 +416,32 @@ function themePreview(component, theme) {
         return { id: component, versionId: "theme-preview", kind: "widget", widgetType: "geo_agent", priority: 0,
             definition: { configuration: deliveryConfig(config) } };
     }
-    const tokens = componentTheme(theme, component);
+    const tokens = authoringThemeSnapshot(theme, component);
     const kind = component === "guide" || component === "checklist" ? component : "widget";
-    const widgetType = component === "guide" || component === "checklist" ? null : component;
+    const widgetType = kind === "widget" ? component : null;
     const template = templatesFor(kind, widgetType)[0];
-    const base = initialDefinition(kind, widgetType, [], tokens, "onsite");
-    const definition = instantiateTemplate(base, kind, widgetType, template?.id ?? "blank", tokens);
+    const sampleKey = component === "modal" && theme.surfaceFinish === "glass" ? "modal-glass" : component;
+    let sample = themePreviewSamples.get(sampleKey);
+    if (!sample) {
+        const base = initialDefinition(kind, widgetType, [], undefined, "onsite");
+        const definition = instantiateTemplate(base, kind, widgetType, template?.id ?? "blank", tokens);
+        let stepId;
+        if ("steps" in definition) {
+            const step = definition.steps.find(step => step.pattern === "anchored_card") ?? definition.steps[0];
+            step.pattern = "anchored_card";
+            step.target = PREVIEW_TARGET;
+            step.builder = onsiteBuilder(step.content, "anchored_card");
+            stepId = step.id;
+        }
+        if ("content" in definition && (widgetType === "anchored_card" || widgetType === "hotspot"))
+            definition.target = PREVIEW_TARGET;
+        sample = { definition, stepId };
+        themePreviewSamples.set(sampleKey, sample);
+    }
+    const definition = structuredClone(sample.definition);
     const { state } = visualTheme(template ?? null, component, { source: "site" }, tokens);
     applyDesign(definition, { ...themedDesign(tokens), ...(widgetType ? { size: defaultWidgetSize(widgetType) } : {}) }, state, template?.id);
-    let stepId;
-    if ("steps" in definition) {
-        const step = definition.steps.find(step => step.pattern === "anchored_card") ?? definition.steps[0];
-        step.pattern = "anchored_card";
-        step.target = PREVIEW_TARGET;
-        step.builder = onsiteBuilder(step.content, "anchored_card");
-        stepId = step.id;
-    }
-    if ("content" in definition && (widgetType === "anchored_card" || widgetType === "hotspot"))
-        definition.target = PREVIEW_TARGET;
-    return { id: component, versionId: "theme-preview", kind, widgetType, priority: 0, definition, stepId };
+    return { id: component, versionId: "theme-preview", kind, widgetType, definition, stepId: sample.stepId };
 }
 async function serializeExperience(db, row) {
     const versions = await db.select().from(experienceVersions).where(eq(experienceVersions.experienceId, row.id)).orderBy(desc(experienceVersions.versionNumber));
@@ -680,6 +690,11 @@ export function registerExperienceRoutes(app, db, aiProvider) {
             layout = saved.layout;
         }
         const selectedTheme = visualTheme(selectedTemplate, component, theme?.source === "saved" ? undefined : theme, activeTheme, savedStyle);
+        if ("geoAgent" in definition && (savedStyle || activeTheme) && selectedTheme.state.source !== "template") {
+            const themeSnapshot = selectedTheme.tokens;
+            definition.geoAgent = geoAgentConfig.parse({ ...definition.geoAgent, themeSnapshot,
+                appearance: { ...definition.geoAgent.appearance, brandColor: /^#[0-9a-f]{6}$/i.test(themeSnapshot.colors.primary) ? themeSnapshot.colors.primary : definition.geoAgent.appearance.brandColor } });
+        }
         if (parsed.data.builderMode === "onsite" || visualType === "survey") {
             if (layout)
                 applyExperienceLayout(definition, layout);

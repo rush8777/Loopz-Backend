@@ -1,6 +1,7 @@
 export interface AiGenerateInput {
   system: string;
   prompt: string;
+  image?: { mimeType: "image/png" | "image/jpeg" | "image/webp"; data: string };
   maxOutputTokens?: number;
   signal?: AbortSignal;
 }

@@ -55,7 +55,10 @@ export class OpenAiProvider {
             headers: { authorization: `Bearer ${this.apiKey}`, "content-type": "application/json" },
             body: JSON.stringify({
                 model: this.model,
-                messages: [{ role: "system", content: input.system }, { role: "user", content: input.prompt }],
+                messages: [{ role: "system", content: input.system }, { role: "user", content: input.image ? [
+                            { type: "text", text: input.prompt },
+                            { type: "image_url", image_url: { url: `data:${input.image.mimeType};base64,${input.image.data}` } },
+                        ] : input.prompt }],
                 response_format: { type: "json_object" },
                 reasoning_effort: this.requestReasoningEffort,
                 max_completion_tokens: input.maxOutputTokens ?? 1800,

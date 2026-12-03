@@ -1,7 +1,11 @@
 export const THEME_COMPONENTS = ["modal", "anchored_card", "survey", "checklist", "banner", "slideout", "toast", "hotspot", "cursor_follow", "guide", "geo_agent"];
 export const THEME_CONTROLS = ["primaryButton", "secondaryButton", "input", "selection", "progress", "closeButton", "checklistItem", "navigation", "validation"];
 export function componentTheme(tokens, component) {
-    const { components, ...base } = structuredClone(tokens);
+    const { components, presentations, ...foundation } = structuredClone(tokens);
+    const base = foundation;
+    const presentation = presentations?.[component];
+    if (presentation)
+        base.presentations = { [component]: presentation };
     const defaults = components?.[component];
     if (!defaults)
         return base;
@@ -36,6 +40,7 @@ export function componentTheme(tokens, component) {
 export function authoringThemeSnapshot(tokens, component) {
     if (tokens.version !== 2 || component !== "guide")
         return componentTheme(tokens, component);
-    return structuredClone({ ...tokens, components: { guide: tokens.components?.guide, modal: tokens.components?.modal } });
+    return structuredClone({ ...tokens, components: { guide: tokens.components?.guide, modal: tokens.components?.modal },
+        ...(tokens.presentations ? { presentations: { guide: tokens.presentations.guide } } : {}) });
 }
 //# sourceMappingURL=types.js.map

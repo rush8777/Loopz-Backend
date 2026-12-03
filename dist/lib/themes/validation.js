@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { presentationsSchema } from "./presentation.js";
 import { THEME_COMPONENTS, THEME_CONTROLS } from "./types.js";
 const color = z.string().trim().min(1).max(40).regex(/^(#[0-9a-f]{3,8}|(?:rgb|hsl)a?\([0-9.,%\s-]+\)|[a-z]{1,20})$/i);
 const namedColors = new Set(`aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue blueviolet brown burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk crimson cyan darkblue darkcyan darkgoldenrod darkgray darkgreen darkgrey darkkhaki darkmagenta darkolivegreen darkorange darkorchid darkred darksalmon darkseagreen darkslateblue darkslategray darkslategrey darkturquoise darkviolet deeppink deepskyblue dimgray dimgrey dodgerblue firebrick floralwhite forestgreen fuchsia gainsboro ghostwhite gold goldenrod gray green greenyellow grey honeydew hotpink indianred indigo ivory khaki lavender lavenderblush lawngreen lemonchiffon lightblue lightcoral lightcyan lightgoldenrodyellow lightgray lightgreen lightgrey lightpink lightsalmon lightseagreen lightskyblue lightslategray lightslategrey lightsteelblue lightyellow lime limegreen linen magenta maroon mediumaquamarine mediumblue mediumorchid mediumpurple mediumseagreen mediumslateblue mediumspringgreen mediumturquoise mediumvioletred midnightblue mintcream mistyrose moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown seagreen seashell sienna silver skyblue slateblue slategray slategrey snow springgreen steelblue tan teal thistle tomato transparent turquoise violet wheat white whitesmoke yellow yellowgreen`.split(" "));
@@ -55,7 +56,7 @@ export const foundationPatchSchema = z.object({
 export const designSystemSchema = z.object({
     version: z.literal(2), colors: designColors, typography: designTypography, radii, shadows: designShadows,
     surfaceFinish: z.literal("glass").optional(),
-    spacing: spacing.optional(), width: z.number().int().min(200).max(960).optional(), focusColor: designColor.optional(), motion: motion.optional(), shared: shared.optional(), components: components.optional(),
+    spacing: spacing.optional(), width: z.number().int().min(200).max(960).optional(), focusColor: designColor.optional(), motion: motion.optional(), shared: shared.optional(), components: components.optional(), presentations: presentationsSchema.optional(),
 }).strict();
 const legacyTheme = z.object({
     version: z.literal(1), colors, typography, radii, shadows, spacing: spacing.optional(),

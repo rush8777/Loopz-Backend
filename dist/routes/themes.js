@@ -237,6 +237,13 @@ export function registerThemeRoutes(app, db, provider = null) {
         const parsed = z.object({
             tokens: siteThemeTokensSchema, request: z.string().trim().min(1).max(1200), scope: editScopeSchema,
             revision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+            image: z.object({ mimeType: z.enum(["image/png", "image/jpeg", "image/webp"]), data: z.string().min(16).max(600_000)
+                    .regex(/^[A-Za-z0-9+/]+={0,2}$/) }).strict().refine(({ mimeType, data }) => {
+                const header = Buffer.from(data.slice(0, 16), "base64");
+                return data.length % 4 === 0 && (mimeType === "image/png" ? header.subarray(0, 8).toString("hex") === "89504e470d0a1a0a"
+                    : mimeType === "image/jpeg" ? header.subarray(0, 3).toString("hex") === "ffd8ff"
+                        : header.toString("ascii", 0, 4) === "RIFF" && header.toString("ascii", 8, 12) === "WEBP");
+            }).optional(),
             history: z.array(z.object({ request: z.string().max(1200), reply: z.string().max(480) }).strict()).max(4).optional(),
         }).strict().safeParse(request.body);
         if (!parsed.success)
@@ -246,9 +253,9 @@ export function registerThemeRoutes(app, db, provider = null) {
         if (!await themeAiUsageAvailable(db, orgId))
             return reply.code(429).send({ error: "ai_daily_limit" });
         const abort = providerSignal(reply);
-        const { tokens, request: prompt, scope, revision, history } = parsed.data;
+        const { tokens, request: prompt, scope, revision, history, image } = parsed.data;
         try {
-            const result = await editTheme(provider, tokens, prompt, scope, abort.signal, history);
+            const result = await editTheme(provider, tokens, prompt, scope, abort.signal, history, image);
             await recordThemeAiUsage(db, { orgId, siteId, userId: request.user.id }, result.result);
             abort.signal.throwIfAborted();
             return { revision, ...result.proposal() };

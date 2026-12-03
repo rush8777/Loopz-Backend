@@ -28,7 +28,7 @@ export class GeminiApiProvider implements AiProvider {
       },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: input.system }] },
-        contents: [{ role: "user", parts: [{ text: input.prompt }] }],
+        contents: [{ role: "user", parts: [{ text: input.prompt }, ...(input.image ? [{ inlineData: input.image }] : [])] }],
         generationConfig: {
           responseMimeType: "application/json",
           maxOutputTokens: input.maxOutputTokens ?? 1800,

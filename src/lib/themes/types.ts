@@ -8,6 +8,12 @@ export interface ThemeComponentStyle {
   background?: string; surface?: string; text?: string; shadow?: ThemeShadow;
 }
 
+export interface ThemePresentation {
+  version: 1;
+  css: string;
+  html?: string;
+}
+
 export interface SiteThemeTokens {
   version: 1 | 2;
   colors: {
@@ -29,6 +35,7 @@ export interface SiteThemeTokens {
   focusColor?: string;
   shared?: Partial<Record<ThemeControl, ThemeControlStyle>>;
   components?: Partial<Record<ThemeComponent, ThemeComponentStyle>>;
+  presentations?: Partial<Record<ThemeComponent, ThemePresentation>>;
 }
 
 export const THEME_COMPONENTS = ["modal", "anchored_card", "survey", "checklist", "banner", "slideout", "toast", "hotspot", "cursor_follow", "guide", "geo_agent"] as const;
@@ -36,7 +43,10 @@ export type ThemeComponent = typeof THEME_COMPONENTS[number];
 export const THEME_CONTROLS = ["primaryButton", "secondaryButton", "input", "selection", "progress", "closeButton", "checklistItem", "navigation", "validation"] as const;
 
 export function componentTheme(tokens: SiteThemeTokens, component: ThemeComponent): SiteThemeTokens {
-  const { components, ...base } = structuredClone(tokens);
+  const { components, presentations, ...foundation } = structuredClone(tokens);
+  const base: SiteThemeTokens = foundation;
+  const presentation = presentations?.[component];
+  if (presentation) base.presentations = { [component]: presentation };
   const defaults = components?.[component];
   if (!defaults) return base;
   base.spacing = defaults.spacing ?? base.spacing;
@@ -60,7 +70,8 @@ export function componentTheme(tokens: SiteThemeTokens, component: ThemeComponen
 
 export function authoringThemeSnapshot(tokens: SiteThemeTokens, component: ThemeComponent): SiteThemeTokens {
   if (tokens.version !== 2 || component !== "guide") return componentTheme(tokens, component);
-  return structuredClone({ ...tokens, components: { guide: tokens.components?.guide, modal: tokens.components?.modal } });
+  return structuredClone({ ...tokens, components: { guide: tokens.components?.guide, modal: tokens.components?.modal },
+    ...(tokens.presentations ? { presentations: { guide: tokens.presentations.guide } } : {}) });
 }
 
 export interface ThemeCaptureEvidence {
