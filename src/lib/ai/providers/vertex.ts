@@ -40,13 +40,15 @@ export class VertexAiProvider implements AiProvider {
     });
     if (!response.ok) throw new Error(`vertex_http_${response.status}`);
     const body = await response.json() as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> }; finishReason?: string }>;
       usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number };
     };
-    const text = body.candidates?.[0]?.content?.parts?.map(part => part.text ?? "").join("");
-    if (!text) throw new Error("vertex_empty_response");
+    const length = body.candidates?.[0]?.finishReason === "MAX_TOKENS";
+    const text = body.candidates?.[0]?.content?.parts?.map(part => part.text ?? "").join("") ?? "";
+    if (!text && !length) throw new Error("vertex_empty_response");
     return {
       text,
+      ...(length && { finishReason: "length" as const }),
       provider: this.name,
       model: this.model,
       usage: {

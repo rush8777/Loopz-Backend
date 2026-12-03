@@ -3,6 +3,7 @@ export interface AiGenerateInput {
   prompt: string;
   image?: { mimeType: "image/png" | "image/jpeg" | "image/webp"; data: string };
   maxOutputTokens?: number;
+  maxHttpAttempts?: number;
   signal?: AbortSignal;
 }
 
@@ -13,6 +14,7 @@ export interface AiGenerateResult {
   usage: { promptTokens: number; completionTokens: number; totalTokens: number };
   /** Provider HTTP attempts for this logical output call, when observable. */
   httpAttempts?: number;
+  finishReason?: "length";
 }
 
 export interface AiProvider {

@@ -49,8 +49,23 @@ const geoProvider: AiProvider = {
     return { text: "", provider: "mock", model: this.model, usage: { promptTokens: 46, completionTokens: 14, totalTokens: 60 } };
   },
 };
+const themeProvider: AiProvider = {
+  name: "mock", model: "theme-repair-integration",
+  async generate({ prompt }) {
+    const { request, repair } = JSON.parse(prompt);
+    if (String(request).startsWith("Slow")) await new Promise(resolve => setTimeout(resolve, 1200));
+    const css = repair?.diagnostics.some((item: { code: string }) => item.code === "preview_overflow")
+      ? ".movcues-widget{position:relative;max-width:100%;background:#432189}"
+      : repair ? ".movcues-widget{background:#432189}.movcues-widget [data-movcues-content=heading]{min-width:850px}"
+      : ".movcues-widget{position:fixed;background:#432189}";
+    return { text: JSON.stringify({ scope: "experience", target: "modal",
+      replace_markup: { version: 1, css }, explanation: "Updated the modal surface." }),
+      provider: this.name, model: this.model, usage: { promptTokens: 60, completionTokens: 70, totalTokens: 130 } };
+  },
+};
 const app = await buildApp(db, env.GUIDE_CAPTURE_ENABLED ? { aiProvider: guideCaptureProvider }
-  : process.env.GEO_AGENT_INTEGRATION === "true" ? { aiProvider: geoProvider, knowledgeEmbedder: null } : {});
+  : process.env.GEO_AGENT_INTEGRATION === "true" ? { aiProvider: geoProvider, knowledgeEmbedder: null }
+  : process.env.THEME_STUDIO_INTEGRATION === "true" ? { aiProvider: themeProvider } : {});
 app.get('/__test__/ready', async () => ({ isolated: true }));
 app.get('/__test__/analytics/:experienceId', async request => {
   const { experienceId } = request.params as { experienceId: string };

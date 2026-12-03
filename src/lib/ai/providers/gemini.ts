@@ -39,11 +39,12 @@ export class GeminiApiProvider implements AiProvider {
     };
 
     let response: Response | undefined; let httpAttempts = 0;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    const maxAttempts = Math.min(input.maxHttpAttempts ?? 3, 3);
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       httpAttempts = attempt + 1;
       response = await this.fetcher(endpoint, request);
       if (response.ok) break;
-      if (![429, 500, 502, 503, 504].includes(response.status) || attempt === 2) {
+      if (![429, 500, 502, 503, 504].includes(response.status) || attempt === maxAttempts - 1) {
         throw new Error(`gemini_http_${response.status}`);
       }
       await wait(400 * 2 ** attempt, input.signal);
@@ -51,14 +52,16 @@ export class GeminiApiProvider implements AiProvider {
     if (!response?.ok) throw new Error(`gemini_http_${response?.status ?? "unknown"}`);
 
     const body = await response.json() as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> }; finishReason?: string }>;
       usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number };
     };
-    const text = body.candidates?.[0]?.content?.parts?.map(part => part.text ?? "").join("");
-    if (!text) throw new Error("gemini_empty_response");
+    const length = body.candidates?.[0]?.finishReason === "MAX_TOKENS";
+    const text = body.candidates?.[0]?.content?.parts?.map(part => part.text ?? "").join("") ?? "";
+    if (!text && !length) throw new Error("gemini_empty_response");
 
     return {
       text,
+      ...(length && { finishReason: "length" as const }),
       provider: this.name,
       model: this.model,
       usage: {

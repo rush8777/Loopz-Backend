@@ -1,7 +1,7 @@
 import { parseFragment, type DefaultTreeAdapterMap } from "parse5";
 import { z } from "zod";
-import { sourceCssErrors, validateSourceMarkup } from "../experiences/sourceMarkup.js";
-import { themeCssIsSafe } from "./presentationCss.js";
+import { validateSourceMarkup } from "../experiences/sourceMarkup.js";
+import { themeCssDiagnostics, type ThemeDiagnostic } from "./presentationCss.js";
 import { THEME_COMPONENTS, type ThemeComponent, type ThemePresentation } from "./types.js";
 
 export const themeElementSelectors = {
@@ -39,37 +39,56 @@ type HtmlNode = DefaultTreeAdapterMap["node"];
 
 export const presentationSchema = z.object({ version: z.literal(1), css: z.string().min(1).max(5000), html: z.string().min(1).max(2400).optional() }).strict();
 
-export function presentationErrors(component: ThemeComponent, presentation: ThemePresentation): string[] {
-  const errors = sourceCssErrors(presentation.css);
-  if (!themeCssIsSafe(presentation.css)) errors.push("Use bounded, widget-local theme CSS and supported visual properties.");
-  if (!presentation.html) return errors;
-  if (native.includes(component)) return [...errors, "Use scoped CSS for this runtime-owned widget."];
-  if (errors.length) return errors;
-  errors.push(...validateSourceMarkup({ html: presentation.html, css: presentation.css, actionBindings: {} },
-    { widgetType: component as Exclude<ThemeComponent, "checklist" | "guide" | "geo_agent">, guide: false }));
-  const seen = new Set<string>();
-  let count = 0;
-  const visit = (node: HtmlNode, depth: number): void => {
-    if ("value" in node && node.value.trim()) errors.push("Reusable designs cannot store sample content.");
-    if ("tagName" in node) {
-      const attrs = new Map(node.attrs.map(attr => [attr.name, attr.value]));
-      if (++count > 32 || depth > 7 || !decorationTags.has(node.tagName) || node.attrs.some(attr => !attributes.has(attr.name))) {
-        errors.push("Use bounded layout markup with no interactive elements or external resources.");
-        return;
-      }
-      const slot = attrs.get("data-movcues-content");
-      if (slot) {
-        if (depth < 2 || !slots.includes(slot) || seen.has(slot) || node.childNodes.length ||
-          attrs.has("aria-hidden") || !["div", "span"].includes(node.tagName)) errors.push("Use one empty div or span for each required slot.");
-        seen.add(slot);
-      }
-      if (attrs.has("aria-hidden") && (attrs.get("aria-hidden") !== "true" || node.childNodes.length || slot || depth < 2)) errors.push("Only empty decoration elements can be hidden from assistive technology.");
+export const themeMarkupContract = { slots, htmlLimit: 2400, maxElements: 32, maxDepth: 7, cssOnly: native };
+
+export function presentationDiagnostics(component: ThemeComponent, presentation: ThemePresentation, newProposal = false): ThemeDiagnostic[] {
+  const issues: ThemeDiagnostic[] = themeCssDiagnostics(presentation.css);
+  const add = (code: string, message: string, details: Partial<ThemeDiagnostic> = {}) => {
+    if (issues.length < 20 && !issues.some(item => item.code === code && item.message === message)) {
+      issues.push({ code, message, stage: "html", ...details });
     }
-    if ("childNodes" in node) node.childNodes.forEach(child => visit(child, depth + 1));
   };
-  visit(parseFragment(presentation.html), 0);
-  if (slots.some(slot => !seen.has(slot))) errors.push("Keep all five presentation slots.");
-  return [...new Set(errors)];
+  const html = presentation.html;
+  if (html && native.includes(component)) add("native_markup", "Use scoped CSS only for this runtime-owned widget.");
+  else if (html && html.length > themeMarkupContract.htmlLimit) add("html_too_long", "Shorten layout markup to 2,400 characters.");
+  else if (html) {
+    for (const message of validateSourceMarkup({ html, css: "", actionBindings: {} },
+      { widgetType: component as Exclude<ThemeComponent, "checklist" | "guide" | "geo_agent">, guide: false })) {
+      add("invalid_markup", message);
+    }
+    const seen = new Set<string>();
+    let count = 0;
+    const visit = (node: HtmlNode, depth: number): void => {
+      const line = node.sourceCodeLocation?.startLine;
+      if ("value" in node && node.value.trim()) add("sample_content", "Remove sample content from reusable layouts.", { line });
+      if ("tagName" in node) {
+        const attrs = new Map(node.attrs.map(attr => [attr.name, attr.value]));
+        if (++count > themeMarkupContract.maxElements || depth > themeMarkupContract.maxDepth ||
+          !decorationTags.has(node.tagName) || node.attrs.some(attr => !attributes.has(attr.name))) {
+          add("unsupported_markup", "Use bounded layout markup without controls, scripts, or external resources.", { line, element: node.tagName.slice(0, 60) });
+          return;
+        }
+        if (newProposal && depth === 1 && attrs.get("data-movcues-document-version") !== "1") add("invalid_markup_version", 'Set the root data-movcues-document-version to "1".', { line });
+        const slot = attrs.get("data-movcues-content");
+        if (slot) {
+          if (depth < 2 || !slots.includes(slot) || seen.has(slot) || node.childNodes.length ||
+            attrs.has("aria-hidden") || !["div", "span"].includes(node.tagName)) add("invalid_slot", "Use one empty div or span for each required slot.", { line });
+          seen.add(slot);
+        }
+        if (attrs.has("aria-hidden") && (attrs.get("aria-hidden") !== "true" || node.childNodes.length || slot || depth < 2)) {
+          add("invalid_decoration", "Reserve aria-hidden for empty decorative elements.", { line });
+        }
+      }
+      if ("childNodes" in node) node.childNodes.forEach(child => visit(child, depth + 1));
+    };
+    visit(parseFragment(html, { sourceCodeLocationInfo: true }), 0);
+    for (const slot of slots) if (!seen.has(slot)) add("missing_slot", `Add the empty ${slot} slot.`, { path: `html.${slot}` });
+  }
+  return issues.map(issue => ({ ...issue, widget: component }));
+}
+
+export function presentationErrors(component: ThemeComponent, presentation: ThemePresentation): string[] {
+  return presentationDiagnostics(component, presentation).map(issue => issue.message);
 }
 
 export const presentationsSchema = z.partialRecord(z.enum(THEME_COMPONENTS), presentationSchema).superRefine((designs, ctx) => {

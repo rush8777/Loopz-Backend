@@ -1,3 +1,6 @@
+import { PassThrough } from "node:stream";
+import { runThemeProposal, ThemeRunError, type ThemeInspection } from "../lib/themes/themeProposal.js";
+import type { ThemeDiagnostic } from "../lib/themes/presentationCss.js";
 import type { FastifyInstance } from "fastify";
 import { and, desc, eq, gt, isNull } from "drizzle-orm";
 import { nanoid } from "nanoid";
@@ -9,7 +12,7 @@ import { requireOrgRole } from "../middleware/requireOrgRole.js";
 import { siteThemeTokensSchema, themeCapturePayloadSchema } from "../lib/themes/validation.js";
 import { VISUAL_PRESETS, presetTokens } from "../lib/themes/presets.js";
 import { runEntitlementTransaction } from "../db/transaction.js";
-import { editScopeSchema, editTheme, fallbackTheme } from "../lib/themes/designSystem.js";
+import { editScopeSchema, fallbackTheme } from "../lib/themes/designSystem.js";
 import { designResponse, providerSignal, recordThemeAiUsage, runThemeImport, snapshotImportedDesign, themeAiUsageAvailable, type ImportProposal } from "../lib/themes/designJobs.js";
 import type { AiProvider } from "../lib/ai/providers/index.js";
 
@@ -37,6 +40,9 @@ function captureStatus(capture: typeof themeCaptureRequests.$inferSelect, now = 
 }
 
 export function registerThemeRoutes(app: FastifyInstance, db: Db, provider: AiProvider | null = null) {
+  const pendingInspections = new Map<string, {
+    owner: string; revision: number; widgets: ReadonlySet<string>; finish: (result: ThemeInspection) => void;
+  }>();
   app.get("/orgs/:orgId/sites/:siteId/style-presets", { preHandler: [authenticate, requireOrgRole(db, "VIEWER")] }, async (request, reply) => {
     const { siteId } = request.params as { siteId: string };
     const site = await siteInOrg(db, siteId, request.membership!.orgId);
@@ -202,6 +208,37 @@ export function registerThemeRoutes(app: FastifyInstance, db: Db, provider: AiPr
     },
   });
 
+  app.post("/orgs/:orgId/sites/:siteId/theme-proposal-inspections/:id", {
+    preHandler: [authenticate, requireOrgRole(db, "ADMIN")],
+    config: { rateLimit: { max: 36, timeWindow: "1 minute" } },
+  }, async (request, reply) => {
+    const { siteId, id } = request.params as { siteId: string; id: string };
+    const expected = pendingInspections.get(id);
+    if (!expected || expected.owner !== `${request.membership!.orgId}:${siteId}:${request.user!.id}`) {
+      return reply.code(404).send({ error: "inspection_expired" });
+    }
+    const parsed = z.object({
+      revision: z.number().int().nonnegative(),
+      reports: z.array(z.object({ widget: z.string().max(40), rendered: z.boolean(), inspected: z.boolean(),
+        horizontalOverflow: z.boolean(), hiddenControl: z.boolean() }).strict()).min(1).max(11),
+    }).strict().safeParse(request.body);
+    if (!parsed.success || parsed.data.revision !== expected.revision ||
+      expected.widgets.size !== parsed.data.reports.length || new Set(parsed.data.reports.map(entry => entry.widget)).size !== expected.widgets.size ||
+      parsed.data.reports.some(entry => !expected.widgets.has(entry.widget))) return reply.code(400).send({ error: "invalid_inspection" });
+    const issues: ThemeDiagnostic[] = [];
+    for (const report of parsed.data.reports) {
+      if (!report.rendered && report.inspected) issues.push({ widget: report.widget, stage: "preview",
+        code: "preview_render_failed", message: "The SDK could not mount this widget. Simplify the affected layout and preserve its runtime-owned controls." });
+      if (report.inspected && report.horizontalOverflow) issues.push({ widget: report.widget, stage: "preview",
+        code: "preview_overflow", message: "The widget overflows horizontally in the SDK preview. Use wrapping, flexible columns or smaller widths." });
+      if (report.rendered && report.inspected && report.hiddenControl) issues.push({ widget: report.widget, stage: "preview",
+        code: "preview_control_hidden", message: "A runtime control is hidden in the SDK preview. Keep actions and inputs visible and usable." });
+    }
+    expected.finish(issues.length ? { state: "failed", issues }
+      : parsed.data.reports.every(entry => entry.rendered && entry.inspected) ? { state: "passed" } : { state: "unavailable" });
+    return reply.code(204).send();
+  });
+
   app.post("/orgs/:orgId/sites/:siteId/theme-proposals", {
     preHandler: [authenticate, requireOrgRole(db, "ADMIN")],
     config: { rateLimit: { max: 12, timeWindow: "1 minute" } },
@@ -212,6 +249,7 @@ export function registerThemeRoutes(app: FastifyInstance, db: Db, provider: AiPr
     const parsed = z.object({
       tokens: siteThemeTokensSchema, request: z.string().trim().min(1).max(1200), scope: editScopeSchema,
       revision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+      inspectPreview: z.boolean().optional(),
       image: z.object({ mimeType: z.enum(["image/png", "image/jpeg", "image/webp"]), data: z.string().min(16).max(600_000)
         .regex(/^[A-Za-z0-9+/]+={0,2}$/) }).strict().refine(({ mimeType, data }) => {
         const header = Buffer.from(data.slice(0, 16), "base64");
@@ -225,16 +263,56 @@ export function registerThemeRoutes(app: FastifyInstance, db: Db, provider: AiPr
     if (!provider) return reply.code(503).send({ error: "ai_disabled" });
     if (!await themeAiUsageAvailable(db, orgId)) return reply.code(429).send({ error: "ai_daily_limit" });
     const abort = providerSignal(reply);
-    const { tokens, request: prompt, scope, revision, history, image } = parsed.data;
-    try {
-      const result = await editTheme(provider, tokens, prompt, scope, abort.signal, history, image);
-      await recordThemeAiUsage(db, { orgId, siteId, userId: request.user!.id }, result.result);
-      abort.signal.throwIfAborted();
-      return { revision, ...result.proposal() };
-    } catch (error) {
-      request.log.warn({ errorName: error instanceof Error ? error.name : "UnknownError" }, "Theme proposal failed");
-      return reply.code(abort.limit.aborted ? 504 : 502).send({ error: "theme_proposal_failed" });
-    } finally { abort.cleanup(); }
+    const { tokens, request: prompt, scope, revision, history, image, inspectPreview } = parsed.data;
+    const streaming = request.headers.accept?.includes("application/x-ndjson") === true;
+    const stream = streaming ? new PassThrough() : undefined;
+    const send = (event: object) => { if (stream && !stream.destroyed) stream.write(JSON.stringify(event) + "\n"); };
+    const account = { orgId, siteId, userId: request.user!.id };
+    const execute = async () => {
+      try {
+        const proposal = await runThemeProposal({ provider, tokens, prompt, scope, history, image, signal: abort.signal,
+          canGenerate: () => themeAiUsageAvailable(db, orgId),
+          record: result => recordThemeAiUsage(db, account, result),
+          progress: (stage, attempt) => send({ type: "progress", stage, attempt }),
+          inspect: streaming && inspectPreview ? candidate => new Promise<ThemeInspection>(resolve => {
+            if (abort.signal.aborted || pendingInspections.size >= 64) { resolve({ state: "unavailable" }); return; }
+            const id = crypto.randomUUID();
+            const finish = (result: ThemeInspection) => {
+              clearTimeout(timer);
+              abort.signal.removeEventListener("abort", stop);
+              pendingInspections.delete(id);
+              resolve(result);
+            };
+            const stop = () => finish({ state: "unavailable" });
+            const timer = setTimeout(stop, 5_000);
+            abort.signal.addEventListener("abort", stop, { once: true });
+            pendingInspections.set(id, { owner: `${orgId}:${siteId}:${account.userId}`, revision,
+              widgets: new Set(candidate.editedWidgets), finish });
+            send({ type: "candidate", id, revision, ...candidate });
+          }) : undefined,
+        });
+        const { editedWidgets, requirements, ...result } = proposal;
+        const body = { revision, ...result };
+        if (stream) send({ type: "complete", result: body });
+        else return body;
+      } catch (error) {
+        if (abort.disconnected.aborted) return;
+        const failure = abort.limit.aborted ? new ThemeRunError("theme_timeout", 504, "Geo ran out of time while preparing the design.")
+          : error instanceof ThemeRunError ? error : new ThemeRunError("theme_proposal_failed", 502, "Geo could not finish preparing the design.");
+        request.log.warn({ code: failure.code, diagnostics: failure.issues.map(issue => ({ code: issue.code, stage: issue.stage, widget: issue.widget })) }, "Theme proposal failed");
+        const body = { error: failure.code, message: failure.message,
+          diagnostics: failure.issues.map(({ code, stage, widget, message, line }) => ({ code, stage, widget, message, line })) };
+        if (stream) send({ type: "error", status: failure.status, ...body });
+        else return reply.code(failure.status).send(body);
+      } finally {
+        abort.cleanup();
+        stream?.end();
+      }
+    };
+    if (!stream) return execute();
+    reply.header("X-Accel-Buffering", "no").header("Cache-Control", "no-store").type("application/x-ndjson").send(stream);
+    void execute();
+    return reply;
   });
 
   app.put("/orgs/:orgId/sites/:siteId/theme", { preHandler: [authenticate, requireOrgRole(db, "ADMIN")] }, async (request, reply) => {

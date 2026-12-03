@@ -73,14 +73,15 @@ export class OpenAiProvider implements AiProvider {
     };
 
     let response: Response | undefined; let httpAttempts = 0;
-    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+    const maxAttempts = Math.min(input.maxHttpAttempts ?? MAX_ATTEMPTS, MAX_ATTEMPTS);
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       httpAttempts = attempt + 1;
       response = await this.fetcher("https://api.openai.com/v1/chat/completions", request);
       if (response.ok) break;
 
       const providerError = await readProviderError(response);
       const classified = classifyProviderError(response.status, providerError);
-      const finalAttempt = attempt === MAX_ATTEMPTS - 1;
+      const finalAttempt = attempt === maxAttempts - 1;
       if (!classified.retryable || !RETRYABLE_STATUSES.has(response.status) || finalAttempt) throw classified;
 
       const retryAfter = retryAfterMilliseconds(response.headers.get("retry-after"));
@@ -93,13 +94,15 @@ export class OpenAiProvider implements AiProvider {
     if (!response?.ok) throw new OpenAiProviderError("openai_request_failed", "OpenAI could not complete the request.", false);
 
     const body = await response.json() as {
-      choices?: Array<{ message?: { content?: string } }>;
+      choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
       usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
     };
-    const text = body.choices?.[0]?.message?.content;
-    if (!text) throw new Error("openai_empty_response");
+    const length = body.choices?.[0]?.finish_reason === "length";
+    const text = body.choices?.[0]?.message?.content ?? "";
+    if (!text && !length) throw new Error("openai_empty_response");
     return {
       text,
+      ...(length && { finishReason: "length" as const }),
       provider: this.name,
       model: this.model,
       usage: {

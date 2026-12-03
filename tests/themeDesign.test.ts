@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestApp, signup } from "./helpers.js";
 import type { AiGenerateInput, AiGenerateResult } from "../src/lib/ai/providers/types.js";
+import { runThemeProposal } from "../src/lib/themes/themeProposal.js";
 import { fallbackTheme } from "../src/lib/themes/designSystem.js";
 import { componentTheme } from "../src/lib/themes/types.js";
 import { designSystemSchema, type CapturedDesign } from "../src/lib/themes/validation.js";
@@ -21,6 +22,92 @@ const evidence: CapturedDesign = {
 
 const output = (text: string): AiGenerateResult => ({
   text, provider: "mock", model: "theme-fixture", usage: { promptTokens: 550, completionTokens: 340, totalTokens: 890 },
+});
+
+describe("theme proposal recovery", () => {
+  const modal = (css: string, html?: string) => output(JSON.stringify({ scope: "experience", target: "modal",
+    replace_markup: { version: 1, css, html }, explanation: "Updated the modal design." }));
+  const valid = modal(".movcues-widget{position:relative;background:#432189}");
+  function runFor(responses: AiGenerateResult[], options: Partial<Parameters<typeof runThemeProposal>[0]> = {}) {
+    const tokens = fallbackTheme(evidence);
+    const generate = vi.fn<(input: AiGenerateInput) => Promise<AiGenerateResult>>();
+    responses.forEach(result => generate.mockResolvedValueOnce(result));
+    const record = vi.fn(async () => {});
+    const queue = runThemeProposal({ provider: { name: "mock", model: "theme-fixture", generate }, tokens,
+      prompt: "Use #432189 for the modal surface", scope: "modal", signal: new AbortController().signal,
+      canGenerate: async () => true, record, ...options });
+    return { queue, generate, record, tokens };
+  }
+
+  it("makes one metered call for a valid first pass and checks explicit changed colors", async () => {
+    const run = runFor([valid]);
+    await expect(run.queue).resolves.toMatchObject({ verification: { attempts: 1, preview: "unavailable",
+      usedTokens: 890, requirements: ["Requested color #432189 appears in the change."] } });
+    expect(run.record).toHaveBeenCalledTimes(1);
+    expect(run.generate.mock.calls[0][0].maxHttpAttempts).toBe(1);
+    expect(run.tokens.presentations).toBeUndefined();
+  });
+
+  it.each([
+    [output('{"scope":'), "invalid_json"],
+    [{ ...output(""), finishReason: "length" as const }, "incomplete_output"],
+    [modal(".movcues-widget{position:absolute}"), "unsupported_css_property"],
+    [modal(".movcues-widget{color:#432189}", '<div class="movcues-widget" data-movcues-widget-type="modal" data-movcues-document-version="1"></div>'), "missing_slot"],
+    [output(JSON.stringify({ scope: "foundation", changes: { colors: { primary: "#432189" } }, explanation: "Other area." })), "scope_mismatch"],
+    [modal(".movcues-widget{background:#000000}"), "missing_color"],
+  ])("repairs %s using %s diagnostics", async (first, code) => {
+    const run = runFor([first, valid]);
+    await expect(run.queue).resolves.toMatchObject({ verification: { attempts: 2 }, tokens: { presentations: { modal: { css: expect.stringContaining("#432189") } } } });
+    expect(JSON.parse(run.generate.mock.calls[1][0].prompt)).toMatchObject({ request: "Use #432189 for the modal surface", scope: "modal",
+      repair: { candidate: first.text, diagnostics: expect.arrayContaining([expect.objectContaining({ code })]) } });
+    expect(run.record).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps validated siblings while repairing one widget and finalizes atomically", async () => {
+    const checklist = { version: 1, css: ".movcues-widget{color:#432189}" };
+    const first = output(JSON.stringify({ scope: "widgets", explanation: "Coordinated design.", widgets: {
+      modal: { replace_markup: { version: 1, css: ".movcues-widget{position:fixed}" } },
+      checklist: { replace_markup: checklist },
+    } }));
+    const run = runFor([first, valid], { scope: { widgets: ["modal", "checklist"] } });
+    await expect(run.queue).resolves.toMatchObject({ tokens: { presentations: { checklist, modal: { css: expect.stringContaining("#432189") } } } });
+    expect(JSON.parse(run.generate.mock.calls[1][0].prompt).repair.preserveWidgets).toEqual(["checklist"]);
+  });
+
+  it("stops repeated invalid output and never exceeds three changing failures", async () => {
+    const repeated = runFor([output("{"), output("{"), valid]);
+    await expect(repeated.queue).rejects.toMatchObject({ code: "design_invalid" });
+    expect(repeated.generate).toHaveBeenCalledTimes(2);
+    const changing = runFor([output("{"), modal(".movcues-widget{position:fixed}"), modal(".movcues-widget{color:#fff}"), valid]);
+    await expect(changing.queue).rejects.toMatchObject({ code: "requirements_unmet" });
+    expect(changing.generate).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not retry an authentication failure or generate after the usage limit", async () => {
+    const generate = vi.fn(async () => { throw Object.assign(new Error("provider secret"), { code: "invalid_api_key" }); });
+    const unavailable = runFor([], { provider: { name: "openai", model: "fixture", generate } });
+    await expect(unavailable.queue).rejects.toMatchObject({ code: "provider_auth", message: "The AI provider rejected its credentials or permissions." });
+    expect(generate).toHaveBeenCalledTimes(1);
+    const limited = runFor([output("{"), valid], { canGenerate: vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false) });
+    await expect(limited.queue).rejects.toMatchObject({ code: "ai_daily_limit" });
+    expect(limited.generate).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts during a repair and leaves the original draft intact", async () => {
+    const controller = new AbortController();
+    const progress = vi.fn((stage: string) => { if (stage === "repairing") controller.abort(); });
+    const run = runFor([output("{"), valid], { signal: controller.signal, progress });
+    await expect(run.queue).rejects.toMatchObject({ name: "AbortError" });
+    expect(run.tokens.presentations).toBeUndefined();
+  });
+
+  it("uses actual browser feedback for a targeted repair when a preview inspector reports overflow", async () => {
+    const inspect = vi.fn().mockResolvedValueOnce({ state: "failed", issues: [{ stage: "preview", code: "preview_overflow", widget: "modal", message: "The modal overflows." }] })
+      .mockResolvedValueOnce({ state: "passed" });
+    const run = runFor([modal(".movcues-widget{width:850px;background:#432189}"), valid], { inspect });
+    await expect(run.queue).resolves.toMatchObject({ verification: { attempts: 2, preview: "passed" } });
+    expect(JSON.parse(run.generate.mock.calls[1][0].prompt).repair.diagnostics[0].code).toBe("preview_overflow");
+  });
 });
 
 describe("Geo Theme Studio", () => {
