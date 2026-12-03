@@ -643,7 +643,8 @@ export function registerExperienceRoutes(app: FastifyInstance, db: Db, aiProvide
     const isLegacyChecklistPreset = parsed.data.kind === "checklist" && ["default","minimal","soft","compact"].includes(parsed.data.template);
     const legacyPreset = isLegacyChecklistPreset ? parsed.data.template as ChecklistPreset : "default";
     let definition: ExperienceDefinition = geo
-      ? { geoAgent: geoAgentConfig.parse({ schemaVersion: 1, appearance: {} }), targeting: { ...targeting([]), frequency: { mode: "every_time" } } }
+      ? { geoAgent: geoAgentConfig.parse({ schemaVersion: 1, appearance: {}, guidancePresentation: { mode: "cursor_follow" } }),
+          targeting: { ...targeting([]), frequency: { mode: "every_time" } } }
       : parsed.data.kind === "checklist" ? initialChecklistDefinition(legacyPreset, activeTheme) : initialDefinition(parsed.data.kind, visualType, initialPageRules, activeTheme, parsed.data.builderMode, parsed.data.guideCreation ? "modal" : parsed.data.guidePattern);
     let selectedTemplate = resolveTemplate(parsed.data.template, parsed.data.kind, visualType);
     let layout: ExperienceLayout | undefined;

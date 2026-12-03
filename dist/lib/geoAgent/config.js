@@ -19,6 +19,15 @@ export const geoAgentAppearance = z.object({
     placeholder: z.string().trim().min(1).max(80).default("Ask a question…"),
     suggestions: z.array(z.string().trim().min(1).max(120)).max(5).default([]),
 }).strict();
+const guidancePresentation = z.object({
+    mode: z.enum(["highlight", "cursor_follow", "anchored"]),
+    autoScroll: z.boolean().default(true),
+    outline: z.boolean().default(true),
+    backdrop: z.object({
+        enabled: z.boolean().default(false),
+        opacity: z.number().min(0).max(0.75).default(0.4),
+    }).strict().default({ enabled: false, opacity: 0.4 }),
+}).strict();
 export const geoAgentConfig = z.object({
     schemaVersion: z.literal(1),
     appearance: geoAgentAppearance,
@@ -32,6 +41,7 @@ export const geoAgentConfig = z.object({
         collapseOnStart: z.boolean().default(true),
         reopenOnEnd: z.boolean().default(true),
     }).strict().optional(),
+    guidancePresentation: guidancePresentation.optional(),
     skillIds: skillSelection.optional(),
     sourceIds: z.array(z.string().min(1).max(64)).max(30).default([]).transform(ids => [...new Set(ids)]),
     instructions: z.string().trim().max(1500).default(""),
@@ -48,6 +58,13 @@ export const geoAgentConfig = z.object({
     }, "Enter an Ed25519 public key").optional(),
 }).strict();
 export function deliveryConfig(config) {
-    return { schemaVersion: config.schemaVersion, appearance: config.appearance, persistence: config.persistence, ...(config.themeSnapshot ? { theme: componentTheme(config.themeSnapshot, "geo_agent") } : {}), ...(config.guidance?.enabled ? { guidance: config.guidance } : {}) };
+    return {
+        schemaVersion: config.schemaVersion,
+        appearance: config.appearance,
+        persistence: config.persistence,
+        ...(config.themeSnapshot && { theme: componentTheme(config.themeSnapshot, "geo_agent") }),
+        ...(config.guidance && (config.guidance.enabled || config.guidancePresentation) && { guidance: config.guidance }),
+        ...(config.guidancePresentation && { guidancePresentation: config.guidancePresentation }),
+    };
 }
 //# sourceMappingURL=config.js.map

@@ -168,6 +168,36 @@ describe("Geo Agent lifecycle", () => {
     expect(stream).toHaveBeenCalledTimes(2);
   });
 
+  it.each(["highlight", "cursor_follow", "anchored"] as const)("publishes %s preferences independently of guide launches", async mode => {
+    const widget = await draft();
+    const preferences = { mode, outline: false, autoScroll: false, backdrop: { enabled: true, opacity: 0.6 } };
+    const changed = await configure(widget, definition => {
+      definition.geoAgent.guidancePresentation = preferences;
+      definition.geoAgent.guidance = { enabled: false, collapseOnStart: true, reopenOnEnd: false };
+    });
+    expect(changed.statusCode, changed.body).toBe(200);
+    expect((await manifest()).json().geoAgent).toBeUndefined();
+    const saved = await ctx.app.inject({ method: "GET", url: widget.endpoint, headers: admin });
+    expect(saved.json().draftVersion.definition.geoAgent.guidancePresentation).toEqual(preferences);
+    const invalid = structuredClone(saved.json().draftVersion);
+    invalid.definition.geoAgent.guidancePresentation.backdrop.opacity = 0.76;
+    const rejected = await ctx.app.inject({ method: "PATCH", url: widget.endpoint, headers: admin,
+      payload: { revision: invalid.revision, definition: invalid.definition } });
+    expect(rejected.statusCode, rejected.body).toBe(400);
+    expect((await publish(widget)).statusCode).toBe(200);
+    expect((await manifest()).json().geoAgent.configuration).toMatchObject({
+      guidancePresentation: preferences, guidance: { enabled: false, collapseOnStart: true, reopenOnEnd: false },
+    });
+  });
+
+  it("preserves highlight defaults for a published agent without presentation settings", async () => {
+    const widget = await draft();
+    const saved = await configure(widget, definition => { delete definition.geoAgent.guidancePresentation; });
+    expect(saved.statusCode, saved.body).toBe(200);
+    expect((await publish(widget)).statusCode).toBe(200);
+    expect((await manifest()).json().geoAgent.configuration.guidancePresentation).toBeUndefined();
+  });
+
   it("validates and publishes through Experiences, sanitizes manifest and previews in isolation", async () => {
     const widget = await draft();
     expect((await manifest()).json().geoAgent).toBeUndefined();
@@ -188,7 +218,10 @@ describe("Geo Agent lifecycle", () => {
     expect(published.statusCode, published.body).toBe(200);
     const delivered = (await manifest()).json();
     expect(delivered.experiences).toEqual([]);
-    expect(delivered.geoAgent.configuration).toEqual({ schemaVersion: 1, appearance: config.appearance, persistence: "tab" });
+    expect(delivered.geoAgent.configuration).toEqual({
+      schemaVersion: 1, appearance: config.appearance, persistence: "tab",
+      guidancePresentation: { mode: "cursor_follow", autoScroll: true, outline: true, backdrop: { enabled: false, opacity: 0.4 } },
+    });
     expect(JSON.stringify(delivered)).not.toContain("Internal preference");
     expect((await manifest(origin + "/settings")).json().geoAgent).toBeUndefined();
     expect((await ctx.app.inject({ method: "POST", url: widget.route + "/session", headers: { origin: "https://wrong.example.com" }, payload: { url: page } })).statusCode).toBe(404);
