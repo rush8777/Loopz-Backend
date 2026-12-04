@@ -1,3 +1,5 @@
+import { resolveActionIntent } from "./intent.js";
+import { DECISION_INSTRUCTIONS, readActionDecision, type ActionDecision } from "./actionDecision.js";
 import { documentedPlan, graphPlan, wantsAdaptiveTask, type TaskOffer, type TaskPlan } from "./task.js";
 import { planNavigation, type NavigationGraph } from "../interfaceKnowledge/navigation.js";
 import type { HighlightAction } from "./highlight.js";
@@ -36,15 +38,19 @@ const answerOnly = { schemaVersion: 1, decision: "answer_only" } as const;
 export async function answerFromKnowledge(options: {
   db: Db; scope: KnowledgeScope; config: GeoAgentConfig; provider: AiProvider | null; embedder: KnowledgeEmbedder | null;
   question: string; history: GeoHistoryTurn[]; signal: AbortSignal; onDelta: (text: string) => void;
-  publicOnly: boolean; productContext?: WalkthroughContext; interfaceContext?: ApprovedInterface;
+  publicOnly: boolean; productContext?: WalkthroughContext; interfaceContext?: ApprovedInterface; interfaceRevision?: string;
   taskContext?: { instruction: string; highlight?: string };
   navigation?: { graph: NavigationGraph; source: string };
   skillAccess?: { origin?: string; verifiedIdentity?: string; inspect?: boolean; permitted?: boolean };
 }) {
   const { db, scope, config, provider, question, history, signal, onDelta, publicOnly, productContext, skillAccess } = options;
   const turn = resolveGeoTurn(question, history);
-  const adaptiveIntent = wantsAdaptiveTask(question);
-  const routeFirst = !adaptiveIntent || /^(?:please )?(?:guide me to |help me (?:get to|navigate to|find|locate|open) )/i.test(question.trim());
+  const intent = resolveActionIntent(question, history, Date.now(), options.interfaceRevision);
+  const visitorQuery = intent.contextual ? intent.query : turn.query;
+  const adaptiveIntent = !intent.rejected && (wantsAdaptiveTask(visitorQuery) || intent.intent === "guide_workflow" || intent.intent === "navigate");
+  const actionDecision: ActionDecision = { intent: intent.intent, resolution: "deterministic", candidateCount: 0,
+    ...(intent.rejected && { reason: "guidance_rejected" }) };
+  const routeFirst = !adaptiveIntent || intent.intent === "navigate" || /^(?:please )?(?:guide me to |help me (?:get to|navigate to|find|locate|open) )/i.test(visitorQuery);
   const started = performance.now();
   let retrievalMs = 0;
   let firstDeltaMs: number | null = null;
@@ -70,12 +76,18 @@ export async function answerFromKnowledge(options: {
     onDelta(accepted.length ? `\n${text}` : text);
     accepted.push(text);
   };
+  let modelHighlight: string | undefined;
+  let matchedHighlight: string | undefined;
+  const groundedRefs = new Set<string>();
   const baseResult = () => ({
+    actionDecision: { ...actionDecision, capability: intent.rejected ? undefined : actionDecision.capability ??
+      (taskPlan ? "start_task" : diagnostics.recommendation.decision === "recommend_skill" ? "start_guide" :
+        modelHighlight || matchedHighlight || options.taskContext?.highlight || usedNavigation?.kind === "planned" ? "highlight_element" : undefined) },
     message: accepted.join("\n"), citations: [...citationsById.values()],
     tokens: embeddings.usage.tokens + (usage?.usage.totalTokens ?? 0),
     provider: usage?.provider ?? null, model: usage?.model ?? null,
-    highlight: options.taskContext?.highlight ?? (usedNavigation?.kind === "planned" ? usedNavigation.plan.steps[0]?.control.id
-      : usedNavigation ? undefined : interfaceResult?.highlight),
+    highlight: intent.rejected ? undefined : modelHighlight ?? options.taskContext?.highlight ?? (usedNavigation?.kind === "planned" ? usedNavigation.plan.steps[0]?.control.id
+      : usedNavigation ? undefined : matchedHighlight),
     navigation: usedNavigation,
     taskPlan, taskInstruction,
     diagnostics, retrievalMs,
@@ -87,9 +99,9 @@ export async function answerFromKnowledge(options: {
       embeddingTokens: embeddings.usage.tokens, inputTokens: usage?.usage.promptTokens ?? 0,
       outputTokens: usage?.usage.completionTokens ?? 0, firstDeltaMs, totalMs: Math.round(performance.now() - started) },
   });
-  const interfaceResult = options.interfaceContext && interfaceEvidence(options.interfaceContext, turn.query);
+  const interfaceResult = options.interfaceContext && interfaceEvidence(options.interfaceContext, visitorQuery);
   const navigation = !productContext && !turn.selected && options.navigation
-    ? planNavigation(options.navigation.graph, options.navigation.source, adaptiveIntent ? `Where can I ${turn.query}` : turn.query) : undefined;
+    ? planNavigation(options.navigation.graph, options.navigation.source, adaptiveIntent ? `Where can I ${visitorQuery}` : visitorQuery) : undefined;
   let usedNavigation: typeof navigation;
   let taskPlan: TaskPlan | undefined;
   const respondWithNavigation = (plan: NonNullable<typeof navigation>) => {
@@ -136,10 +148,16 @@ export async function answerFromKnowledge(options: {
     return { ...baseResult(), retrievedCount: 0, candidates: [], documentation: [] };
   }
 
-  if (options.taskContext && statusQuestion.test(question.trim())) {
+  if (options.taskContext && (statusQuestion.test(question.trim()) || intent.intent === "continue_task")) {
     context.response = "answer";
     flags.add("grounded");
     add(options.taskContext.instruction);
+    return { ...baseResult(), retrievedCount: 0, candidates: [], documentation: [] };
+  }
+  if (intent.unresolvedReference && !turn.selected) {
+    context.response = "clarification";
+    flags.add("missing_context");
+    add(intent.intent === "locate_element" ? "Which control would you like me to point out?" : "Which task would you like me to guide you through?");
     return { ...baseResult(), retrievedCount: 0, candidates: [], documentation: [] };
   }
   if (interfaceResult?.direct) {
@@ -148,17 +166,42 @@ export async function answerFromKnowledge(options: {
     add(interfaceResult.direct);
     return { ...baseResult(), retrievedCount: 0, candidates: [], documentation: [] };
   }
+  if (intent.intent === "locate_element" && interfaceResult?.ambiguous) {
+    actionDecision.reason = "ambiguous_target";
+    context.response = "clarification";
+    flags.add("ambiguous_intent");
+    const choices = [...new Set(interfaceResult.choices.map(choice => choice.parent ? `${choice.label} under ${choice.parent}` : choice.label))];
+    if (options.interfaceRevision && choices.length === interfaceResult.choices.length && choices.length > 1) {
+      context.interfaceChoices = { revision: options.interfaceRevision, options: interfaceResult.choices };
+    }
+    add(choices.length > 1 ? `Which control do you mean, ${choices.join(" or ")}?` : "Which section contains the control you mean?");
+    return { ...baseResult(), retrievedCount: 0, candidates: [], documentation: [] };
+  }
+  if (intent.intent === "locate_element" && interfaceResult?.highlight && interfaceResult.fallback) {
+    matchedHighlight = interfaceResult.highlight;
+    const target = interfaceResult.candidates.find(candidate => candidate.id === interfaceResult.highlight);
+    actionDecision.candidateCount = interfaceResult.candidates.length;
+    actionDecision.candidate = target?.name;
+    actionDecision.evidenceRef = target?.ref;
+    context.response = "answer";
+    flags.add("grounded");
+    add(interfaceResult.fallback);
+    return { ...baseResult(), retrievedCount: 0, candidates: [], documentation: [] };
+  }
+  if (interfaceResult?.missingTarget && intent.parent) {
+    actionDecision.reason = "insufficient_interface_evidence";
+  }
   if (navigation?.kind === "planned" && routeFirst && (!config.guidance?.enabled || !config.skillIds?.length || /^where\b|^show me where\b/i.test(question.trim()))) {
     respondWithNavigation(navigation);
     return { ...baseResult(), retrievedCount: 0, candidates: [], documentation: [] };
   }
   const selectedIds = turn.selected ? config.skillIds?.filter(id => id === turn.selected?.id) : config.skillIds;
-  const knowledgeQuery = { ...scope, publicOnly, question: turn.query, sourceIds: config.sourceIds, topK: 6, signal: workSignal };
+  const knowledgeQuery = { ...scope, publicOnly, question: visitorQuery, sourceIds: config.sourceIds, topK: 6, signal: workSignal };
   const [knowledge, skills] = await withinSignal(Promise.all([
-    retrieveGeoKnowledge(db, embeddings.embedder, knowledgeQuery, (!routeFirst || navigation?.kind !== "planned") && (!!navigation || adaptiveIntent),
+    retrieveGeoKnowledge(db, embeddings.embedder, knowledgeQuery, (!routeFirst || navigation?.kind !== "planned") && (!!navigation || adaptiveIntent || intent.intent === "locate_element" && !!interfaceResult?.missingTarget),
       () => flags.add("embedding_failure")),
-    skillAccess && selectedIds?.length
-      ? retrieveSkills(db, scope, selectedIds, turn.query, skillAccess, embeddings.embedder, workSignal, turn.selected?.versionId)
+    skillAccess && selectedIds?.length && !intent.rejected && !intent.explanationOnly && intent.intent !== "locate_element"
+      ? retrieveSkills(db, scope, selectedIds, visitorQuery, skillAccess, embeddings.embedder, workSignal, turn.selected?.versionId)
         .catch(() => { workSignal.throwIfAborted(); return null; })
       : null,
   ]), workSignal).catch(error => {
@@ -195,8 +238,8 @@ export async function answerFromKnowledge(options: {
     return { ...baseResult(), retrievedCount: 0, candidates: skills?.candidates ?? [], documentation: [] };
   }
 
+  const procedure = !intent.rejected && !productContext ? documentedPlan(knowledge.matches, visitorQuery) : undefined;
   if (!eligible && !productContext && (adaptiveIntent || navigation && navigation.kind !== "planned")) {
-    const procedure = documentedPlan(knowledge.matches, turn.query);
     if (procedure) {
       if (adaptiveIntent) {
         taskPlan = procedure.plan;
@@ -228,27 +271,51 @@ export async function answerFromKnowledge(options: {
   });
   if (walkthrough) evidence.push(walkthrough);
   if (interfaceResult) evidence.push(...interfaceResult.evidence);
+  const procedureIndex = procedure ? documents.findIndex(document => document.chunkId === procedure.plan.chunk) : -1;
+  const actionCandidates = !intent.rejected && !intent.explanationOnly && !walkthrough && !options.taskContext ? [
+    ...(!interfaceResult?.highlight ? (interfaceResult?.candidates ?? []).map(candidate => ({
+      type: "highlight_element" as const, ...candidate,
+    })) : []),
+    ...(!eligible && config.guidance?.enabled && intent.intent !== "locate_element" ? (skills?.eligibleActions ?? []).map((skill, index) => ({
+      type: "start_guide" as const, ref: `S${index + 1}`, name: skill.name, skill,
+    })) : []),
+    ...(!eligible && procedure && intent.intent !== "locate_element" ? [{
+      type: "start_task" as const, ref: "T1", name: procedure.citation.title, procedure,
+      evidenceRef: procedureIndex >= 0 ? `K${procedureIndex + 1}` : undefined,
+    }] : []),
+  ] : [];
+  actionDecision.candidateCount = Math.max(actionDecision.candidateCount, actionCandidates.length);
+  for (const candidate of actionCandidates) {
+    if (candidate.type !== "start_guide") continue;
+    const excerpt = plainEvidence(candidate.skill.metadata.description);
+    if (excerpt) evidence.push({ schemaVersion: 1, kind: "skill", id: candidate.ref as `S${number}`, name: candidate.name, excerpt,
+      intentExamples: candidate.skill.metadata.intentExamples, revision: candidate.skill.versionId, eligible: true });
+  }
   const evidenceById = new Map<string, GeoEvidence>(evidence.map(item => [item.id, item]));
-  let eligibleAfterGeneration = eligible;
+  let eligibleAfterGeneration: typeof eligible = eligible;
   const bufferedLines: { text: string; references: GeoEvidence[] }[] = [];
   const publishLine = (text: string, references: GeoEvidence[]) => {
     if (accepted.includes(text) || accepted.join("\n").length + text.length > 6000) return;
     for (const item of references) {
+      groundedRefs.add(item.id);
       if (item.kind === "document") citationsById.set(item.citation.documentId, item.citation);
     }
     flags.add("grounded");
     add(text);
   };
-  if (!retrievedCount && !eligible && !walkthrough && interfaceResult?.fallback) {
+  if (!retrievedCount && !eligible && !walkthrough && interfaceResult?.fallback && !interfaceResult.approximateTarget && (!provider || !actionCandidates.length)) {
     flags.add("grounded");
     add(interfaceResult.fallback);
-  } else if (evidence.length && provider) {
+    matchedHighlight = interfaceResult.highlight;
+  } else if ((evidence.length || actionCandidates.length) && provider) {
     const input = {
-      system: SYSTEM,
+      system: actionCandidates.length ? SYSTEM + "\n" + DECISION_INSTRUCTIONS : SYSTEM,
       prompt: JSON.stringify({
         sitePreferences: config.instructions, excerpts: evidence.map(providerEvidence),
         history: history.slice(-4).map(({ question, message }) => ({ question: question.slice(0, 500), message: message.slice(0, 700) })),
         question,
+        ...(actionCandidates.length && { candidates: actionCandidates.map(candidate => ({ ref: candidate.ref, type: candidate.type,
+          name: candidate.name, ...(candidate.type === "highlight_element" && { parent: candidate.parent }) })) }),
       }),
       maxOutputTokens: 640, signal: workSignal,
     };
@@ -292,7 +359,49 @@ export async function answerFromKnowledge(options: {
     };
     try {
       providerCalls++;
-      if (provider.streamText) usage = await withinSignal(provider.streamText(input, delta), workSignal);
+      if (actionCandidates.length) {
+        usage = await withinSignal(provider.generate({ ...input, maxHttpAttempts: 1 }), workSignal);
+        const decision = readActionDecision(usage.text);
+        if (!decision || usage.finishReason === "length") flags.add("invalid_provider_output");
+        if (decision && usage.finishReason !== "length") {
+          decision.lines.forEach(acceptLine);
+          const action = decision.proposal;
+          const candidate = action && actionCandidates.find(item => item.type === action.type && item.ref === action.candidateRef);
+          const refs = new Set([...groundedRefs, ...bufferedLines.flatMap(line => line.references.map(item => item.id))]);
+          const hasGroundedAnswer = refs.size > 0;
+          if (decision.invalidProposal) actionDecision.reason = "unsupported_action_proposal";
+          else if (action && !candidate) actionDecision.reason = "invalid_candidate_reference";
+          else if (candidate?.type === "highlight_element" && decision.intent === "locate_element" &&
+            (!decision.lines.length || refs.has(candidate.ref) || refs.has(candidate.liveRef)) &&
+            ![...refs].some(ref => /^[IL]/.test(ref) && ref !== candidate.ref && ref !== candidate.liveRef)) {
+            modelHighlight = candidate.id;
+            Object.assign(actionDecision, { resolution: "model", intent: "locate_element", capability: candidate.type,
+              candidate: candidate.name, evidenceRef: candidate.ref });
+            if (!accepted.length) {
+              const fact = evidenceById.get(candidate.ref);
+              if (fact) publishLine(fact.excerpt.split(/(?<=[.!?])\s+/u)[0], [fact]);
+            }
+          } else if (candidate?.type === "start_guide" && decision.intent === "guide_workflow" && skillAccess &&
+            (!decision.lines.length || refs.has(candidate.ref)) &&
+            ![...refs].some(ref => ref.startsWith("S") && ref !== candidate.ref) &&
+            await withinSignal(skillStillEligible(db, scope, candidate.skill, skillAccess), workSignal)) {
+            eligibleAfterGeneration = candidate.skill;
+            diagnostics.recommendation = { schemaVersion: 1, decision: "recommend_skill", skillId: candidate.skill.id,
+              skillVersionId: candidate.skill.versionId, reason: "Selected from eligible guides for the requested workflow." };
+            Object.assign(actionDecision, { resolution: "model", intent: "guide_workflow", capability: candidate.type,
+              candidate: candidate.name, evidenceRef: candidate.ref });
+            if (!hasGroundedAnswer) add(plainEvidence(candidate.skill.metadata.description) || candidate.name);
+          } else if (candidate?.type === "start_task" && decision.intent === "guide_workflow" &&
+            (!decision.lines.length || candidate.evidenceRef && refs.size === 1 && refs.has(candidate.evidenceRef))) {
+            taskPlan = candidate.procedure.plan;
+            taskInstruction = candidate.procedure.steps[0];
+            citationsById.set("procedure", candidate.procedure.citation);
+            if (!accepted.length) add(taskInstruction);
+            Object.assign(actionDecision, { resolution: "model", intent: "guide_workflow", capability: candidate.type,
+              candidate: candidate.name, evidenceRef: candidate.evidenceRef });
+          } else if (candidate) actionDecision.reason = "answer_action_mismatch";
+        }
+      } else if (provider.streamText) usage = await withinSignal(provider.streamText(input, delta), workSignal);
       else {
         usage = await withinSignal(provider.generate({ ...input, system: `${SYSTEM} Return a JSON object with a single lines array of strings.` }), workSignal);
         try {
@@ -309,14 +418,14 @@ export async function answerFromKnowledge(options: {
     } catch (error) {
       signal.throwIfAborted();
       flags.add(deadline.aborted ? "reasoning_timeout" : "provider_failure");
-      if (!deadline.aborted && !navigation && !walkthrough && !eligible && !interfaceResult?.fallback && !skillAccess?.inspect) throw error;
+      if (!deadline.aborted && !navigation && !walkthrough && !eligible && !interfaceResult?.fallback && !skillAccess?.inspect && !actionCandidates.length) throw error;
     }
   } else if (evidence.length && !provider) {
     flags.add("provider_failure");
     if (!navigation && !walkthrough && !eligible && !interfaceResult?.fallback && !skillAccess?.inspect) throw new Error("geo_agent_provider_unavailable");
   }
 
-  if (eligible && skillAccess && !await withinSignal(skillStillEligible(db, scope, eligible, skillAccess), workSignal).catch(() => false)) {
+  if (eligibleAfterGeneration && skillAccess && !await withinSignal(skillStillEligible(db, scope, eligibleAfterGeneration, skillAccess), workSignal).catch(() => false)) {
     diagnostics.recommendation = answerOnly;
     eligibleAfterGeneration = undefined;
   }
@@ -325,7 +434,8 @@ export async function answerFromKnowledge(options: {
     context.selected = { id, versionId, name };
   }
   for (const { text, references } of bufferedLines) {
-    if (eligibleAfterGeneration || references.every(item => item.kind !== "skill")) publishLine(text, references);
+    if (references.every(item => item.kind !== "skill" || item.revision === eligibleAfterGeneration?.versionId &&
+      item.name === eligibleAfterGeneration?.name)) publishLine(text, references);
   }
   if (eligibleAfterGeneration && !accepted.length && skillExcerpt) {
     flags.add("grounded");
@@ -339,7 +449,16 @@ export async function answerFromKnowledge(options: {
     respondWithNavigation(navigation);
     return { ...baseResult(), retrievedCount, candidates: skills?.candidates ?? [], documentation: [] };
   }
-  if (!accepted.length && interfaceResult?.fallback) { flags.add("grounded"); add(interfaceResult.fallback); }
+  if (!accepted.length && interfaceResult?.fallback && !interfaceResult.approximateTarget) {
+    flags.add("grounded");
+    add(interfaceResult.fallback);
+    matchedHighlight = interfaceResult.highlight;
+  }
+  if (interfaceResult?.highlight && !matchedHighlight) {
+    const candidate = interfaceResult.candidates.find(item => item.id === interfaceResult.highlight);
+    if (candidate && (groundedRefs.has(candidate.ref) || groundedRefs.has(candidate.liveRef)) &&
+      ![...groundedRefs].some(ref => /^[IL]/.test(ref) && ref !== candidate.ref && ref !== candidate.liveRef)) matchedHighlight = candidate.id;
+  }
   if (accepted.length) context.response = "answer";
   else if (skills?.clarificationSkills?.length && skillAccess) {
     const choices = (await Promise.all(skills.clarificationSkills.map(async skill => {
@@ -359,6 +478,10 @@ export async function answerFromKnowledge(options: {
         add(skillClarificationPrefix + names.join(" / ") + ".");
       }
     }
+  }
+  if (!modelHighlight && !matchedHighlight && !usedNavigation && (interfaceResult?.missingTarget || interfaceResult?.approximateTarget)) {
+    actionDecision.reason ??= "insufficient_interface_evidence";
+    add("I couldn’t verify that specific control in the approved interface for this page.");
   }
   if (!accepted.length && turn.missingContext) {
     context.response = "redirect";

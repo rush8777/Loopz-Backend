@@ -1,16 +1,34 @@
+import { resolveActionIntent } from "../geoAgent/intent.js";
 import { canHighlight, isLocationQuestion } from "../geoAgent/highlight.js";
-const ignored = new Set("can i how do does where what is the a an my your please look find use need this that to in on from me for button screen page open now current here why".split(" "));
+const ignored = new Set("can i how do does where what is the a an my your please look find use need this that to in on from me for button screen page open now current here why thing something whereabouts".split(" "));
+function nearWord(term, label) {
+    if (term === label || term === label + "ment")
+        return true;
+    if (Math.min(term.length, label.length) < 4 || Math.abs(term.length - label.length) > 1)
+        return false;
+    const [short, long] = term.length <= label.length ? [term, label] : [label, term];
+    const mismatch = [...short].findIndex((char, index) => char !== long[index]);
+    if (mismatch < 0)
+        return long.length === short.length + 1;
+    return short.slice(mismatch + 1) === long.slice(mismatch + 1) && short.length === long.length ||
+        short.length < long.length && short.slice(mismatch) === long.slice(mismatch + 1);
+}
 function words(text) {
     return [...new Set((text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
             .filter(word => word.length > 1 && !ignored.has(word)).map(word => word.length > 4 && !word.endsWith("ss") ? word.replace(/s$/, "") : word))];
 }
 export function interfaceEvidence(context, question) {
     const [request, priorGoal] = question.split("\n", 2);
-    const terms = words(request);
+    const intent = resolveActionIntent(request);
+    const primary = words(intent.target);
+    const isExplicitTarget = intent.intent === "locate_element" && primary.length > 0;
+    const terms = isExplicitTarget ? primary : words(request);
+    const parentTerms = words(intent.parent);
+    const sameTerms = (a, b) => a.length === b.length && a.every(term => b.includes(term));
     const supportingTerms = words(priorGoal ?? "").filter(term => !terms.includes(term));
     const observations = new Map(context.observation?.map(element => [element.id, element]));
     const pages = [context, ...(context.related ?? [])];
-    const ranked = pages.flatMap(page => {
+    const matches = pages.flatMap(page => {
         const readable = page.definition.elements.filter(element => element.readable);
         return readable.map(element => {
             const label = words(element.label);
@@ -21,10 +39,19 @@ export function interfaceEvidence(context, question) {
             const scoreTerm = (term) => label.includes(term) ? 4 : description.includes(term) ? 2 : grouping.includes(term) ? 1 : 0;
             const score = terms.reduce((total, term) => total + scoreTerm(term), 0)
                 + supportingTerms.reduce((total, term) => total + scoreTerm(term) * 0.5, 0);
+            const exact = isExplicitTarget && (sameTerms(label, primary) ||
+                !!parent && sameTerms([...new Set([...label, ...words(parent)])], primary));
+            const approximate = isExplicitTarget && primary.every(term => label.some(word => nearWord(term, word)));
+            const contextualRank = approximate ? 6 * primary.length : 0;
+            const compatibleParent = !parentTerms.length || !!parent && sameTerms(words(parent), parentTerms);
+            const compatibleRole = !intent.role || intent.role === element.role;
+            const relevant = !isExplicitTarget || compatibleParent && compatibleRole &&
+                (exact || approximate || !parentTerms.length && primary.some(term => label.includes(term)) && primary.every(term => label.includes(term) || description.includes(term)));
             const destination = context.related?.find(related => related.route === element.destination)?.name;
-            return { element, page: page.name, current: page === context, parent, destination, score, live: page === context ? observations.get(element.id) : undefined };
+            return { element, page: page.name, current: page === context, parent, destination, score: relevant ? score + (exact ? 100 : contextualRank) : 0, exact, live: page === context ? observations.get(element.id) : undefined };
         });
-    }).filter(match => match.score >= 4).sort((a, b) => b.score - a.score).slice(0, 4);
+    }).filter(match => match.score >= 4).sort((a, b) => b.score - a.score);
+    const ranked = matches.slice(0, 4);
     const evidence = [];
     let direct;
     let fallback;
@@ -76,8 +103,16 @@ export function interfaceEvidence(context, question) {
     // A state question without a fresh matching signal may still use documentation
     // or approved interface metadata, but cannot assert that a control is visible.
     const best = ranked[0];
-    const highlight = !stateQuestion && isLocationQuestion(request) && best?.current && best.score > (ranked[1]?.score ?? 0)
-        && canHighlight(best.element) && best.live?.enabled !== false ? best.element.id : undefined;
-    return { highlight, evidence: stateQuestion && !direct ? immutable : evidence, direct, fallback };
+    const canOffer = (candidate) => candidate?.current && canHighlight(candidate.element) && candidate.live?.enabled !== false;
+    const exactCurrent = matches.filter(candidate => candidate.exact && candidate.current);
+    const unique = !!best && best.score > (ranked[1]?.score ?? 0) && exactCurrent.length <= 1;
+    const highlight = !intent.rejected && !stateQuestion && isLocationQuestion(request) && unique
+        && (!isExplicitTarget || best.exact) && canOffer(best) ? best.element.id : undefined;
+    const ambiguous = isExplicitTarget && best?.exact && !unique;
+    const candidates = intent.rejected || intent.explanationOnly || stateQuestion || ambiguous || !context.definition.liveEnabled ? [] : ranked.flatMap((candidate, index) => canOffer(candidate) && matches.filter(other => other.current && other.element.label === candidate.element.label &&
+        other.element.role === candidate.element.role && other.parent === candidate.parent).length === 1
+        ? [{ id: candidate.element.id, ref: `I${index + 1}`, liveRef: `L${index + 1}`, name: candidate.element.label, parent: candidate.parent }] : []);
+    const choices = ambiguous ? exactCurrent.slice(0, 3).map(candidate => ({ label: candidate.element.label, parent: candidate.parent })) : [];
+    return { highlight, candidates, choices, ambiguous, missingTarget: isExplicitTarget && !best, approximateTarget: isExplicitTarget && !!best && !best.exact, evidence: stateQuestion && !direct ? immutable : evidence, direct, fallback };
 }
 //# sourceMappingURL=reasoning.js.map

@@ -1,3 +1,4 @@
+import { resolveActionIntent } from "../lib/geoAgent/intent.js";
 import { acceptsNewTask, activeDocumentSteps, graphPlan, taskEvent, taskOffer, taskStatus, wantsAdaptiveTask } from "../lib/geoAgent/task.js";
 import { buildNavigationGraph, eligibleNavigationPages, navigationSummary, planNavigation, shortestPaths } from "../lib/interfaceKnowledge/navigation.js";
 import { canHighlight, highlightAction, highlightId, isLocationQuestion } from "../lib/geoAgent/highlight.js";
@@ -611,13 +612,13 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                     const interfaceContext = current ? { name: current.name, definition: current.definition,
                         observation: validObservation?.elements, structure: validObservation?.structure,
                         related: (graph?.edges.get(current.id) ?? []).slice(0, 4).flatMap(({ to }) => graph?.pages.find(page => page.id === to.id) ?? []) } : undefined;
-                    const taskProgressQuestion = /^(?:continue|resume|what(?:'s| is) next|how do i continue)[?.! ]*$/i.test(question.trim());
+                    const taskProgressQuestion = resolveActionIntent(question).intent === "continue_task" || /^how do i continue[?.! ]*$/i.test(question.trim());
                     const currentTask = !revoked && !workflow && taskProgressQuestion && adaptiveTask && taskStatus(adaptiveTask) === "guiding"
                         ? await taskInstruction(db, runtime, adaptiveTask, interfacePage || null) : undefined;
                     const taskContext = currentTask?.valid && currentTask.instruction ? { instruction: currentTask.instruction, highlight: currentTask.target } : undefined;
                     const result = await answerFromKnowledge({
                         db, scope: { orgId: agent.site.orgId, siteId: agent.site.id }, config: agent.definition.geoAgent, provider, embedder,
-                        publicOnly: true, question, history, productContext, interfaceContext, taskContext, navigation: graph && current ? { graph, source: current.id } : undefined, signal,
+                        publicOnly: true, question, history, productContext, interfaceContext, interfaceRevision: interfacePage ? interfacePage.revision : undefined, taskContext, navigation: graph && current ? { graph, source: current.id } : undefined, signal,
                         skillAccess: { origin: agent.origin, verifiedIdentity: runtime.claims.identity, permitted: !revoked }, onDelta(text) {
                             signal.throwIfAborted();
                             firstDeltaMs ??= Math.round(performance.now() - started);
@@ -632,7 +633,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                         answer.message = result.message;
                         entryNotice = "";
                         const recommendation = result.diagnostics?.recommendation;
-                        if (agent.definition.geoAgent.guidance?.enabled && !workflow && recommendation?.decision === "recommend_skill") {
+                        if (agent.definition.geoAgent.guidance?.enabled && !workflow && acceptsNewTask(adaptiveTask) && recommendation?.decision === "recommend_skill") {
                             const { url } = z.object({ url: pageSchema }).parse(request.query);
                             const fresh = await loadPublishedAgent(tx, agent.site.publicId, agent.experience.id, url, request.headers.origin);
                             const [conversation] = await tx.select({ revoked: conversations.guidanceRevokedAt }).from(conversations).where(eq(conversations.id, turn.conversationId)).limit(1);
@@ -662,7 +663,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                         if (!answer.actions.length && !workflow && !revoked && !taskContext && interfacePage && interfacePage.active.liveEnabled && result.highlight) {
                             const freshPage = await approvedPage(tx, runtime, browserUrl);
                             const target = freshPage?.revision === interfacePage.revision && freshPage.active.elements.find(element => element.id === result.highlight && canHighlight(element));
-                            if (target && result.message.includes(target.label)) {
+                            if (target && !(await loadConversation(tx, runtime, turn.conversationId)).guidanceRevokedAt) {
                                 const expiresAt = Date.now() + recommendationDurationMs;
                                 answer.actions = [highlightAction.parse({ type: "highlight_element", label: "Show me where", expiresAt,
                                         actionId: highlightId({ turn: turn.id, owner: runtime.claims.sub, widgetVersion: agent.version.id,
@@ -671,7 +672,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                             }
                         }
                         const [updated] = await tx.update(turns).set({
-                            status: "completed", answer, usedTokens: result.tokens, retrievedCount: result.retrievedCount, skillDiagnostics: revoked ? null : result.diagnostics,
+                            status: "completed", answer, usedTokens: result.tokens, retrievedCount: result.retrievedCount, skillDiagnostics: revoked ? null : { ...result.diagnostics, action: { ...result.actionDecision, issued: answer.actions.length > 0 } },
                             provider: result.provider, model: result.model, latencyMs: Math.round(performance.now() - started),
                             firstDeltaMs, updatedAt: new Date(),
                         }).where(stillRunning).returning({ id: turns.id });
@@ -799,7 +800,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 .flatMap(({ to }) => previewGraph?.pages.find(page => page.id === to.id) ?? []) } : undefined;
         const result = await answerFromKnowledge({
             db, scope: params, config: permitted ? config : { ...config, sourceIds: [] }, question, provider, embedder,
-            publicOnly: true, interfaceContext, navigation: previewGraph && previewCurrent ? { graph: previewGraph, source: previewCurrent.id } : undefined, history: evaluation?.priorQuestion ? [{ question: evaluation.priorQuestion, message: "" }] : [],
+            publicOnly: true, interfaceContext, interfaceRevision: previewPage?.revision, navigation: previewGraph && previewCurrent ? { graph: previewGraph, source: previewCurrent.id } : undefined, history: evaluation?.priorQuestion ? [{ question: evaluation.priorQuestion, message: "" }] : [],
             skillAccess: { origin, verifiedIdentity, inspect: true, permitted }, signal: AbortSignal.timeout(TIMEOUT), onDelta() { },
         });
         const recommendation = result.diagnostics?.recommendation;
@@ -823,7 +824,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
             },
             navigation: result.navigation && navigationSummary(result.navigation),
             adaptiveTask: result.taskPlan && { source: result.taskPlan.kind, available: true, instruction: result.taskInstruction },
-            candidates: result.candidates, documentation: result.documentation, retrievalMs: result.retrievalMs, reasoning: result.reasoning, permitted };
+            actionDecision: result.actionDecision, candidates: result.candidates, documentation: result.documentation, retrievalMs: result.retrievalMs, reasoning: result.reasoning, permitted };
     });
     app.get(`${adminPath}/metrics`, { preHandler: admin, errorHandler: respondError }, async (request) => {
         const params = request.params;

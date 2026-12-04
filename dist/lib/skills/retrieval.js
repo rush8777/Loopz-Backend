@@ -106,7 +106,11 @@ export async function retrieveSkills(db, scope, ids, question, access, embedder,
     });
     signal.throwIfAborted();
     const shortlist = rankSkills(question, matches.map(row => ({ ...row, name: row.metadata.name })), env.GEO_SKILL_MAX_CANDIDATES).ranked;
-    const outcomes = await checkEligibility(db, scope, shortlist, access);
+    const semantic = matches.filter(row => (row.similarity ?? 0) >= 0.8)
+        .sort((a, b) => b.similarity - a.similarity || a.id.localeCompare(b.id)).slice(0, 3)
+        .map(row => ({ ...row, name: row.metadata.name, score: row.similarity ?? 0, exactTask: false }));
+    const preflight = [...new Map([...shortlist, ...semantic].map(skill => [skill.id, skill])).values()];
+    const outcomes = await checkEligibility(db, scope, preflight, access);
     const eligible = shortlist.filter(skill => outcomes.has(skill.id) && !outcomes.get(skill.id));
     const { ranked, decision, clarification: clarificationSkills } = rankSkills(question, eligible, guidanceLimit, env.GEO_SKILL_RELEVANCE_THRESHOLD);
     const recommendation = skillRecommendation.parse(decision);
@@ -129,6 +133,9 @@ export async function retrieveSkills(db, scope, ids, question, access, embedder,
                 });
         }
     }
-    return { selected, recommendation, clarificationSkills, candidates, availableCount: matches.length, shortlistCount: shortlist.length, eligibleCount: eligible.length, retrievalMs: Math.round(performance.now() - started), embeddingTokens, degraded };
+    return { selected, recommendation, eligibleActions: [...new Map([
+                ...ranked.filter(candidate => candidate.score >= env.GEO_SKILL_RELEVANCE_THRESHOLD),
+                ...semantic.filter(skill => outcomes.has(skill.id) && !outcomes.get(skill.id)),
+            ].map(candidate => [candidate.id, candidate])).values()].slice(0, 3), clarificationSkills, candidates, availableCount: matches.length, shortlistCount: shortlist.length, eligibleCount: eligible.length, retrievalMs: Math.round(performance.now() - started), embeddingTokens, degraded };
 }
 //# sourceMappingURL=retrieval.js.map

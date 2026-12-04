@@ -31,4 +31,5 @@ export type SkillDiagnostics = {
   embeddingTokens: number;
   degraded: boolean;
   conversation?: import("../geoAgent/conversation.js").GeoConversationContext;
+  action?: import("../geoAgent/actionDecision.js").ActionDecision & { issued: boolean };
 };

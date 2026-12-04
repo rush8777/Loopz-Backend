@@ -1,3 +1,4 @@
+import { interfaceChoicesSchema } from "./intent.js";
 import { z } from "zod";
 import { clarificationChoice, contextualSkillQuery, skillClarificationPrefix } from "../skills/ranking.js";
 
@@ -10,6 +11,7 @@ const contextSchema = z.object({
   pending: z.array(skillReference).min(2).max(3).optional(),
   pendingUntil: z.number().positive().finite().optional(),
   selected: skillReference.optional(),
+  interfaceChoices: interfaceChoicesSchema.optional(),
   response: z.enum(["answer", "clarification", "redirect", "fallback"]),
 });
 export type GeoConversationContext = z.infer<typeof contextSchema>;
