@@ -1,11 +1,11 @@
 import { resolveDeliveryUserId } from "../lib/identity/deliveryIdentity.js";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
-import { checklistStates, experienceEvents, experienceImpressions, experienceVersions, experiences, segments, sites } from "../db/schema.js";
+import { checklistStates, experienceEvents, experienceImpressions, experienceVersions, experiences, sites } from "../db/schema.js";
 import { checklistProgress, completeChecklistItemFromClick, currentChecklistDefinition, getOrCreateChecklistState, refreshChecklist } from "../lib/experiences/checklistProgress.js";
 import { checklistDefinitionSchema, guideDefinitionSchema } from "../lib/experiences/validation.js";
 import { matchesRules } from "../lib/pages/pageMatcher.js";
-import { evaluateSegment } from "../lib/segments/evaluator.js";
+import { matchesExperienceAudience as audienceMatches } from "../lib/experiences/audience.js";
 import { getOrganizationSubscription, subscriptionIsActive } from "../lib/entitlements/subscription.js";
 const identitySchema = {
     url: z.url().max(2000), anonymousId: z.string().min(1).max(200), trackedUserId: z.string().min(1).max(200).optional(), sessionId: z.string().min(1).max(200), pageViewId: z.string().min(1).max(200).optional(), timestamp: z.number().int().positive().default(() => Date.now()),
@@ -32,14 +32,6 @@ function checkedUrl(urlValue, siteDomain) {
         return null;
     }
 }
-async function audienceMatches(db, siteId, identityKey, audience) {
-    if (audience.type === "all")
-        return true;
-    const conditions = audience.type === "segment" ? [{ segmentId: audience.segmentId, operator: "matches" }] : audience.conditions;
-    const values = await Promise.all(conditions.map(async (condition) => { const [segment] = await db.select().from(segments).where(eq(segments.id, condition.segmentId)).limit(1); if (!segment || segment.siteId !== siteId)
-        return false; const member = (await evaluateSegment(db, siteId, segment.definition)).has(identityKey); return condition.operator === "matches" ? member : !member; }));
-    return audience.type === "segment_rules" && audience.logic === "any" ? values.some(Boolean) : values.every(Boolean);
-}
 function available(definition, url) {
     const target = definition.targeting;
     const now = new Date();
@@ -52,34 +44,28 @@ function available(definition, url) {
     const path = `${url.pathname}${url.search}${url.hash}`;
     return !target.pageRules.length || matchesRules(path, target.pageRules);
 }
-export async function deliveredChecklist(db, site, input) {
-    const url = checkedUrl(input.url, site.domain);
-    if (!url)
-        return null;
-    const identity = await trackedIdentity(db, site.id, input.anonymousId, input.trackedUserId);
-    const identityKey = identity.trackedUserId ?? identity.anonymousId;
-    const rows = (await db.select().from(experiences).where(and(eq(experiences.siteId, site.id), eq(experiences.status, "published"), eq(experiences.kind, "checklist")))).filter(row => row.publishedVersionId);
+export async function deliveredChecklist(db, siteId, url, input, trackedUserId, rows, matchesAudience) {
+    const identity = { anonymousId: input.anonymousId, trackedUserId };
     const candidates = [];
-    for (const experience of rows) {
-        const [version] = await db.select().from(experienceVersions).where(eq(experienceVersions.id, experience.publishedVersionId)).limit(1);
-        if (!version || version.state !== "published")
+    for (const { experience, version } of rows) {
+        if (!version)
             continue;
         const parsed = checklistDefinitionSchema.safeParse(version.definition);
-        if (!parsed.success || !available(parsed.data, url) || !await audienceMatches(db, site.id, identityKey, parsed.data.targeting.audience))
+        if (!parsed.success || !available(parsed.data, url) || !await matchesAudience(parsed.data.targeting.audience))
             continue;
-        const progress = await refreshChecklist(db, { siteId: site.id, experienceId: experience.id, versionId: version.id, definition: parsed.data, identity, sessionId: input.sessionId, pageViewId: input.pageViewId });
+        const progress = await refreshChecklist(db, { siteId, experienceId: experience.id, versionId: version.id, definition: parsed.data, identity, sessionId: input.sessionId, pageViewId: input.pageViewId });
         if (progress.dismissed || progress.completionAcknowledged)
             continue;
-        candidates.push({ experience, version, definition: parsed.data });
+        candidates.push({ experienceId: experience.id, versionId: version.id, definition: parsed.data });
     }
-    candidates.sort((a, b) => b.definition.targeting.priority - a.definition.targeting.priority || a.experience.id.localeCompare(b.experience.id));
+    candidates.sort((a, b) => b.definition.targeting.priority - a.definition.targeting.priority || a.experienceId.localeCompare(b.experienceId));
     const candidate = candidates[0];
     if (!candidate)
         return null;
-    const state = await getOrCreateChecklistState(db, site.id, candidate.experience.id, identity, candidate.definition.behavior.initialState === "collapsed");
+    const state = await getOrCreateChecklistState(db, siteId, candidate.experienceId, identity, candidate.definition.behavior.initialState === "collapsed");
     const progress = await checklistProgress(db, state, candidate.definition);
     const { targeting: _targeting, ...definition } = candidate.definition;
-    return { id: candidate.experience.id, versionId: candidate.version.id, kind: "checklist", priority: candidate.definition.targeting.priority, definition, progress };
+    return { id: candidate.experienceId, versionId: candidate.versionId, kind: "checklist", priority: candidate.definition.targeting.priority, definition, progress };
 }
 export function registerPublicChecklistRoutes(app, db) {
     app.post("/public/sites/:siteId/checklists/:experienceId/refresh", async (request, reply) => {

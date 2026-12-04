@@ -279,6 +279,10 @@ describe("Geo Agent lifecycle", () => {
     expect((await ctx.app.inject({ method: "PUT", url: feedback, headers: session, payload: { value: "helpful" } })).statusCode).toBe(204);
     const history = await ctx.app.inject({ url: chat + query, headers: session });
     expect(history.json().messages).toEqual([expect.objectContaining({ answer, feedback: "helpful" })]);
+    const screenOnly = await ctx.app.inject({ url: chat + query + "&screenOnly=1", headers: session });
+    expect(screenOnly.statusCode).toBe(200);
+    expect(screenOnly.json()).toEqual({ conversationId: answer.conversationId });
+    expect((await ctx.app.inject({ url: chat + query + "&screenOnly=1", headers: otherSession })).statusCode).toBe(404);
     const followUp = await message(chat, session, randomUUID(), "Where is it?");
     expect(frames(followUp.body).at(-1).result.citations).toHaveLength(1);
     expect(JSON.parse(stream.mock.calls[1][0].prompt).history).toEqual([{ question: "How do I create an invoice?", message: answer.message }]);

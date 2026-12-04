@@ -2,7 +2,7 @@ import { publishReviewed } from "./reviewedPublish.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createTestApp, signup } from "./helpers.js";
 import { eq } from "drizzle-orm";
-import { experienceEditorSessions, organizationSubscriptions, surveyResponses } from "../src/db/schema.js";
+import { experienceEditorSessions, organizationSubscriptions, surveyResponses, trackedUsers } from "../src/db/schema.js";
 import { applyOnsiteDocument, createBlock, createOnsiteDocument, duplicateDocument, emptyCell, listBlocks, moveCell, onsiteDocumentFromBuilder, resizeSiblings, splitCell } from "../src/lib/experiences/onsiteDocument.js";
 
 async function setup(app: Awaited<ReturnType<typeof createTestApp>>["app"], suffix = "a") {
@@ -431,6 +431,18 @@ describe("visual experiences", () => {
     const shown = await ctx.app.inject({ method: "POST", url: `/public/sites/${a.site.siteId}/experience-events`, payload: { experienceId: created.id, versionId: manifest.json().experiences[0].versionId, anonymousId: "anon_1", sessionId: "sess_1", event: "shown" } }); expect(shown.statusCode).toBe(201);
     const dismissed = await ctx.app.inject({ method: "POST", url: `/public/sites/${a.site.siteId}/experience-events`, payload: { experienceId: created.id, versionId: manifest.json().experiences[0].versionId, impressionId: shown.json().impressionId, event: "dismissed" } }); expect(dismissed.statusCode).toBe(204);
     const second = await ctx.app.inject({ method: "GET", url: `/public/sites/${a.site.siteId}/experiences?url=https%3A%2F%2Fsite-a.example.com%2Fhome&anonymousId=anon_1&sessionId=sess_2` }); expect(second.json().experiences).toEqual([]);
+    const now = new Date();
+    await ctx.db.insert(trackedUsers).values({ siteId: a.site.id, externalUserId: "identified",
+      firstSeenAt: now, lastSeenAt: now, firstIdentifiedAt: now, lastIdentifiedAt: now });
+    const audienceUrl = `/public/sites/${a.site.siteId}/experiences?url=https%3A%2F%2Fsite-a.example.com%2Fhome`;
+    const identified = await ctx.app.inject({ method: "POST", url: `/public/sites/${a.site.siteId}/experience-events`,
+      payload: { experienceId: created.id, versionId: manifest.json().experiences[0].versionId,
+        anonymousId: "old_browser", trackedUserId: "identified", sessionId: "old_session", event: "shown" } });
+    expect(identified.statusCode).toBe(201);
+    const sameAccount = await ctx.app.inject({ url: audienceUrl + "&anonymousId=new_browser&trackedUserId=identified&sessionId=new_session" });
+    const differentVisitor = await ctx.app.inject({ url: audienceUrl + "&anonymousId=new_browser&sessionId=new_session" });
+    expect(sameAccount.json().experiences).toHaveLength(0);
+    expect(differentVisitor.json().experiences).toHaveLength(1);
   });
 
   it("continues an active Guide across full-page navigation without creating another impression", async () => {

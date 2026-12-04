@@ -8,7 +8,7 @@ import crypto from "node:crypto";
 import { PassThrough } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import { and, desc, eq, gte, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { runInTransaction } from "../db/transaction.js";
 import type { Db, DbExecutor } from "../db/client.js";
@@ -19,7 +19,7 @@ import { createSurveyResponseSchema, definitionSchemaFor, impressionSchema, mani
 import type { ExperienceDefinition, ExperienceKind, ExperienceTargeting, SurveyAnswers, SurveyConfig, WidgetType } from "../lib/experiences/types.js";
 import { widgetSizeIsValid } from "../lib/experiences/widgetSizing.js";
 import { matchesRules } from "../lib/pages/pageMatcher.js";
-import { matchesExperienceAudience } from "../lib/experiences/audience.js";
+import { createExperienceAudienceMatcher } from "../lib/experiences/audience.js";
 import { deliveryConfig } from "../lib/geoAgent/config.js";
 import { deliveredChecklist } from "./public-checklists.js";
 import { getOrganizationSubscription, subscriptionIsActive } from "../lib/entitlements/subscription.js";
@@ -150,6 +150,9 @@ async function loadEditorDraftForSession(db: Db, session: typeof experienceEdito
   };
 }
 
+type DeliveryImpression = Pick<typeof experienceImpressions.$inferSelect,
+  "id" | "experienceId" | "versionId" | "anonymousId" | "sessionId" | "shownAt" | "completedAt" | "dismissedAt">;
+
 export function registerPublicExperienceRoutes(app: FastifyInstance, db: Db, providerOverride?: AiProvider | null) {
   const aiProvider = providerOverride === undefined ? createConfiguredAiProvider() : providerOverride;
   registerGuideCaptureRoutes(app, db, aiProvider, request => validateEditorAccess(request, db));
@@ -176,53 +179,88 @@ export function registerPublicExperienceRoutes(app: FastifyInstance, db: Db, pro
     }
 
     const trackedUserId = await resolveDeliveryUserId(db, site.id, query.data.trackedUserId, query.data.anonymousId);
-    const identityKey = trackedUserId ?? query.data.anonymousId;
-    const rows = (await db.select().from(experiences).where(and(eq(experiences.siteId, site.id), eq(experiences.status, "published"))))
-      .filter((row) => row.publishedVersionId);
+    const matchesAudience = createExperienceAudienceMatcher(db, site.id, trackedUserId ?? query.data.anonymousId);
+    const rows = await db.select({
+      experience: { id: experiences.id, kind: experiences.kind, widgetType: experiences.widgetType },
+      version: { id: experienceVersions.id, definition: experienceVersions.definition },
+    }).from(experiences).leftJoin(experienceVersions, and(
+      eq(experienceVersions.id, experiences.publishedVersionId),
+      eq(experienceVersions.experienceId, experiences.id),
+      eq(experienceVersions.state, "published"),
+    )).where(and(eq(experiences.siteId, site.id), eq(experiences.status, "published"), isNotNull(experiences.publishedVersionId)));
     const agents: { id: string; versionId: string; priority: number; configuration: ReturnType<typeof deliveryConfig> }[] = [];
     const eligible: Array<{ id: string; versionId: string; kind: string; widgetType: string | null; priority: number; interruptPolicy: "queue" | "interrupt"; impressionId?: string; definition: unknown }> = [];
-
-    for (const experience of rows) {
-      if (experience.kind === "checklist") continue;
-      const [version] = await db.select().from(experienceVersions).where(eq(experienceVersions.id, experience.publishedVersionId!)).limit(1);
-      if (!version || version.state !== "published") continue;
+    const candidates: Array<{
+      id: string; versionId: string; kind: string; widgetType: string | null;
+      definition: ExperienceDefinition; target: ExperienceTargeting; resumingGuide: boolean; triggerMatches: boolean;
+    }> = [];
+    const now = Date.now();
+    const { anonymousId, sessionId, trigger, activeGuideId, activeGuideVersionId } = query.data;
+    for (const { experience, version } of rows) {
+      if (experience.kind === "checklist" || !version) continue;
       const checked = definitionSchemaFor(experience.kind as ExperienceKind, experience.widgetType).safeParse(version.definition);
       if (!checked.success) continue;
       const definition = checked.data;
       const target = definition.targeting as ExperienceTargeting;
-      const resumingGuide = experience.kind === "guide" && query.data.activeGuideId === experience.id && query.data.activeGuideVersionId === version.id;
-      const now = new Date();
-      if (target.schedule?.startsAt && now < new Date(target.schedule.startsAt)) continue;
-      if (target.schedule?.endsAt && now >= new Date(target.schedule.endsAt)) continue;
+      const resumingGuide = experience.kind === "guide" && activeGuideId === experience.id && activeGuideVersionId === version.id;
+      if (target.schedule?.startsAt && now < new Date(target.schedule.startsAt).getTime()) continue;
+      if (target.schedule?.endsAt && now >= new Date(target.schedule.endsAt).getTime()) continue;
       if (target.allowedOrigins?.length && !target.allowedOrigins.includes(requestUrl.origin)) continue;
       if (!resumingGuide && target.pageRules.length > 0 && !matchesRules(pagePath, target.pageRules)) continue;
       if ("geoAgent" in definition) {
-        if (!query.data.trigger && definition.geoAgent.enabled && definition.geoAgent.showLauncher
-          && await matchesExperienceAudience(db, site.id, identityKey, target.audience)) {
+        if (!trigger && definition.geoAgent.enabled && definition.geoAgent.showLauncher && await matchesAudience(target.audience)) {
           agents.push({ id: experience.id, versionId: version.id, priority: target.priority, configuration: deliveryConfig(definition.geoAgent) });
         }
         continue;
       }
-      const impressions = await db.select().from(experienceImpressions).where(and(eq(experienceImpressions.siteId, site.id), eq(experienceImpressions.experienceId, experience.id)));
-      const personImpressions = impressions.filter((item) => item.anonymousId === query.data.anonymousId || (trackedUserId && item.trackedUserId === trackedUserId));
-      const surveyImpression = experience.widgetType === "survey" ? personImpressions.find(item => item.versionId === version.id && item.sessionId === query.data.sessionId && item.anonymousId === query.data.anonymousId && !item.completedAt && !item.dismissedAt) : undefined;
+      const triggerMatches = target.trigger.type === "page_load" ? !trigger :
+        target.trigger.type === "custom_event" && trigger === target.trigger.eventName;
+      if (!triggerMatches && !resumingGuide && experience.widgetType !== "survey") continue;
+      if (!resumingGuide && !await matchesAudience(target.audience)) continue;
+      candidates.push({ ...experience, versionId: version.id, definition, target, resumingGuide, triggerMatches });
+    }
+
+    const impressionCandidates = candidates.filter(({ widgetType, resumingGuide, target }) =>
+      widgetType === "survey" || resumingGuide || target.frequency.mode !== "every_time" || target.frequency.maxImpressions || target.frequency.cooldownHours);
+    const impressionsByExperience = new Map<string, DeliveryImpression[]>();
+    // Bound SQL parameters for sites with a large published catalog.
+    const visitor = trackedUserId
+      ? or(eq(experienceImpressions.anonymousId, anonymousId), eq(experienceImpressions.trackedUserId, trackedUserId))
+      : eq(experienceImpressions.anonymousId, anonymousId);
+    for (let offset = 0; offset < impressionCandidates.length; offset += 200) {
+      const ids = impressionCandidates.slice(offset, offset + 200).map(candidate => candidate.id);
+      const impressions = await db.select({
+        id: experienceImpressions.id, experienceId: experienceImpressions.experienceId, versionId: experienceImpressions.versionId,
+        anonymousId: experienceImpressions.anonymousId, sessionId: experienceImpressions.sessionId, shownAt: experienceImpressions.shownAt,
+        completedAt: experienceImpressions.completedAt, dismissedAt: experienceImpressions.dismissedAt,
+      }).from(experienceImpressions).where(and(eq(experienceImpressions.siteId, site.id), inArray(experienceImpressions.experienceId, ids), visitor))
+        .orderBy(experienceImpressions.experienceId, experienceImpressions.anonymousId, experienceImpressions.sessionId, sql`experience_impressions.rowid`);
+      for (const impression of impressions) {
+        const group = impressionsByExperience.get(impression.experienceId);
+        if (group) group.push(impression);
+        else impressionsByExperience.set(impression.experienceId, [impression]);
+      }
+    }
+    for (const { id, versionId, kind, widgetType, definition, target, resumingGuide, triggerMatches } of candidates) {
+      const impressions = impressionsByExperience.get(id) ?? [];
+      const surveyImpression = widgetType === "survey" ? impressions.find(item => item.versionId === versionId && item.sessionId === sessionId && item.anonymousId === anonymousId && !item.completedAt && !item.dismissedAt) : undefined;
       const resuming = resumingGuide || Boolean(surveyImpression);
-      if (!resuming && target.trigger.type === "custom_event" && query.data.trigger !== target.trigger.eventName) continue;
-      if (!resuming && target.trigger.type === "page_load" && query.data.trigger) continue;
-      if (!resuming && target.trigger.type === "manual") continue;
-      if (!resumingGuide && !await matchesExperienceAudience(db, site.id, identityKey, target.audience)) continue;
-      if (!resuming && target.frequency.mode === "once" && personImpressions.length > 0) continue;
-      if (!resuming && target.frequency.mode === "once_per_session" && personImpressions.some((item) => item.sessionId === query.data.sessionId)) continue;
-      if (!resuming && target.frequency.maxImpressions && personImpressions.length >= target.frequency.maxImpressions) continue;
-      if (!resuming && target.frequency.cooldownHours && personImpressions.some((item) => item.shownAt.getTime() > Date.now() - target.frequency.cooldownHours! * 3600000)) continue;
-      const activeImpression = surveyImpression ?? (resumingGuide ? personImpressions.find(item => item.versionId === version.id && item.sessionId === query.data.sessionId && !item.dismissedAt && !item.completedAt) : undefined);
-      eligible.push({ id: experience.id, versionId: version.id, kind: experience.kind, widgetType: experience.widgetType, priority: target.priority, interruptPolicy: target.interruptPolicy ?? "queue", ...(activeImpression ? { impressionId: activeImpression.id } : {}), definition: withoutPrivateTargeting(definition) });
+      if (!resuming) {
+        if (!triggerMatches) continue;
+        if (target.frequency.mode === "once" && impressions.length > 0) continue;
+        if (target.frequency.mode === "once_per_session" && impressions.some(item => item.sessionId === sessionId)) continue;
+        if (target.frequency.maxImpressions && impressions.length >= target.frequency.maxImpressions) continue;
+        if (target.frequency.cooldownHours && impressions.some(item => item.shownAt.getTime() > now - target.frequency.cooldownHours! * 3600000)) continue;
+      }
+      const activeImpression = surveyImpression ?? (resumingGuide ? impressions.find(item => item.versionId === versionId && item.sessionId === sessionId && !item.dismissedAt && !item.completedAt) : undefined);
+      eligible.push({ id, versionId, kind, widgetType, priority: target.priority, interruptPolicy: target.interruptPolicy ?? "queue", ...(activeImpression ? { impressionId: activeImpression.id } : {}), definition: withoutPrivateTargeting(definition) });
     }
     eligible.sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id));
     agents.sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id));
-    const checklist = await deliveredChecklist(db, site, query.data);
+    const checklistRows = rows.filter(row => row.experience.kind === "checklist");
+    const checklist = await deliveredChecklist(db, site.id, requestUrl, query.data, trackedUserId, checklistRows, matchesAudience);
     reply.header("Cache-Control", "private, no-store");
-    return reply.send({ experiences: eligible, ...(agents.length ? { geoAgent: agents[0] } : {}), checklists: checklist ? [checklist] : [], hasChecklists: rows.some(row => row.kind === "checklist") });
+    return reply.send({ experiences: eligible, ...(agents.length ? { geoAgent: agents[0] } : {}), checklists: checklist ? [checklist] : [], hasChecklists: checklistRows.length > 0 });
   });
 
   app.post("/public/sites/:siteId/experience-events", async (request, reply) => {

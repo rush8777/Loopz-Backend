@@ -374,10 +374,14 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
             const conversation = await loadConversation(db, runtime, conversationId);
             if (conversation.guidanceRevokedAt && runtime.claims.identity)
                 throw new GeoError(404, "conversation_not_found");
+            const { url, screenOnly } = request.query;
+            const screen = !conversation.guidanceRevokedAt ? await availableScreen(runtime, url) : undefined;
+            if (screenOnly === "1")
+                return { conversationId: conversation.id, screen };
             const messages = await db.select({ messageId: turns.id, question: turns.question, answer: turns.answer, feedback: turns.feedback })
                 .from(turns).where(and(eq(turns.conversationId, conversation.id), eq(turns.status, "completed"))).orderBy(turns.createdAt).limit(MAX_TURNS);
             const guidance = runtime.agent.definition.geoAgent.guidance?.enabled ? await latestGuidance(db, runtime, conversation.id) : null;
-            return { conversationId: conversation.id, messages, screen: !conversation.guidanceRevokedAt ? await availableScreen(runtime, request.query.url) : undefined, ...(guidance ? { guidance: guidanceStatus(guidance) } : {}) };
+            return { conversationId: conversation.id, messages, screen, ...(guidance ? { guidance: guidanceStatus(guidance) } : {}) };
         });
         routes.delete("/conversations/:conversationId", async (request, reply) => {
             const runtime = await authorize(request);
