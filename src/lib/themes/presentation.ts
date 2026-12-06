@@ -1,6 +1,7 @@
 import { parseFragment, type DefaultTreeAdapterMap } from "parse5";
 import { z } from "zod";
 import { validateSourceMarkup } from "../experiences/sourceMarkup.js";
+import { sourceEditingCssErrors } from "../experiences/sourceStyles.js";
 import { themeCssDiagnostics, type ThemeDiagnostic } from "./presentationCss.js";
 import { THEME_COMPONENTS, type ThemeComponent, type ThemePresentation } from "./types.js";
 
@@ -52,6 +53,9 @@ export function presentationDiagnostics(component: ThemeComponent, presentation:
   if (html && native.includes(component)) add("native_markup", "Use scoped CSS only for this runtime-owned widget.");
   else if (html && html.length > themeMarkupContract.htmlLimit) add("html_too_long", "Shorten layout markup to 2,400 characters.");
   else if (html) {
+    if (newProposal) for (const message of sourceEditingCssErrors(presentation.css)) {
+      if (issues.length < 20) issues.push({ code: "unsupported_editing_css", stage: "css", message });
+    }
     for (const message of validateSourceMarkup({ html, css: "", actionBindings: {} },
       { widgetType: component as Exclude<ThemeComponent, "checklist" | "guide" | "geo_agent">, guide: false })) {
       add("invalid_markup", message);
@@ -68,6 +72,8 @@ export function presentationDiagnostics(component: ThemeComponent, presentation:
           add("unsupported_markup", "Use bounded layout markup without controls, scripts, or external resources.", { line, element: node.tagName.slice(0, 60) });
           return;
         }
+        if (newProposal && depth === 1 && !["div", "section", "header"].includes(node.tagName)) add("invalid_editable_root", "Use a div, section or header as the editable widget root.", { line });
+        if (newProposal && depth === themeMarkupContract.maxDepth && attrs.has("data-movcues-content")) add("slot_too_deep", "Move the slot one level closer to the widget root so its content can be edited.", { line });
         if (newProposal && depth === 1 && attrs.get("data-movcues-document-version") !== "1") add("invalid_markup_version", 'Set the root data-movcues-document-version to "1".', { line });
         const slot = attrs.get("data-movcues-content");
         if (slot) {

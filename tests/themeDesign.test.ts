@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestApp, signup } from "./helpers.js";
 import type { AiGenerateInput, AiGenerateResult } from "../src/lib/ai/providers/types.js";
 import { runThemeProposal } from "../src/lib/themes/themeProposal.js";
+import { presentationDiagnostics } from "../src/lib/themes/presentation.js";
 import { fallbackTheme } from "../src/lib/themes/designSystem.js";
 import { componentTheme } from "../src/lib/themes/types.js";
 import { designSystemSchema, type CapturedDesign } from "../src/lib/themes/validation.js";
@@ -22,6 +23,16 @@ const evidence: CapturedDesign = {
 
 const output = (text: string): AiGenerateResult => ({
   text, provider: "mock", model: "theme-fixture", usage: { promptTokens: 550, completionTokens: 340, totalTokens: 890 },
+});
+
+it("flags a generated layout that cannot become an editable source document", () => {
+  const slots = ["heading", "body", "image", "primary", "secondary"].map(slot => `<div data-movcues-content="${slot}"></div>`).join("");
+  const html = (tag: string) => `<${tag} class="movcues-widget" data-movcues-widget-type="modal" data-movcues-document-version="1">${slots}</${tag}>`;
+  const css = '.movcues-widget::before{content:"";display:block}';
+  expect(presentationDiagnostics("modal", { version: 1, html: html("section"), css }, true)).toEqual([]);
+  expect(presentationDiagnostics("modal", { version: 1, html: html("span"), css }, true)).toEqual(
+    expect.arrayContaining([expect.objectContaining({ code: "invalid_editable_root" })]),
+  );
 });
 
 describe("theme proposal recovery", () => {

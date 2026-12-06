@@ -164,6 +164,7 @@ function onsiteBuilder(content: ExperienceContent, widgetType: string, template?
   const builder: WidgetBuilderState = { version: 1, projectData: {}, html: "", css: "" };
   applyOnsiteDocument(builder, inheritThemeDefaults(document), widgetType as WidgetType);
   builder.projectData.defaultThemeLayout = defaultThemeLayoutKey(builder.html, builder.css);
+  builder.projectData.defaultThemeStyle = defaultThemeLayoutKey("", builder.css);
   return builder;
 }
 

@@ -4,23 +4,28 @@ export const SOURCE_EDITABILITY = {
     maxDepth: 8,
     maxNodes: 120,
     containers: ["div", "section", "header"],
-    components: ["h1", "h2", "h3", "h4", "p", "span", "label", "a", "ul", "ol", "button", "img", "hr"],
+    components: ["h1", "h2", "h3", "h4", "p", "span", "label", "a", "ul", "ol", "button", "img", "hr", "br"],
     inline: ["span", "strong", "em", "u", "a", "br", "ul", "ol", "li"],
     operations: ["select", "text", "style", "parent", "child", "move", "resize", "insert", "duplicate", "delete", "image", "action", "undo", "redo"],
     identity: "Each layout has data-movcues-node-id; each atomic component has data-movcues-block-id. A component needs its own node ID unless it is the sole child of a layout wrapper with a node ID. IDs are unique across both namespaces. Inline formatting inside a component has no editing IDs. Containers contain components/layouts, not bare text. Root needs a node ID. Keep surviving IDs; new IDs are distinct from action/question/task IDs.",
     protected: "Survey questions/controls and Checklist tasks/progress/copy/controls are atomic components: preserve their internal functional markup. Checklist root/views/items remain layout containers. Protected components can be styled; their structure, identity, order and parent cannot change through visual structural operations.",
-    styles: "Scoped static CSS and responsive @media are preserved. Element style edits follow an existing active responsive declaration; otherwise they affect the base style. Other breakpoints are preserved. Layouts may use flex or grid; sibling drag resizing requires flex. Grid containers retain their tracks; change layout using nested flex containers. No CSS nesting, pseudo-element content, reverse/dense/absolute/fixed layout or reordered visual items.",
+    styles: "Scoped static CSS and responsive @media are preserved. Element style edits follow an existing active responsive declaration; otherwise they affect the base style. Other breakpoints are preserved. Layouts may use flex or grid; sibling drag resizing requires flex. Grid containers retain their tracks; change layout using nested flex containers. Empty ::before and ::after decorations are preserved. No CSS nesting, generated text, reverse/dense/absolute/fixed layout or reordered visual items.",
 };
 const idPattern = /^[A-Za-z][A-Za-z0-9_-]{2,63}$/;
 const layouts = new Set(SOURCE_EDITABILITY.containers);
 const components = new Set(SOURCE_EDITABILITY.components);
 const inline = new Set(SOURCE_EDITABILITY.inline);
+function themeSlot(element) {
+    return element.tag === "span" && /^(?:heading|body|image|primary|secondary)$/.test(element.attrs["data-movcues-theme-slot"] ?? "");
+}
 export function sourceComponentKind(element) {
     const a = element.attrs, role = a["data-movcues-checklist-role"];
     if (a["data-movcues-block-id"] && element.children.some(child => child.attrs["data-movcues-checklist-role"] || child.attrs["data-movcues-survey-controls"]))
         return "protected";
     if (a["data-movcues-question-id"] || "data-movcues-survey-controls" in a || a["data-movcues-checklist-item-id"] || role && !["root", "items"].includes(role))
         return "protected";
+    if (themeSlot(element))
+        return "layout";
     if (a["data-movcues-block-id"] || !layouts.has(element.tag))
         return "component";
     return "layout";
@@ -47,7 +52,7 @@ export function sourceEditabilityErrors(root, previous, questions) {
         if (kind !== "layout" && !a["data-movcues-node-id"] && !(parent?.attrs["data-movcues-node-id"] && parent.children.length === 1 && sourceComponentKind(parent) === "layout"))
             errors.push(`Component ${a[required] ?? element.tag} needs a node ID or a dedicated layout wrapper.`);
         if (kind === "layout") {
-            if (!layouts.has(element.tag) || element.text.trim())
+            if ((!layouts.has(element.tag) && !themeSlot(element)) || element.text.trim())
                 errors.push(`Layout ${a[required] ?? element.tag} has ambiguous mixed text; wrap text in a component.`);
             element.children.forEach(child => visit(child, depth + 1, element));
         }

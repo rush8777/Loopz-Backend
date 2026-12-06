@@ -155,6 +155,7 @@ function onsiteBuilder(content, widgetType, template) {
     const builder = { version: 1, projectData: {}, html: "", css: "" };
     applyOnsiteDocument(builder, inheritThemeDefaults(document), widgetType);
     builder.projectData.defaultThemeLayout = defaultThemeLayoutKey(builder.html, builder.css);
+    builder.projectData.defaultThemeStyle = defaultThemeLayoutKey("", builder.css);
     return builder;
 }
 function applyFlowSettings(definition, flow) {
