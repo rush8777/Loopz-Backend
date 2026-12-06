@@ -294,6 +294,26 @@ describe("Geo Agent lifecycle", () => {
     expect(stream).toHaveBeenCalledTimes(2);
     const metrics = await ctx.app.inject({ url: widget.endpoint + "/geo-agent/metrics", headers: admin });
     expect(metrics.json()).toMatchObject({ conversations: 1, visitors: 1, messages: 3, responses: 3, helpful: 1, answeredWithKnowledge: 2, tokens: 160 });
+    const end = Date.now() + 1_000;
+    const start = end - 86_400_000;
+    const rangedUrl = (since: number, until: number, granularity = "hour") => widget.endpoint + "/geo-agent/metrics?" +
+      new URLSearchParams({ since: new Date(since).toISOString(), until: new Date(until).toISOString(), granularity, compare: "true" });
+    const ranged = await ctx.app.inject({ url: rangedUrl(start, end), headers: admin });
+    expect(ranged.statusCode, ranged.body).toBe(200);
+    expect(ranged.json()).toMatchObject({
+      conversations: 1, visitors: 1, helpful: 1, messages: 3,
+      previous: { conversations: 0, visitors: 0, averageLatencyMs: null },
+      questions: [{ label: "how do i create an invoice?", count: 2 }], knowledgeGaps: [],
+      partialHistory: false,
+    });
+    const trend = ranged.json().trend;
+    expect(trend.length).toBeGreaterThanOrEqual(24);
+    expect(trend.find((point: { conversations: number }) => point.conversations)).toMatchObject({ conversations: 1, visitors: 1 });
+    expect(trend.find((point: { helpful: number }) => point.helpful)).toMatchObject({ helpful: 1, averageLatencyMs: expect.any(Number) });
+    expect(trend[0]).toMatchObject({ conversations: 0, visitors: 0, averageLatencyMs: null });
+    expect((await ctx.app.inject({ url: rangedUrl(start - 86_400_000, start), headers: admin })).json())
+      .toMatchObject({ conversations: 0, messages: 0, averageLatencyMs: null });
+    expect((await ctx.app.inject({ url: rangedUrl(end, start), headers: admin })).statusCode).toBe(400);
     const recorded = await ctx.db.select().from(experienceEvents);
     expect(JSON.stringify(recorded)).not.toContain("New invoice");
     expect((await ctx.app.inject({ method: "DELETE", url: chat + query, headers: session })).statusCode).toBe(204);

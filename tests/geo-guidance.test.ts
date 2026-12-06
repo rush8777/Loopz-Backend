@@ -255,6 +255,16 @@ describe("interactive Geo guidance", () => {
     expect((await report("completed", 4)).json().state).toBe("completed");
     expect((await chat.api("GET", chat.path)).json().guidance.state).toBe("completed");
     expect((await admin("GET", `/${fixture.widget.id}/geo-agent/metrics`)).json().guidance).toMatchObject({ accepted: 1, started: 1, completed: 1, recoveries: 1 });
+    const until = Date.now() + 1_000;
+    const query = new URLSearchParams({
+      since: new Date(until - 86_400_000).toISOString(), until: new Date(until).toISOString(), granularity: "week",
+    });
+    const activity = await admin("GET", `/${fixture.widget.id}/geo-agent/metrics?${query}`);
+    expect(activity.statusCode, activity.body).toBe(200);
+    expect(activity.json()).toMatchObject({
+      guidanceRecommendations: 1, guidance: { accepted: 1, started: 1, completed: 1 },
+      skills: [{ id: fixture.skill.id, recommendations: 1, accepted: 1, started: 1, completed: 1 }],
+    });
   });
 
   it("grounds skill-only answers and rejects fabricated skill claims before streaming", async () => {
