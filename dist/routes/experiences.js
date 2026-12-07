@@ -1075,6 +1075,21 @@ export function registerExperienceRoutes(app, db, aiProvider) {
             return reply.code(400).send({ error: "geo_agent_uses_dashboard_editor" });
         if (row.kind === "checklist" && row.builderMode !== "onsite")
             return reply.code(400).send({ error: "checklist_live_editor_unsupported" });
+        const requested = z.object({ revision: z.number().int().positive(), stepId: z.string().min(1).max(64).optional() }).strict().optional().safeParse(request.body ?? undefined);
+        if (!requested.success)
+            return reply.code(400).send({ error: "invalid_editor_context" });
+        if (requested.data) {
+            const [draft] = await db.select().from(experienceVersions).where(and(eq(experienceVersions.experienceId, row.id), eq(experienceVersions.state, "draft"))).limit(1);
+            if (!draft || requested.data.revision !== draft.revision) {
+                return reply.code(409).send({ error: "draft_conflict", message: "The draft changed before the Live Editor could open. Reload the latest version." });
+            }
+            if (requested.data.stepId) {
+                const definition = draft.definition;
+                const steps = "steps" in definition ? definition.steps : "survey" in definition ? definition.survey?.steps : undefined;
+                if (!steps?.some(step => step.id === requested.data.stepId))
+                    return reply.code(409).send({ error: "stale_editor_context" });
+            }
+        }
         const canvasUrl = row.buildUrl ?? (row.widgetType === "survey" && site.domain
             ? (/^https?:\/\//i.test(site.domain) ? site.domain : `https://${site.domain}`) : null);
         if (!canvasUrl || !urlBelongsToSite(canvasUrl, site.domain))
@@ -1095,6 +1110,8 @@ export function registerExperienceRoutes(app, db, aiProvider) {
         }) : (await db.insert(experienceEditorSessions).values(sessionValues).returning())[0];
         const launch = new URL(canvasUrl);
         launch.searchParams.set("movcues_editor_token", rawToken);
+        if (requested.data?.stepId)
+            launch.searchParams.set("movcues_editor_step_id", requested.data.stepId);
         return reply.code(201).send({ sessionId: session.id, launchUrl: launch.toString(), expiresAt: expiresAt.toISOString() });
     });
     app.post("/orgs/:orgId/sites/:siteId/experiences/:experienceId/editor-sessions/:sessionId/revoke", { preHandler: [authenticate, requireOrgRole(db, "ADMIN")] }, async (request, reply) => {

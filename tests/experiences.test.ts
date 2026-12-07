@@ -75,6 +75,28 @@ describe("visual experiences", () => {
     expect(published.json().publishedVersion.definition.content.heading).toBe("New revision");
   });
 
+  it("opens a selected stable Live Editor step only for the current draft revision", async () => {
+    const { owner, site } = await setup(ctx.app, "canvas-launch");
+    const headers = { authorization: `Bearer ${owner.accessToken}` };
+    const url = `/orgs/${owner.org.id}/sites/${site.id}/experiences`;
+    const created = (await ctx.app.inject({ method: "POST", url, headers, payload: {
+      kind: "guide", builderMode: "onsite", name: "Canvas launch", buildUrl: "https://canvas-launch.example.com", template: "guide-product-tour",
+    } })).json();
+    const { revision, definition } = created.draftVersion;
+    const stepId = definition.steps[1].id;
+    const endpoint = `${url}/${created.id}/editor-sessions`;
+    const launch = (payload: { revision: number; stepId: string }) => ctx.app.inject({ method: "POST", url: endpoint, headers, payload });
+    const exact = await launch({ revision, stepId });
+    expect(exact.statusCode).toBe(201);
+    expect(new URL(exact.json().launchUrl).searchParams.get("movcues_editor_step_id")).toBe(stepId);
+    const stale = await launch({ revision: revision + 1, stepId });
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().error).toBe("draft_conflict");
+    const removed = await launch({ revision, stepId: "removed_step" });
+    expect(removed.statusCode).toBe(409);
+    expect(removed.json().error).toBe("stale_editor_context");
+  });
+
   it("saves, reloads and publishes the three-step Guide logic journey without stripping settings", async () => {
     const { owner, site } = await setup(ctx.app, "guide-logic"); const headers = { authorization: `Bearer ${owner.accessToken}` }; const url = `/orgs/${owner.org.id}/sites/${site.id}/experiences`;
     const created = (await ctx.app.inject({ method: "POST", url, headers, payload: { kind: "guide", guidePattern: "modal", builderMode: "onsite", name: "Interactive onboarding", buildUrl: "https://guide-logic.example.com", template: "blank", useBuildPageAsTarget: false } })).json();

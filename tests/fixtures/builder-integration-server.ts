@@ -54,6 +54,9 @@ const flowProvider: AiProvider = {
     const checklist = input.experience.kind === "checklist";
     if (premium && image?.mimeType !== "image/png") throw new Error("Expected the attached reference image");
     if (request.startsWith("Second") && !input.currentPresentations[0]?.css?.includes("backdrop-filter:blur(12px)")) throw new Error("Expected the latest approved visual style");
+    if (request.startsWith("Second") && (!JSON.stringify(input.document).includes("Launch your workspace today") || input.selection.kind !== "block")) {
+      throw new Error("Expected the latest manual heading and its selected block");
+    }
     if (premium && feedback?.rejectedAttempt === 1 && !feedback.issues.join(" ").includes("unsupported_css_property")) throw new Error("Expected the actual CSS diagnostic");
     if (premium && feedback?.rejectedAttempt === 2 && !feedback.issues.join(" ").includes("preview_overflow")) throw new Error("Expected the browser overflow diagnostic");
     const presentations = request.startsWith("Second") || request.startsWith("Invalid") ? [] : targets.map(({ stepId, document }: { stepId?: string; document: { root: { id: string } } }) => {
