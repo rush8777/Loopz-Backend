@@ -199,6 +199,7 @@ export interface GuideExperienceDefinition {
 
 export interface GeoAgentDefinition {
   geoAgent: GeoAgentConfig;
+  guidanceCursor?: { design: ExperienceDesign; builder?: WidgetBuilderState; cursorOffset?: ExperienceBehavior["cursorOffset"] };
   targeting: ExperienceTargeting;
 }
 export type ExperienceDefinition = WidgetExperienceDefinition | GuideExperienceDefinition | ChecklistExperienceDefinition | GeoAgentDefinition;

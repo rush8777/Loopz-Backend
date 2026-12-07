@@ -168,6 +168,53 @@ describe("Geo Agent lifecycle", () => {
     expect(stream).toHaveBeenCalledTimes(2);
   });
 
+  it("publishes a site-owned Cursor Follower appearance without its original copy, actions or editable data", async () => {
+    const created = await ctx.app.inject({ method: "POST", url: experiences, headers: admin, payload: {
+      kind: "widget", widgetType: "cursor_follow", builderMode: "grapesjs", name: "Custom design", buildUrl: page,
+    } });
+    expect(created.statusCode, created.body).toBe(201);
+    const { id, draftVersion } = created.json();
+    const url = `${experiences}/${id}`;
+    const definition = draftVersion.definition;
+    definition.builder = { version: 1, projectData: { editorNote: "Internal note" },
+      html: '<section class="movcues-widget" data-movcues-widget-type="cursor_follow"><h2 data-movcues-content="heading">Original title</h2><p class="hint" data-movcues-content="body">Original instruction</p><a href="https://docs.example.com/private">Original link</a></section>',
+      css: ".movcues-widget .hint{background:#432156;border-radius:17px}", };
+    definition.behavior.cursorOffset = { x: -22, y: 19 };
+    definition.targeting.trigger = { type: "manual" };
+    const updated = await ctx.app.inject({ method: "PATCH", url, headers: admin, payload: { definition, revision: draftVersion.revision } });
+    expect(updated.statusCode, updated.body).toBe(200);
+    const draftId = updated.json().draftVersion.id;
+    const geo = await draft();
+    const choose = (id: string) => configure(geo, value => {
+      value.geoAgent.guidancePresentation = { ...value.geoAgent.guidancePresentation!, mode: "cursor_follow", cursorVersionId: id };
+      value.guidanceCursor = { design: { ...definition.design, theme: { ...definition.design.theme, primary: "#000000" } } };
+    });
+    expect((await choose(draftId)).json().error).toBe("invalid_geo_guidance_cursor");
+    const published = await publishReviewed(ctx.app, { method: "POST", url: url + "/publish", headers: admin });
+    expect(published.statusCode, published.body).toBe(200);
+    const saved = await choose(published.json().publishedVersion.id);
+    expect(saved.statusCode, saved.body).toBe(200);
+    expect((await publish(geo)).statusCode).toBe(200);
+    const { geoAgent, experiences: delivered } = (await manifest()).json();
+    expect(delivered).toEqual([]);
+    expect(geoAgent.configuration.guidancePresentation.cursorVersionId).toBeUndefined();
+    const shared = geoAgent.configuration.guidanceCursor;
+    expect(shared).toMatchObject({ cursorOffset: { x: -22, y: 19 }, design: definition.design,
+      builder: { version: 1, projectData: {}, css: definition.builder.css } });
+    expect(shared.builder.html).toContain('class="hint" data-movcues-content="body"');
+    expect(JSON.stringify(shared)).not.toMatch(/Original|Internal note|\/private/);
+    const other = await ctx.app.inject({ method: "POST", url: `/orgs/${owner.org.id}/sites`, headers: admin, payload: { name: "Other site" } });
+    expect(other.statusCode, other.body).toBe(201);
+    const otherUrl = `/orgs/${owner.org.id}/sites/${other.json().id}/experiences`;
+    const otherAgent = (await ctx.app.inject({ method: "POST", url: otherUrl, headers: admin,
+      payload: { kind: "widget", widgetType: "geo_agent", builderMode: "geo_agent", name: "Other Geo" } })).json();
+    const otherDefinition = otherAgent.draftVersion.definition;
+    otherDefinition.geoAgent.guidancePresentation.cursorVersionId = draftId;
+    const denied = await ctx.app.inject({ method: "PATCH", url: `${otherUrl}/${otherAgent.id}`, headers: admin,
+      payload: { definition: otherDefinition, revision: otherAgent.draftVersion.revision } });
+    expect(denied.json().error).toBe("invalid_geo_guidance_cursor");
+  });
+
   it.each(["highlight", "cursor_follow", "anchored"] as const)("publishes %s preferences independently of guide launches", async mode => {
     const widget = await draft();
     const preferences = { mode, outline: false, autoScroll: false, backdrop: { enabled: true, opacity: 0.6 } };

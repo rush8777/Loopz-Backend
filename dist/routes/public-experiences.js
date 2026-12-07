@@ -226,7 +226,7 @@ export function registerPublicExperienceRoutes(app, db, providerOverride) {
                 continue;
             if ("geoAgent" in definition) {
                 if (!trigger && definition.geoAgent.enabled && definition.geoAgent.showLauncher && await matchesAudience(target.audience)) {
-                    agents.push({ id: experience.id, versionId: version.id, priority: target.priority, configuration: deliveryConfig(definition.geoAgent) });
+                    agents.push({ id: experience.id, versionId: version.id, priority: target.priority, configuration: deliveryConfig(definition.geoAgent, definition.guidanceCursor) });
                 }
                 continue;
             }

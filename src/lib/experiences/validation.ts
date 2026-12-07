@@ -147,6 +147,11 @@ const targetingSchema = z.object({
 
 export const geoAgentDefinitionSchema = z.object({
   geoAgent: geoAgentConfig,
+  guidanceCursor: z.object({
+    design: designSchema,
+    builder: builderSchema.optional(),
+    cursorOffset: behaviorSchema.shape.cursorOffset,
+  }).strict().optional(),
   targeting: targetingSchema,
 }).strict().superRefine(({ geoAgent, targeting }, ctx) => {
   if (targeting.trigger.type !== "page_load" || targeting.frequency.mode !== "every_time" || targeting.frequency.maxImpressions || targeting.frequency.cooldownHours) {

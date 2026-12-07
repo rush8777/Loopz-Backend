@@ -1,3 +1,4 @@
+import type { GeoAgentDefinition } from "../experiences/types.js";
 import { componentTheme } from "../themes/types.js";
 import { siteThemeTokensSchema } from "../themes/validation.js";
 import { skillSelection } from "../skills/contracts.js";
@@ -24,6 +25,7 @@ export const geoAgentAppearance = z.object({
 
 const guidancePresentation = z.object({
   mode: z.enum(["highlight", "cursor_follow", "anchored"]),
+  cursorVersionId: z.string().min(1).max(64).optional(),
   autoScroll: z.boolean().default(true),
   outline: z.boolean().default(true),
   backdrop: z.object({
@@ -57,13 +59,17 @@ export const geoAgentConfig = z.object({
 }).strict();
 
 export type GeoAgentConfig = z.infer<typeof geoAgentConfig>;
-export function deliveryConfig(config: GeoAgentConfig) {
+export function deliveryConfig(config: GeoAgentConfig, guidanceCursor?: GeoAgentDefinition["guidanceCursor"]) {
   return {
     schemaVersion: config.schemaVersion,
     appearance: config.appearance,
     persistence: config.persistence,
     ...(config.themeSnapshot && { theme: componentTheme(config.themeSnapshot, "geo_agent") }),
     ...(config.guidance && (config.guidance.enabled || config.guidancePresentation) && { guidance: config.guidance }),
-    ...(config.guidancePresentation && { guidancePresentation: config.guidancePresentation }),
+    ...(config.guidancePresentation && { guidancePresentation: {
+      mode: config.guidancePresentation.mode, autoScroll: config.guidancePresentation.autoScroll,
+      outline: config.guidancePresentation.outline, backdrop: config.guidancePresentation.backdrop,
+    } }),
+    ...(config.guidancePresentation?.mode === "cursor_follow" && guidanceCursor && { guidanceCursor }),
   };
 }

@@ -1,10 +1,12 @@
+import { parseFragment, serialize } from "parse5";
 import { and, eq, inArray } from "drizzle-orm";
 import { isDeepStrictEqual } from "node:util";
 import { agentSkills, experiences, experienceVersions, guideCaptureCheckpoints, knowledgeSources, segments, sites } from "../../db/schema.js";
 import { isChecklistDefinition } from "./types.js";
 import { onsiteProjectionIsConsistent } from "./builderContentContract.js";
 import { rawOnsiteDocument, validateCompiledOnsiteBuilder } from "./onsiteDocument.js";
-import { definitionSchemaFor } from "./validation.js";
+import { defaultThemeLayoutKey } from "../themes/presentation.js";
+import { definitionSchemaFor, widgetDefinitionSchema } from "./validation.js";
 import { widgetSizeIsValid } from "./widgetSizing.js";
 import { assertSubscriptionActive, createEntitlementService } from "../entitlements/service.js";
 import { requiredExperienceFeatures } from "../entitlements/experienceFeatures.js";
@@ -76,6 +78,58 @@ export async function validateReferences(db, siteId, definition, publishing = fa
     }
     return null;
 }
+async function setGuidanceCursor(db, siteId, definition, previous) {
+    // This snapshot is derived only from a published version owned by this site.
+    delete definition.guidanceCursor;
+    const versionId = definition.geoAgent.guidancePresentation?.cursorVersionId;
+    if (!versionId)
+        return;
+    if ("geoAgent" in previous && previous.geoAgent.guidancePresentation?.cursorVersionId === versionId && previous.guidanceCursor) {
+        definition.guidanceCursor = previous.guidanceCursor;
+        return;
+    }
+    const invalid = () => new DraftWriteError(400, "invalid_geo_guidance_cursor");
+    const [source] = await db.select({ definition: experienceVersions.definition }).from(experienceVersions)
+        .innerJoin(experiences, eq(experiences.id, experienceVersions.experienceId))
+        .where(and(eq(experiences.siteId, siteId), eq(experiences.kind, "widget"), eq(experiences.widgetType, "cursor_follow"), eq(experienceVersions.id, versionId), eq(experienceVersions.state, "published"))).limit(1);
+    const parsed = widgetDefinitionSchema.safeParse(source?.definition);
+    if (!parsed.success)
+        throw invalid();
+    const { design, behavior, builder } = parsed.data;
+    const snapshot = { design, cursorOffset: behavior.cursorOffset };
+    if (builder) {
+        // A guidance appearance never delivers the widget's actions, copy, or
+        // editable document. Keep its authored visual structure and scoped CSS.
+        if (Buffer.byteLength(builder.html) + Buffer.byteLength(builder.css) > 64 * 1024)
+            throw invalid();
+        const fragment = parseFragment(builder.html);
+        let instructionSlots = 0;
+        const scrub = (node) => {
+            if ("value" in node)
+                node.value = "";
+            if ("attrs" in node) {
+                if (node.attrs.some(attr => attr.name === "data-movcues-content" && attr.value === "body" ||
+                    attr.name === "class" && attr.value.split(/\s+/).includes("movcues-widget__body")))
+                    instructionSlots++;
+                node.attrs = node.attrs.filter(attr => !["href", "target", "rel", "title", "aria-label", "alt"].includes(attr.name));
+            }
+            if ("childNodes" in node)
+                node.childNodes.forEach(scrub);
+        };
+        scrub(fragment);
+        if (instructionSlots !== 1)
+            throw invalid();
+        const sourceSurface = builder.projectData.movcues?.authoringSurface === "source";
+        const defaultStyle = defaultThemeLayoutKey("", builder.css);
+        const compatible = builder.projectData.defaultThemeStyle === defaultStyle ||
+            builder.projectData.defaultThemeLayout === defaultThemeLayoutKey(builder.html, builder.css);
+        snapshot.builder = { version: 1, html: serialize(fragment), css: builder.css, projectData: {
+                ...(sourceSurface && { movcues: { authoringSurface: "source" } }),
+                ...(compatible && { defaultThemeStyle: defaultStyle }),
+            } };
+    }
+    definition.guidanceCursor = snapshot;
+}
 export async function assertNewDefinitionFeatures(db, orgId, previous, next) {
     const previousFeatures = previous ? requiredExperienceFeatures(previous) : new Set();
     const service = createEntitlementService(db);
@@ -119,6 +173,8 @@ export async function saveExperienceDraft(db, site, experience, draft, candidate
         const referenceError = await validateReferences(tx, site.id, definition);
         if (referenceError)
             throw new DraftWriteError(400, referenceError);
+        if ("geoAgent" in definition)
+            await setGuidanceCursor(tx, site.id, definition, previous);
         await assertNewDefinitionFeatures(tx, site.orgId, draft.definition, definition);
         if (isDeepStrictEqual(draft.definition, definition))
             return draft;

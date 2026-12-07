@@ -21,6 +21,7 @@ export const geoAgentAppearance = z.object({
 }).strict();
 const guidancePresentation = z.object({
     mode: z.enum(["highlight", "cursor_follow", "anchored"]),
+    cursorVersionId: z.string().min(1).max(64).optional(),
     autoScroll: z.boolean().default(true),
     outline: z.boolean().default(true),
     backdrop: z.object({
@@ -57,14 +58,18 @@ export const geoAgentConfig = z.object({
         }
     }, "Enter an Ed25519 public key").optional(),
 }).strict();
-export function deliveryConfig(config) {
+export function deliveryConfig(config, guidanceCursor) {
     return {
         schemaVersion: config.schemaVersion,
         appearance: config.appearance,
         persistence: config.persistence,
         ...(config.themeSnapshot && { theme: componentTheme(config.themeSnapshot, "geo_agent") }),
         ...(config.guidance && (config.guidance.enabled || config.guidancePresentation) && { guidance: config.guidance }),
-        ...(config.guidancePresentation && { guidancePresentation: config.guidancePresentation }),
+        ...(config.guidancePresentation && { guidancePresentation: {
+                mode: config.guidancePresentation.mode, autoScroll: config.guidancePresentation.autoScroll,
+                outline: config.guidancePresentation.outline, backdrop: config.guidancePresentation.backdrop,
+            } }),
+        ...(config.guidancePresentation?.mode === "cursor_follow" && guidanceCursor && { guidanceCursor }),
     };
 }
 //# sourceMappingURL=config.js.map
