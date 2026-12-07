@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestApp, signup } from "./helpers.js";
 import type { AiGenerateInput, AiGenerateResult } from "../src/lib/ai/providers/types.js";
-import { runThemeProposal } from "../src/lib/themes/themeProposal.js";
-import { presentationDiagnostics } from "../src/lib/themes/presentation.js";
+import { runThemeProposal } from "../src/lib/themes/designProposal.js";
+import { presentationDiagnostics } from "../src/lib/themes/widgetPresentation.js";
 import { fallbackTheme } from "../src/lib/themes/designSystem.js";
 import { componentTheme } from "../src/lib/themes/types.js";
 import { designSystemSchema, type CapturedDesign } from "../src/lib/themes/validation.js";

@@ -1,18 +1,19 @@
+import { designFailureSignature } from "../ai/designRepair.js";
 import type { AiGenerateInput, AiGenerateResult, AiProvider } from "../ai/providers/types.js";
 import { editTheme, ThemeProposalError, type ThemeEditScope } from "./designSystem.js";
-import type { ThemeDiagnostic } from "./presentationCss.js";
+import type { DesignDiagnostic } from "./widgetPresentationCss.js";
 import type { SiteThemeTokens, ThemeComponent } from "./types.js";
 
 export type ThemeProgress = "generating" | "validating" | "repairing" | "inspecting";
-export type ThemeInspection = { state: "passed" | "unavailable" } | { state: "failed"; issues: ThemeDiagnostic[] };
+export type ThemeInspection = { state: "passed" | "unavailable" } | { state: "failed"; issues: DesignDiagnostic[] };
 
 export class ThemeRunError extends Error {
-  constructor(readonly code: string, readonly status: number, message: string, readonly issues: ThemeDiagnostic[] = []) {
+  constructor(readonly code: string, readonly status: number, message: string, readonly issues: DesignDiagnostic[] = []) {
     super(message);
   }
 }
 
-function providerFailure(error: unknown) {
+function designProviderFailure(error: unknown) {
   const { code, message } = error instanceof Error ? error as Error & { code?: string } : { code: "", message: "" };
   const reason = code || message;
   if (/^(?:credit_balance_exhausted|insufficient_quota|.*(?:spend|usage)_limit_exceeded|billing_hard_limit_reached)$/.test(reason)) {
@@ -68,13 +69,13 @@ export async function runThemeProposal(input: {
       await input.record({ text: "", provider: provider.name, model: provider.model,
         usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } });
       signal.throwIfAborted();
-      throw providerFailure(error);
+      throw designProviderFailure(error);
     }
     await input.record(generated.result);
     usedTokens += generated.result.usage.totalTokens;
     signal.throwIfAborted();
     input.progress?.("validating", attempt);
-    let diagnostics: ThemeDiagnostic[];
+    let diagnostics: DesignDiagnostic[];
     let preserved: Repair["preserved"];
     try {
       const proposal = generated.proposal();
@@ -95,7 +96,7 @@ export async function runThemeProposal(input: {
       diagnostics = error.diagnostics;
       preserved = { ...repair?.preserved, ...error.preserved };
     }
-    const signature = diagnostics.map(issue => [issue.stage, issue.code, issue.widget, issue.path, issue.selector, issue.property, issue.value].join("|")).sort().join("\n");
+    const signature = designFailureSignature(diagnostics);
     if (attempt === maxCalls || previousSignature === signature) {
       const issue = diagnostics[0];
       const code = issue.stage === "preview" ? "preview_check_failed" : issue.stage === "scope" ? "theme_scope_mismatch"

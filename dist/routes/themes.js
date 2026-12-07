@@ -1,5 +1,6 @@
+import { inspectDesignCandidate, pendingInspections } from "../lib/ai/designInspection.js";
 import { PassThrough } from "node:stream";
-import { runThemeProposal, ThemeRunError } from "../lib/themes/themeProposal.js";
+import { runThemeProposal, ThemeRunError } from "../lib/themes/designProposal.js";
 import { and, desc, eq, gt, isNull } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import { z } from "zod";
@@ -36,7 +37,6 @@ function captureStatus(capture, now = new Date()) {
     };
 }
 export function registerThemeRoutes(app, db, provider = null) {
-    const pendingInspections = new Map();
     app.get("/orgs/:orgId/sites/:siteId/style-presets", { preHandler: [authenticate, requireOrgRole(db, "VIEWER")] }, async (request, reply) => {
         const { siteId } = request.params;
         const site = await siteInOrg(db, siteId, request.membership.orgId);
@@ -241,7 +241,7 @@ export function registerThemeRoutes(app, db, provider = null) {
         const parsed = z.object({
             revision: z.number().int().nonnegative(),
             reports: z.array(z.object({ widget: z.string().max(40), rendered: z.boolean(), inspected: z.boolean(),
-                horizontalOverflow: z.boolean(), hiddenControl: z.boolean() }).strict()).min(1).max(11),
+                horizontalOverflow: z.boolean(), hiddenControl: z.boolean() }).strict()).min(1).max(20),
         }).strict().safeParse(request.body);
         if (!parsed.success || parsed.data.revision !== expected.revision ||
             expected.widgets.size !== parsed.data.reports.length || new Set(parsed.data.reports.map(entry => entry.widget)).size !== expected.widgets.size ||
@@ -303,25 +303,7 @@ export function registerThemeRoutes(app, db, provider = null) {
                     canGenerate: () => themeAiUsageAvailable(db, orgId),
                     record: result => recordThemeAiUsage(db, account, result),
                     progress: (stage, attempt) => send({ type: "progress", stage, attempt }),
-                    inspect: streaming && inspectPreview ? candidate => new Promise(resolve => {
-                        if (abort.signal.aborted || pendingInspections.size >= 64) {
-                            resolve({ state: "unavailable" });
-                            return;
-                        }
-                        const id = crypto.randomUUID();
-                        const finish = (result) => {
-                            clearTimeout(timer);
-                            abort.signal.removeEventListener("abort", stop);
-                            pendingInspections.delete(id);
-                            resolve(result);
-                        };
-                        const stop = () => finish({ state: "unavailable" });
-                        const timer = setTimeout(stop, 5_000);
-                        abort.signal.addEventListener("abort", stop, { once: true });
-                        pendingInspections.set(id, { owner: `${orgId}:${siteId}:${account.userId}`, revision,
-                            widgets: new Set(candidate.editedWidgets), finish });
-                        send({ type: "candidate", id, revision, ...candidate });
-                    }) : undefined,
+                    inspect: streaming && inspectPreview ? candidate => inspectDesignCandidate(`${orgId}:${siteId}:${account.userId}`, revision, candidate.editedWidgets, abort.signal, id => send({ type: "candidate", id, revision, ...candidate })) : undefined,
                 });
                 const { editedWidgets, requirements, ...result } = proposal;
                 const body = { revision, ...result };

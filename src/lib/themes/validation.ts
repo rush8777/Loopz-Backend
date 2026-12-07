@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { presentationsSchema } from "./presentation.js";
+import { presentationsSchema } from "./widgetPresentation.js";
 import { THEME_COMPONENTS, THEME_CONTROLS } from "./types.js";
 
 const color = z.string().trim().min(1).max(40).regex(/^(#[0-9a-f]{3,8}|(?:rgb|hsl)a?\([0-9.,%\s-]+\)|[a-z]{1,20})$/i);

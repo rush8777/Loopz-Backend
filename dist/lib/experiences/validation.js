@@ -1,3 +1,4 @@
+import { widgetStyleSchema, widgetStyleDiagnostics } from "../themes/widgetPresentation.js";
 import { geoAgentConfig } from "../geoAgent/config.js";
 import { isPendingGuideCapture } from "./guideCaptureContract.js";
 import { surveyBranchErrors } from "./surveyLogic.js";
@@ -82,7 +83,17 @@ function builderProjectValueIsSafe(value) {
 }
 const builderShape = {
     version: z.literal(1),
-    projectData: z.record(z.string(), z.unknown()).refine(builderProjectValueIsSafe, "unsafe builder project data"),
+    projectData: z.record(z.string(), z.unknown()).refine(builderProjectValueIsSafe, "unsafe builder project data").superRefine((data, context) => {
+        if (data.widgetPresentation === undefined)
+            return;
+        const style = widgetStyleSchema.safeParse(data.widgetPresentation);
+        if (!style.success)
+            context.addIssue({ code: "custom", path: ["widgetPresentation"], message: "Invalid widget presentation." });
+        else
+            for (const issue of widgetStyleDiagnostics(style.data.css)) {
+                context.addIssue({ code: "custom", path: ["widgetPresentation", "css"], message: issue.message });
+            }
+    }),
     css: z.string().max(250_000).refine(builderCssIsSafe, "builder CSS must be safe and scoped under .movcues-widget"),
     canvas: z.object({ zoom: z.number().finite().min(25).max(200), panX: z.number().finite(), panY: z.number().finite() }).strict().optional(),
 };

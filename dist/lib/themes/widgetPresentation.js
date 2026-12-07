@@ -2,7 +2,7 @@ import { parseFragment } from "parse5";
 import { z } from "zod";
 import { validateSourceMarkup } from "../experiences/sourceMarkup.js";
 import { sourceEditingCssErrors } from "../experiences/sourceStyles.js";
-import { themeCssDiagnostics } from "./presentationCss.js";
+import { widgetCssDiagnostics } from "./widgetPresentationCss.js";
 import { THEME_COMPONENTS } from "./types.js";
 export const themeElementSelectors = {
     heading: '[data-movcues-content="heading"]',
@@ -39,7 +39,7 @@ const decorationTags = new Set(["div", "section", "header", "h1", "h2", "h3", "h
 export const presentationSchema = z.object({ version: z.literal(1), css: z.string().min(1).max(5000), html: z.string().min(1).max(2400).optional() }).strict();
 export const themeMarkupContract = { slots, htmlLimit: 2400, maxElements: 32, maxDepth: 7, cssOnly: native };
 export function presentationDiagnostics(component, presentation, newProposal = false) {
-    const issues = themeCssDiagnostics(presentation.css);
+    const issues = widgetCssDiagnostics(presentation.css);
     const add = (code, message, details = {}) => {
         if (issues.length < 20 && !issues.some(item => item.code === code && item.message === message)) {
             issues.push({ code, message, stage: "html", ...details });
@@ -121,4 +121,19 @@ export function defaultThemeLayoutKey(html, css) {
         }
     return key >>> 0;
 }
-//# sourceMappingURL=presentation.js.map
+export const widgetStyleSchema = presentationSchema.omit({ html: true });
+export function widgetStyleDiagnostics(css, ids) {
+    const issues = widgetCssDiagnostics(css);
+    if (issues.length || !ids)
+        return issues;
+    for (const match of css.matchAll(/\[data-movcues-(?:node|block)-id\s*=\s*["']?([\w-]+)["']?\s*\]/g)) {
+        if (!ids.has(match[1]))
+            issues.push({
+                code: "unknown_design_hook", stage: "scope", message: `Use an existing cell or block identifier instead of "${match[1]}".`,
+            });
+        if (issues.length === 12)
+            break;
+    }
+    return issues;
+}
+//# sourceMappingURL=widgetPresentation.js.map

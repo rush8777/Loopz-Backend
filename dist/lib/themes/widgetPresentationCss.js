@@ -3,7 +3,7 @@ import postcss from "postcss";
 const themePaint = /^(?:background(?:-color|-image|-position|-size|-repeat)?|color|border(?:-(?:top|bottom|left|right|color|width|style|radius))?|border-(?:top|bottom)-(?:left|right)-radius|box-shadow|text-shadow|outline(?:-color|-width|-style|-offset)?|accent-color|backdrop-filter)$/;
 const themeType = /^(?:font(?:-family|-size|-weight|-style)?|line-height|letter-spacing|text-(?:align|transform|decoration|wrap|underline-offset)|white-space|overflow-wrap)$/;
 const themeLayout = /^(?:display|box-sizing|gap|row-gap|column-gap|padding(?:-(?:inline|block|left|right|top|bottom))?|margin(?:-(?:inline|block|left|right|top|bottom))?|grid-template-(?:columns|rows|areas)|grid-(?:column|row|area|auto-columns|auto-rows)|(?:align|justify|place)-(?:items|content|self)|flex(?:-direction|-wrap|-grow|-shrink|-basis)?|min-(?:width|height)|max-width|width|aspect-ratio)$/;
-export const themeCssContract = {
+export const widgetCssContract = {
     properties: [themePaint.source, themeType.source, themeLayout.source, "position: relative", "height: 1–240px (decorative pseudo-elements only)", 'content: "" (decoration only)'],
     limits: { characters: 5000, declarations: 100, maxLayoutNumber: 960 },
     media: ["(min-width: Npx)", "(max-width: Npx)", "(prefers-reduced-motion: reduce)"],
@@ -11,14 +11,14 @@ export const themeCssContract = {
 const selectorPattern = /^\.movcues-widget(?=$|[\s.:[>])(?:[\w\s.:[\]="'>-]|::(?:before|after))*$/;
 const unsafeSelector = /:(?:host|has|not|is|where|slotted|part|visited)\b/i;
 const unsafeValue = /[\\<@!{};]|\b(?:inherit|initial|unset|revert(?:-layer)?)\b|(?:url|image(?:-set)?|src|attr|element|paint|expression)\s*\(/i;
-export function themeCssDiagnostics(input) {
+export function widgetCssDiagnostics(input) {
     const issues = [];
     const add = (code, message, node, details = {}) => {
         if (issues.length < 12)
             issues.push({ code, stage: "css", message, line: node?.source?.start?.line,
                 column: node?.source?.start?.column, ...details });
     };
-    if (input.length > themeCssContract.limits.characters) {
+    if (input.length > widgetCssContract.limits.characters) {
         add("css_too_long", "Shorten the stylesheet to 5,000 characters.");
         return issues;
     }
@@ -54,7 +54,7 @@ export function themeCssDiagnostics(input) {
         const value = node.value.trim();
         const selector = node.parent?.type === "rule" ? node.parent.selector : "";
         const details = { property: property.slice(0, 60), value: value.slice(0, 120), selector: selector.slice(0, 140) };
-        if (++count > themeCssContract.limits.declarations) {
+        if (++count > widgetCssContract.limits.declarations) {
             add("too_many_declarations", "Use at most 100 CSS declarations.", node);
             return;
         }
@@ -77,7 +77,7 @@ export function themeCssDiagnostics(input) {
             property === "font-size" && (value.match(/\d+(?:\.\d+)?px/g) ?? []).some(size => parseFloat(size) < 10) ||
             /^(?:font|line-height|flex)/.test(property) && /\b(?:0(?:[a-z%]+)?|reverse)\b/i.test(value) ||
             themeLayout.test(property) && (/(?:^|[^\w-])-\d|\b(?:calc|clamp|var)\s*\(|\d(?:vw|vh|dvh|svh|lvh)\b/i.test(value)
-                || (value.match(/\d+(?:\.\d+)?/g) ?? []).some(number => Number(number) > themeCssContract.limits.maxLayoutNumber))) {
+                || (value.match(/\d+(?:\.\d+)?/g) ?? []).some(number => Number(number) > widgetCssContract.limits.maxLayoutNumber))) {
             add("invalid_css_value", "Use bounded layout values and keep text and controls visible.", node, details);
         }
     });
@@ -85,4 +85,4 @@ export function themeCssDiagnostics(input) {
         add("empty_css", "Include at least one scoped CSS declaration.");
     return issues;
 }
-//# sourceMappingURL=presentationCss.js.map
+//# sourceMappingURL=widgetPresentationCss.js.map

@@ -1,8 +1,11 @@
+import { widgetCssContract } from "../themes/widgetPresentationCss.js";
+import { widgetStyleDiagnostics } from "../themes/widgetPresentation.js";
+import { widgetHooks } from "../themes/designSystem.js";
 import { z } from "zod";
-import { findBlock, findCell, onsiteDocumentFromBuilder, onsiteImageSourceIsSafe } from "../experiences/onsiteDocument.js";
+import { findBlock, findCell, listBlocks, onsiteDocumentFromBuilder, onsiteImageSourceIsSafe } from "../experiences/onsiteDocument.js";
 import { isSourceAuthored } from "../experiences/sourceMarkup.js";
 import { isChecklistDefinition, isGuideDefinition } from "../experiences/types.js";
-import { editorAiRequestSchema } from "./editor.js";
+import { EditorProposalValidationError, editorAiRequestSchema } from "./editor.js";
 const stepId = z.string().min(1).max(64);
 export const flowAiRequestSchema = editorAiRequestSchema.safeExtend({
     scope: z.discriminatedUnion("kind", [
@@ -49,7 +52,18 @@ export function getFlowAiScope(definition, input) {
     const currentDocument = "document" in context ? { document: current } : { currentDocument: current };
     const validationInput = { ...input, context: { ...context, ...currentDocument } };
     const { layer: _layer, ...widgetBehavior } = "content" in definition ? definition.behavior : {};
+    const component = checklist ? "checklist" : guide ? "guide" : survey ? "survey" : input.context.experience.widgetType;
     const modelContext = {
+        designContract: {
+            css: widgetCssContract,
+            hooks: component && component in widgetHooks ? widgetHooks[component] : undefined,
+            cellSelector: '.movcues-widget [data-movcues-node-id="EXISTING_CELL_ID"]',
+            blockSelector: '.movcues-widget [data-movcues-block-id="EXISTING_BLOCK_ID"]',
+            example: ".movcues-widget{background:linear-gradient(145deg,#edf4ff,#eee7ff);box-shadow:0 14px 36px #26205c22}",
+        },
+        currentPresentations: [...documents.keys()].map(id => ({
+            stepId: id, css: builders.get(id)?.projectData.widgetPresentation?.css,
+        })),
         ...context,
         ...modelDocument(currentDocument),
         flowScope: scope.kind,
@@ -64,7 +78,26 @@ export function getFlowAiScope(definition, input) {
         allowed,
         modelContext,
         validationInput,
+        targetIds: [...documents.keys()],
         validate(proposal) {
+            const targets = new Set();
+            for (const presentation of proposal.presentations ?? []) {
+                const document = documents.get(presentation.stepId);
+                if (!document || targets.has(presentation.stepId)) {
+                    throw new EditorProposalValidationError("design_scope", ["Provide at most one presentation for each widget or step in the editing scope."]);
+                }
+                targets.add(presentation.stepId);
+                const ids = new Set(listBlocks(document.root).map(block => block.id));
+                const stack = [document.root];
+                while (stack.length) {
+                    const cell = stack.pop();
+                    ids.add(cell.id);
+                    stack.push(...(cell.children ?? []));
+                }
+                const issues = widgetStyleDiagnostics(presentation.css, ids);
+                if (issues.length)
+                    throw new EditorProposalValidationError("widget_presentation", issues.map(issue => [presentation.stepId, issue.code, issue.selector, issue.property, issue.message].filter(Boolean).join(" · ")));
+            }
             for (const operation of proposal.operations) {
                 if (!allowed.includes(operation.type))
                     throw new Error("Use the canvas design operations. Preserve existing actions, branching and targeting.");

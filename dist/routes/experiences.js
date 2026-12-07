@@ -1,5 +1,5 @@
 import { handleEditorAiChat } from "./editor-ai-chat.js";
-import { defaultThemeLayoutKey } from "../lib/themes/presentation.js";
+import { defaultThemeLayoutKey } from "../lib/themes/widgetPresentation.js";
 import { generateSurveyProposal } from "../lib/experiences/structuredSurveyAi.js";
 import { deliveryConfig, geoAgentConfig } from "../lib/geoAgent/config.js";
 import { skillRegistration } from "../lib/skills/contracts.js";
@@ -24,7 +24,7 @@ import { getExperienceAnalytics, listExperienceAnalytics, listSurveyResponses } 
 import { runEntitlementTransaction } from "../db/transaction.js";
 import { assertSubscriptionActive, createEntitlementService } from "../lib/entitlements/service.js";
 import { sendEntitlementError } from "../lib/entitlements/http.js";
-import { applyOnsiteDocument, createBlock, createOnsiteChecklistDocument, createOnsiteDocument, duplicateDocument, emptyCell, inheritThemeDefaults, onsiteDocumentFromBuilder } from "../lib/experiences/onsiteDocument.js";
+import { applyOnsiteDocument, createBlock, createOnsiteChecklistDocument, createOnsiteDocument, duplicateDocument, emptyCell, inheritThemeDefaults, onsiteDocumentFromBuilder, remapWidgetStyle } from "../lib/experiences/onsiteDocument.js";
 import { glacierWelcomeArt } from "../lib/experiences/glacierWelcomeArt.js";
 import { isSourceAuthored } from "../lib/experiences/sourceMarkup.js";
 import { onsiteId } from "../lib/experiences/onsiteDocument.js";
@@ -178,7 +178,13 @@ function applyFlowSettings(definition, flow) {
             const document = seed.builder && onsiteDocumentFromBuilder(builder);
             if (document && !isSourceAuthored(builder)) {
                 const copy = { ...builder };
-                const { content } = applyOnsiteDocument(copy, duplicateDocument(document), pattern);
+                const duplicate = duplicateDocument(document);
+                const presentation = copy.projectData.widgetPresentation;
+                if (presentation)
+                    copy.projectData = { ...copy.projectData, widgetPresentation: {
+                            version: 1, css: remapWidgetStyle(presentation.css, document, duplicate),
+                        } };
+                const { content } = applyOnsiteDocument(copy, duplicate, pattern);
                 return { ...seed, pattern, content, builder: copy };
             }
             return { ...seed, pattern, builder };

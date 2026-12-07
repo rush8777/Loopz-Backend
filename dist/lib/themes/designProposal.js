@@ -1,3 +1,4 @@
+import { designFailureSignature } from "../ai/designRepair.js";
 import { editTheme, ThemeProposalError } from "./designSystem.js";
 export class ThemeRunError extends Error {
     code;
@@ -10,7 +11,7 @@ export class ThemeRunError extends Error {
         this.issues = issues;
     }
 }
-function providerFailure(error) {
+function designProviderFailure(error) {
     const { code, message } = error instanceof Error ? error : { code: "", message: "" };
     const reason = code || message;
     if (/^(?:credit_balance_exhausted|insufficient_quota|.*(?:spend|usage)_limit_exceeded|billing_hard_limit_reached)$/.test(reason)) {
@@ -52,7 +53,7 @@ export async function runThemeProposal(input) {
             await input.record({ text: "", provider: provider.name, model: provider.model,
                 usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } });
             signal.throwIfAborted();
-            throw providerFailure(error);
+            throw designProviderFailure(error);
         }
         await input.record(generated.result);
         usedTokens += generated.result.usage.totalTokens;
@@ -82,7 +83,7 @@ export async function runThemeProposal(input) {
             diagnostics = error.diagnostics;
             preserved = { ...repair?.preserved, ...error.preserved };
         }
-        const signature = diagnostics.map(issue => [issue.stage, issue.code, issue.widget, issue.path, issue.selector, issue.property, issue.value].join("|")).sort().join("\n");
+        const signature = designFailureSignature(diagnostics);
         if (attempt === maxCalls || previousSignature === signature) {
             const issue = diagnostics[0];
             const code = issue.stage === "preview" ? "preview_check_failed" : issue.stage === "scope" ? "theme_scope_mismatch"
@@ -95,4 +96,4 @@ export async function runThemeProposal(input) {
     }
     throw new Error("Theme proposal ended outside its attempt budget.");
 }
-//# sourceMappingURL=themeProposal.js.map
+//# sourceMappingURL=designProposal.js.map

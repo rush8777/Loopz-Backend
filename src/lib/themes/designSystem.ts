@@ -1,7 +1,8 @@
-import { themeCssContract, type ThemeDiagnostic } from "./presentationCss.js";
+import { designRequirementEvidence } from "../ai/designRepair.js";
+import { widgetCssContract, type DesignDiagnostic } from "./widgetPresentationCss.js";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { presentationSchema, presentationDiagnostics, themeElementSchema, themeElementIsAvailable, themeElementSelectors, themeMarkupContract } from "./presentation.js";
+import { presentationSchema, presentationDiagnostics, themeElementSchema, themeElementIsAvailable, themeElementSelectors, themeMarkupContract } from "./widgetPresentation.js";
 import type { AiGenerateInput } from "../ai/providers/types.js";
 import type { AiProvider } from "../ai/providers/index.js";
 import { presetTokens } from "./presets.js";
@@ -227,7 +228,7 @@ function applyFoundation(tokens: SiteThemeTokens, patch: z.infer<typeof foundati
     radii: { ...tokens.radii, ...radii }, shadows: { ...tokens.shadows, ...shadows } };
 }
 
-const widgetHooks: Record<ThemeComponent, string> = {
+export const widgetHooks: Record<ThemeComponent, string> = {
   modal: "heading, body, image, primary and secondary slots; or style the existing [data-movcues-content] and [data-movcues-action-id] elements",
   anchored_card: "same slots as modal", slideout: "same slots as modal", banner: "same slots as modal",
   toast: "same slots as modal", cursor_follow: "same slots as modal", hotspot: "same slots as modal in the expanded card",
@@ -238,14 +239,14 @@ const widgetHooks: Record<ThemeComponent, string> = {
 };
 
 export class ThemeProposalError extends Error {
-  constructor(readonly diagnostics: ThemeDiagnostic[], readonly preserved: z.infer<typeof widgetEdits> = {}) {
+  constructor(readonly diagnostics: DesignDiagnostic[], readonly preserved: z.infer<typeof widgetEdits> = {}) {
     super(diagnostics[0]?.message ?? "The design could not be validated.");
   }
 }
 
-type ThemeRepair = { candidate: string; diagnostics: ThemeDiagnostic[]; preserved?: z.infer<typeof widgetEdits> };
+type ThemeRepair = { candidate: string; diagnostics: DesignDiagnostic[]; preserved?: z.infer<typeof widgetEdits> };
 
-function invalid(stage: ThemeDiagnostic["stage"], code: string, message: string, details?: Partial<ThemeDiagnostic>): never {
+function invalid(stage: DesignDiagnostic["stage"], code: string, message: string, details?: Partial<DesignDiagnostic>): never {
   throw new ThemeProposalError([{ stage, code, message, ...details }]);
 }
 
@@ -260,26 +261,8 @@ function checkRequirements(request: string, tokens: SiteThemeTokens, edited: Sit
       .map(([key, value]) => [key, typeof value === "object" && value !== null && typeof before[key] === "object" && before[key] !== null
         ? changed(before[key] as Record<string, unknown>, value as Record<string, unknown>) : value])) as Record<string, unknown>;
   const delta = changed(previous, next);
-  const evidence = JSON.stringify(delta).toLowerCase();
-  const requirements: string[] = [];
-  const misses: ThemeDiagnostic[] = [];
-  // Check unambiguous source evidence. Requests with negation or alternatives need human review.
-  if (!/\b(?:or|avoid|without|remove|instead of|keep|except|no|never|less)\b/i.test(request)) {
-    const colors = [...new Set(request.match(/#[\da-f]{6}\b/gi) ?? [])].slice(0, 4);
-    for (const color of colors) {
-      if (evidence.includes(color.toLowerCase())) requirements.push(`Requested color ${color} appears in the change.`);
-      else misses.push({ stage: "requirements", code: "missing_color", message: `Use the explicitly requested color ${color} in the affected design.` });
-    }
-    if (/\b(?:a|with|using|add|use)\s+(?:(?:purple|blue|linear|radial|subtle|soft)\s+)*gradient\b/i.test(request)) {
-      if (/-gradient\(/.test(evidence)) requirements.push("Gradient declaration found in the change.");
-      else misses.push({ stage: "requirements", code: "missing_gradient", message: "Add a scoped gradient to satisfy the explicit gradient request." });
-    }
-    if (/\b(?:split layout|two-column layout)\b/i.test(request)) {
-      if (/grid-template-columns\s*:/.test(evidence) || /flex-direction\s*:\s*row/.test(evidence)) requirements.push("Column or row layout declaration found in the change.");
-      else misses.push({ stage: "requirements", code: "missing_split_layout", message: "Use a scoped grid with multiple columns or a flex row for the explicitly requested split layout." });
-    }
-  }
-  if (misses.length) throw new ThemeProposalError(misses);
+  const { requirements, diagnostics } = designRequirementEvidence(request, JSON.stringify(delta));
+  if (diagnostics.length) throw new ThemeProposalError(diagnostics);
   return requirements;
 }
 
@@ -305,7 +288,7 @@ Use replace_markup with version 1 and scoped CSS, optionally adding HTML only fo
     prompt: JSON.stringify({ schema: z.toJSONSchema(applicableSchema, { reused: "ref" }), scope, request, history,
       elementSelector: elementScope ? themeElementSelectors[elementScope.element] : undefined,
       currentDesign: { ...foundation, components: select(components), presentations: select(presentations) }, hooks: select(widgetHooks),
-      contract: { css: themeCssContract, markup: themeMarkupContract,
+      contract: { css: widgetCssContract, markup: themeMarkupContract,
         htmlExample: htmlWidget ? sampleHtml(htmlWidget) : undefined,
         cssExample: ".movcues-widget{display:grid;gap:16px;background:linear-gradient(145deg,var(--movcues-bg),var(--movcues-surface))}",
         nativeExamples: select({ survey: ".movcues-widget .movcues-survey-option.is-selected{background:#ede9fe}", checklist: ".movcues-widget .movcues-checklist__item{border-radius:12px}", guide: ".movcues-widget [data-movcues-content=heading]{font-weight:700}", geo_agent: ".movcues-widget .messages{background:var(--movcues-surface)}" }) },
@@ -328,7 +311,7 @@ Use replace_markup with version 1 and scoped CSS, optionally adding HTML only fo
     if (patch.scope === "none") return { tokens, explanation: patch.explanation, scope, requirements: [], editedWidgets: [], widgetChanges: {}, noChange: true as const };
     const mismatch = (widget?: ThemeComponent) => invalid("scope", "scope_mismatch", "Return changes only for the selected scope.", { widget });
     let edited: SiteThemeTokens = { ...tokens, version: 2 };
-    const issues: ThemeDiagnostic[] = [];
+    const issues: DesignDiagnostic[] = [];
     const validWidgets: z.infer<typeof widgetEdits> = {};
     function applyWidgets(widgets: z.infer<typeof widgetEdits>) {
       for (const id of THEME_COMPONENTS) {

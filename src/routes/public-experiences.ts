@@ -479,7 +479,7 @@ export function registerPublicExperienceRoutes(app: FastifyInstance, db: Db, pro
     ]);
     if (experience?.builderMode !== "onsite" || experience.kind !== "widget" || template?.layout.kind !== "widget" || template.layout.widgetType !== experience.widgetType)
       return reply.code(404).send({ error: "template_not_found" });
-    return reply.send({ template: { id: template.id, version: 1, document: template.layout.document } });
+    return reply.send({ template: { id: template.id, version: 1, document: template.layout.document, widgetPresentation: template.layout.widgetPresentation } });
   });
 
   app.post("/public/experience-editor/:sessionId/style-presets", async (request, reply) => {

@@ -518,3 +518,19 @@ function asRecord(value: unknown): Record<string, unknown> { return value && typ
 function escapeText(value: string): string { return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
 function escapeAttribute(value: string): string { return escapeText(value).replace(/"/g, "&quot;"); }
 function round(value: number): string { return String(Math.round(value * 100) / 100); }
+
+export function remapWidgetStyle(css: string | undefined, original: OnsiteDocument, copy: OnsiteDocument): string | undefined {
+  if (!css) return;
+  const ids = new Map<string, string>();
+  function pair(from: OnsiteCell, to: OnsiteCell): void {
+    ids.set(from.id, to.id);
+    if (from.block && to.block) ids.set(from.block.id, to.block.id);
+    from.children?.forEach((child, index) => {
+      const next = to.children?.[index];
+      if (next) pair(child, next);
+    });
+  }
+  pair(original.root, copy.root);
+  return css.replace(/(\[data-movcues-(?:node|block)-id\s*=\s*)(["']?)([\w-]+)\2(?=\s*\])/g,
+    (originalSelector, prefix, quote, id) => ids.has(id) ? prefix + quote + ids.get(id) + quote : originalSelector);
+}

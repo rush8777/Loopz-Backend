@@ -2,7 +2,7 @@ import { parseFragment, type DefaultTreeAdapterMap } from "parse5";
 import { z } from "zod";
 import { validateSourceMarkup } from "../experiences/sourceMarkup.js";
 import { sourceEditingCssErrors } from "../experiences/sourceStyles.js";
-import { themeCssDiagnostics, type ThemeDiagnostic } from "./presentationCss.js";
+import { widgetCssDiagnostics, type DesignDiagnostic } from "./widgetPresentationCss.js";
 import { THEME_COMPONENTS, type ThemeComponent, type ThemePresentation } from "./types.js";
 
 export const themeElementSelectors = {
@@ -42,9 +42,9 @@ export const presentationSchema = z.object({ version: z.literal(1), css: z.strin
 
 export const themeMarkupContract = { slots, htmlLimit: 2400, maxElements: 32, maxDepth: 7, cssOnly: native };
 
-export function presentationDiagnostics(component: ThemeComponent, presentation: ThemePresentation, newProposal = false): ThemeDiagnostic[] {
-  const issues: ThemeDiagnostic[] = themeCssDiagnostics(presentation.css);
-  const add = (code: string, message: string, details: Partial<ThemeDiagnostic> = {}) => {
+export function presentationDiagnostics(component: ThemeComponent, presentation: ThemePresentation, newProposal = false): DesignDiagnostic[] {
+  const issues: DesignDiagnostic[] = widgetCssDiagnostics(presentation.css);
+  const add = (code: string, message: string, details: Partial<DesignDiagnostic> = {}) => {
     if (issues.length < 20 && !issues.some(item => item.code === code && item.message === message)) {
       issues.push({ code, message, stage: "html", ...details });
     }
@@ -113,4 +113,18 @@ export function defaultThemeLayoutKey(html: string, css: string): number {
     key = Math.imul(key ^ value.charCodeAt(index), 16777619);
   }
   return key >>> 0;
+}
+
+export const widgetStyleSchema = presentationSchema.omit({ html: true });
+
+export function widgetStyleDiagnostics(css: string, ids?: ReadonlySet<string>): DesignDiagnostic[] {
+  const issues = widgetCssDiagnostics(css);
+  if (issues.length || !ids) return issues;
+  for (const match of css.matchAll(/\[data-movcues-(?:node|block)-id\s*=\s*["']?([\w-]+)["']?\s*\]/g)) {
+    if (!ids.has(match[1])) issues.push({
+      code: "unknown_design_hook", stage: "scope", message: `Use an existing cell or block identifier instead of "${match[1]}".`,
+    });
+    if (issues.length === 12) break;
+  }
+  return issues;
 }

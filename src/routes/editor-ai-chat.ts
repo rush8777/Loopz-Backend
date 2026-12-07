@@ -1,10 +1,11 @@
+import { inspectDesignCandidate } from "../lib/ai/designInspection.js";
 import { PassThrough } from "node:stream";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { and, desc, eq, gte } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { aiConversations, aiMessages, aiProviderUsage, aiToolExecutions, experiences, experienceVersions, segments, sites } from "../db/schema.js";
 import { env } from "../config.js";
-import { EditorAiTurnError, editorAiRequestSchema, runEditorAiTurn, validateEditorContextAgainstDraft, validateEditorProposalAgainstDraft } from "../lib/ai/editor.js";
+import { EditorAiTurnError, EditorProposalValidationError, editorAiRequestSchema, runEditorAiTurn, validateEditorContextAgainstDraft, validateEditorProposalAgainstDraft } from "../lib/ai/editor.js";
 import { flowAiRequestSchema, getFlowAiScope } from "../lib/ai/flowEditor.js";
 import { EDITOR_AI_STREAM_MEDIA_TYPE, editorAiStreamFrame, type EditorAiStreamEvent, type EditorAiStreamEventInput } from "../lib/ai/editorProgress.js";
 import type { AiProvider } from "../lib/ai/providers/types.js";
@@ -92,8 +93,26 @@ export async function handleEditorAiChat(
       deadlineMs: env.EDITOR_AI_DEADLINE_MS,
       theme: "visualTheme" in definition && definition.visualTheme ? definition.design?.theme : undefined,
       onProgress: progress => writeEvent({ type: "progress", ...progress }),
+      inspect: flow && wantsStream ? async (proposal, signal) => {
+        const affected = new Set([
+          ...proposal.operations.map(operation => "stepId" in operation ? operation.stepId : undefined),
+          ...(proposal.presentations ?? []).map(presentation => presentation.stepId),
+        ]);
+        const targets = flow.targetIds.flatMap((stepId, index) => affected.has(stepId) ? [{ key: `target-${index}`, stepId }] : []);
+        const report = await inspectDesignCandidate(
+          `${site.orgId}:${site.id}:${userId}`, draft.revision, targets.map(target => target.key), signal,
+          id => writeEvent({ type: "candidate", id, revision: draft.revision, proposal, targets }),
+        );
+        if (report.state === "failed") {
+          throw new EditorProposalValidationError("sdk_preview", report.issues.map(issue => {
+            const target = targets.find(target => target.key === issue.widget);
+            return `${target?.stepId ?? "Widget"} · ${issue.code} · ${issue.message}`;
+          }));
+        }
+        return report.state;
+      } : undefined,
     });
-    const finalResult = { conversationId: conversation.id, revision: draft.revision, markdown: result.markdown, proposal: result.proposal };
+    const finalResult = { conversationId: conversation.id, revision: draft.revision, markdown: result.markdown, proposal: result.proposal, ...(flow && result.proposal ? { verification: result.verification } : {}) };
     const completedAt = new Date();
     await Promise.all([
       db.insert(aiMessages).values({ conversationId: conversation.id, role: "assistant", content: result.markdown, proposal: result.proposal, createdAt: completedAt }),
@@ -124,7 +143,7 @@ export async function handleEditorAiChat(
     await Promise.all(writes);
     const errorCode = abort.signal.aborted ? "ai_request_cancelled" : error instanceof EditorAiTurnError && error.code === "deadline_exceeded" ? "ai_deadline_exceeded" : "ai_generation_failed";
     const message = abort.signal.aborted ? "The AI request was canceled."
-      : error instanceof EditorAiTurnError && error.code === "output_invalid" ? "The generated proposal did not pass the editor checks after one focused repair. Your message was preserved; try a more focused request."
+      : error instanceof EditorAiTurnError && error.code === "output_invalid" ? "The generated proposal did not pass the editor checks after the available repairs. Your message was preserved. Try a more focused request."
       : error instanceof EditorAiTurnError && error.code === "candidate_too_large" ? failure
       : `${failure}. Your message was preserved; please retry.`;
     if (wantsStream) { writeEvent({ type: "error", error: errorCode, conversationId: conversation.id, message }); return reply; }

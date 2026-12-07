@@ -5,7 +5,7 @@ import { agentSkills, experiences, experienceVersions, guideCaptureCheckpoints, 
 import { isChecklistDefinition } from "./types.js";
 import { onsiteProjectionIsConsistent } from "./builderContentContract.js";
 import { rawOnsiteDocument, validateCompiledOnsiteBuilder } from "./onsiteDocument.js";
-import { defaultThemeLayoutKey } from "../themes/presentation.js";
+import { defaultThemeLayoutKey, widgetStyleSchema } from "../themes/widgetPresentation.js";
 import { definitionSchemaFor, widgetDefinitionSchema } from "./validation.js";
 import { widgetSizeIsValid } from "./widgetSizing.js";
 import { assertSubscriptionActive, createEntitlementService } from "../entitlements/service.js";
@@ -123,7 +123,9 @@ async function setGuidanceCursor(db, siteId, definition, previous) {
         const defaultStyle = defaultThemeLayoutKey("", builder.css);
         const compatible = builder.projectData.defaultThemeStyle === defaultStyle ||
             builder.projectData.defaultThemeLayout === defaultThemeLayoutKey(builder.html, builder.css);
+        const presentation = widgetStyleSchema.safeParse(builder.projectData.widgetPresentation);
         snapshot.builder = { version: 1, html: serialize(fragment), css: builder.css, projectData: {
+                ...(presentation.success && { widgetPresentation: presentation.data }),
                 ...(sourceSurface && { movcues: { authoringSurface: "source" } }),
                 ...(compatible && { defaultThemeStyle: defaultStyle }),
             } };

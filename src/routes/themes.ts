@@ -1,6 +1,7 @@
+import { inspectDesignCandidate, pendingInspections } from "../lib/ai/designInspection.js";
 import { PassThrough } from "node:stream";
-import { runThemeProposal, ThemeRunError, type ThemeInspection } from "../lib/themes/themeProposal.js";
-import type { ThemeDiagnostic } from "../lib/themes/presentationCss.js";
+import { runThemeProposal, ThemeRunError } from "../lib/themes/designProposal.js";
+import type { DesignDiagnostic } from "../lib/themes/widgetPresentationCss.js";
 import type { FastifyInstance } from "fastify";
 import { and, desc, eq, gt, isNull } from "drizzle-orm";
 import { nanoid } from "nanoid";
@@ -40,9 +41,6 @@ function captureStatus(capture: typeof themeCaptureRequests.$inferSelect, now = 
 }
 
 export function registerThemeRoutes(app: FastifyInstance, db: Db, provider: AiProvider | null = null) {
-  const pendingInspections = new Map<string, {
-    owner: string; revision: number; widgets: ReadonlySet<string>; finish: (result: ThemeInspection) => void;
-  }>();
   app.get("/orgs/:orgId/sites/:siteId/style-presets", { preHandler: [authenticate, requireOrgRole(db, "VIEWER")] }, async (request, reply) => {
     const { siteId } = request.params as { siteId: string };
     const site = await siteInOrg(db, siteId, request.membership!.orgId);
@@ -220,12 +218,12 @@ export function registerThemeRoutes(app: FastifyInstance, db: Db, provider: AiPr
     const parsed = z.object({
       revision: z.number().int().nonnegative(),
       reports: z.array(z.object({ widget: z.string().max(40), rendered: z.boolean(), inspected: z.boolean(),
-        horizontalOverflow: z.boolean(), hiddenControl: z.boolean() }).strict()).min(1).max(11),
+        horizontalOverflow: z.boolean(), hiddenControl: z.boolean() }).strict()).min(1).max(20),
     }).strict().safeParse(request.body);
     if (!parsed.success || parsed.data.revision !== expected.revision ||
       expected.widgets.size !== parsed.data.reports.length || new Set(parsed.data.reports.map(entry => entry.widget)).size !== expected.widgets.size ||
       parsed.data.reports.some(entry => !expected.widgets.has(entry.widget))) return reply.code(400).send({ error: "invalid_inspection" });
-    const issues: ThemeDiagnostic[] = [];
+    const issues: DesignDiagnostic[] = [];
     for (const report of parsed.data.reports) {
       if (!report.rendered && report.inspected) issues.push({ widget: report.widget, stage: "preview",
         code: "preview_render_failed", message: "The SDK could not mount this widget. Simplify the affected layout and preserve its runtime-owned controls." });
@@ -274,22 +272,10 @@ export function registerThemeRoutes(app: FastifyInstance, db: Db, provider: AiPr
           canGenerate: () => themeAiUsageAvailable(db, orgId),
           record: result => recordThemeAiUsage(db, account, result),
           progress: (stage, attempt) => send({ type: "progress", stage, attempt }),
-          inspect: streaming && inspectPreview ? candidate => new Promise<ThemeInspection>(resolve => {
-            if (abort.signal.aborted || pendingInspections.size >= 64) { resolve({ state: "unavailable" }); return; }
-            const id = crypto.randomUUID();
-            const finish = (result: ThemeInspection) => {
-              clearTimeout(timer);
-              abort.signal.removeEventListener("abort", stop);
-              pendingInspections.delete(id);
-              resolve(result);
-            };
-            const stop = () => finish({ state: "unavailable" });
-            const timer = setTimeout(stop, 5_000);
-            abort.signal.addEventListener("abort", stop, { once: true });
-            pendingInspections.set(id, { owner: `${orgId}:${siteId}:${account.userId}`, revision,
-              widgets: new Set(candidate.editedWidgets), finish });
-            send({ type: "candidate", id, revision, ...candidate });
-          }) : undefined,
+          inspect: streaming && inspectPreview ? candidate => inspectDesignCandidate(
+            `${orgId}:${siteId}:${account.userId}`, revision, candidate.editedWidgets, abort.signal,
+            id => send({ type: "candidate", id, revision, ...candidate }),
+          ) : undefined,
         });
         const { editedWidgets, requirements, ...result } = proposal;
         const body = { revision, ...result };

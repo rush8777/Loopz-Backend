@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { EditorAiTurnError, editorAiRequestSchema, runEditorAiTurn, validateEditorProposalAgainstDraft } from "../src/lib/ai/editor.js";
+import { EditorAiTurnError, EditorProposalValidationError, editorAiRequestSchema, runEditorAiTurn, validateEditorProposalAgainstDraft } from "../src/lib/ai/editor.js";
 import type { AiProvider } from "../src/lib/ai/providers/types.js";
 import type { ExperienceDefinition } from "../src/lib/experiences/types.js";
 import { validateSourceMarkup } from "../src/lib/experiences/sourceMarkup.js";
@@ -29,6 +29,37 @@ it("keeps themed generation structured and still allows explicitly requested CSS
   expect(result.generation.logicalAttempts).toBe(2);
   const advanced = await runEditorAiTurn(provider, { ...contentRequest, prompt: "Add custom CSS" }, [], undefined, undefined, options);
   expect(advanced.proposal?.operations).toEqual([markup]);
+});
+
+it("repairs two distinct scoped design failures and accounts for every generation", async () => {
+  const prompts: string[] = [];
+  const css = ".movcues-widget{background:linear-gradient(#e5f1ff,#eadcff)}";
+  const provider: AiProvider = {
+    name: "mock", model: "mock",
+    async generate(input) {
+      prompts.push(input.prompt);
+      expect(input.maxHttpAttempts).toBe(1);
+      const text = prompts.length === 1 ? "{" : JSON.stringify({
+        markdown: "Review the new design.", proposal: { summary: "Redesigned modal", operations: [], presentations: [{ css }] },
+      });
+      return { text, provider: "mock", model: "mock", usage: { promptTokens: 3, completionTokens: 2, totalTokens: 5 } };
+    },
+  };
+  const request = editorAiRequestSchema.parse({ prompt: "Add a gradient", revision: 1, context });
+  let inspections = 0;
+  const result = await runEditorAiTurn(provider, request, [], undefined, undefined, {
+    flow: { allowed: ["update_text"], modelContext: context },
+    async inspect() {
+      if (++inspections === 1) throw new EditorProposalValidationError("sdk_preview", ["Mobile preview overflows"]);
+      return "passed";
+    },
+  });
+  expect(prompts).toHaveLength(3);
+  expect(prompts[1]).toContain('"rejectedAttempt":1');
+  expect(prompts[2]).toContain('"rejectedAttempt":2');
+  expect(prompts[2]).toContain("Mobile preview overflows");
+  expect(result.proposal?.presentations).toEqual([{ css }]);
+  expect(result).toMatchObject({ verification: "passed", generation: { logicalAttempts: 3, httpAttempts: 3, usage: { totalTokens: 15 } } });
 });
 
 describe("editor AI contract", () => {

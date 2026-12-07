@@ -1,4 +1,5 @@
-import { applyOnsiteDocument, duplicateDocument, listBlocks, onsiteDocumentFromBuilder, onsiteId } from "./onsiteDocument.js";
+import { applyOnsiteDocument, duplicateDocument, listBlocks, onsiteDocumentFromBuilder, onsiteId, remapWidgetStyle } from "./onsiteDocument.js";
+import { widgetStyleSchema } from "../themes/widgetPresentation.js";
 import { isSourceAuthored } from "./sourceMarkup.js";
 function cleanDocument(builder, guide = false, retainCopy = false) {
     const original = onsiteDocumentFromBuilder(builder);
@@ -24,7 +25,9 @@ function cleanDocument(builder, guide = false, retainCopy = false) {
         if (!retainCopy && block.type === "checklist_text")
             delete block.text;
     }
-    return document;
+    const presentation = widgetStyleSchema.safeParse(builder?.projectData.widgetPresentation);
+    const css = remapWidgetStyle(presentation.data?.css, original, document);
+    return { document, ...(css ? { widgetPresentation: { version: 1, css } } : {}) };
 }
 function remapQuestions(document, questions, retainCopy = false) {
     const ids = new Map();
@@ -79,19 +82,19 @@ export function captureExperienceLayout(definition, widgetType, { retainCopy = f
             const step = definition.steps.find(step => step.id === stepId);
             if (!step)
                 throw new Error("The selected guide step no longer exists.");
-            return { kind: "widget", widgetType: step.pattern ?? "anchored_card", document: cleanDocument(step.builder, false, retainCopy),
+            return { kind: "widget", widgetType: step.pattern ?? "anchored_card", ...cleanDocument(step.builder, false, retainCopy),
                 ...(visual && { visual: { ...visual, size: step.size } }) };
         }
         return { ...design, kind: "guide", steps: definition.steps.map(step => ({
-                pattern: step.pattern ?? "anchored_card", document: cleanDocument(step.builder, true, retainCopy),
+                pattern: step.pattern ?? "anchored_card", ...cleanDocument(step.builder, true, retainCopy),
                 ...(retainCopy && step.label ? { label: step.label } : {}),
             })) };
     }
     if ("items" in definition) {
         if (stepId)
             throw new Error("Checklists do not have steps.");
-        const document = cleanDocument(definition.builder, false, retainCopy);
-        return { ...design, kind: "checklist", document, items: remapItems(document, definition.items.map(item => item.id)),
+        const contents = cleanDocument(definition.builder, false, retainCopy);
+        return { ...design, ...contents, kind: "checklist", items: remapItems(contents.document, definition.items.map(item => item.id)),
             ...(retainCopy && { copy: { title: definition.title, description: definition.description, completionMessage: structuredClone(definition.completionMessage),
                     items: definition.items.map(({ title, description }) => ({ title, description })) } }) };
     }
@@ -104,20 +107,24 @@ export function captureExperienceLayout(definition, widgetType, { retainCopy = f
                 ...(retainCopy && { copy: steps.map(step => structuredClone(step.content)) }) };
         }
         return { ...design, kind: "survey", steps: steps.map(step => {
-                const document = cleanDocument(step.builder, false, retainCopy);
-                return { document, questions: remapQuestions(document, step.questions, retainCopy) };
+                const contents = cleanDocument(step.builder, false, retainCopy);
+                return { ...contents, questions: remapQuestions(contents.document, step.questions, retainCopy) };
             }) };
     }
     if (stepId || !widgetType)
         throw new Error("The experience format is missing.");
-    return { ...design, kind: "widget", widgetType, document: cleanDocument(definition.builder, false, retainCopy) };
+    return { ...design, kind: "widget", widgetType, ...cleanDocument(definition.builder, false, retainCopy) };
 }
-const emptyBuilder = () => ({ version: 1, projectData: {}, html: "", css: "" });
+function templateBuilder(layout, copy) {
+    const css = remapWidgetStyle(layout.widgetPresentation?.css, layout.document, copy);
+    return { version: 1, projectData: css ? { widgetPresentation: { version: 1, css } } : {}, html: "", css: "" };
+}
 export function applyExperienceLayout(definition, layout) {
     if (layout.kind === "guide" && "steps" in definition) {
-        definition.steps = layout.steps.map(({ pattern, document, label }, index, steps) => {
-            const builder = emptyBuilder();
+        definition.steps = layout.steps.map((step, index, steps) => {
+            const { pattern, document, label } = step;
             const copy = duplicateDocument(document);
+            const builder = templateBuilder(step, copy);
             if (index === steps.length - 1)
                 for (const block of listBlocks(copy.root))
                     if (block.type === "button") {
@@ -140,7 +147,7 @@ export function applyExperienceLayout(definition, layout) {
         definition.items = remapItems(document, layout.items).map((id, index) => ({
             id, title: layout.copy?.items[index]?.title ?? `Task ${index + 1}`, description: layout.copy?.items[index]?.description, action: { type: "none" }, completion: { type: "item_clicked" },
         }));
-        definition.builder = emptyBuilder();
+        definition.builder = templateBuilder(layout, document);
         applyOnsiteDocument(definition.builder, document, "checklist", undefined, definition);
     }
     else if (layout.kind === "survey" && "content" in definition && definition.survey) {
@@ -157,15 +164,16 @@ export function applyExperienceLayout(definition, layout) {
         definition.survey.steps = layout.steps.map(step => {
             const document = duplicateDocument(step.document);
             const questions = remapQuestions(document, step.questions, Boolean(layout.visual));
-            const builder = emptyBuilder();
+            const builder = templateBuilder(step, document);
             const { content } = applyOnsiteDocument(builder, document, "survey", { questions, submitLabel });
             return { id: onsiteId("step"), content, questions, builder };
         });
         definition.content = { ...definition.survey.steps[0].content };
     }
     else if (layout.kind === "widget" && "content" in definition) {
-        definition.builder = emptyBuilder();
-        definition.content = applyOnsiteDocument(definition.builder, duplicateDocument(layout.document), layout.widgetType).content;
+        const document = duplicateDocument(layout.document);
+        definition.builder = templateBuilder(layout, document);
+        definition.content = applyOnsiteDocument(definition.builder, document, layout.widgetType).content;
     }
     else {
         throw new Error("This template cannot be used with this experience type.");

@@ -42,13 +42,30 @@ const geoProvider: AiProvider = {
 };
 const flowProvider: AiProvider = {
   name: "mock", model: "flow-composition-integration",
-  async generate({ prompt }) {
+  async generate({ prompt, image }) {
     const input = JSON.parse(prompt.split("EDITOR_CONTEXT:\n")[1].split("\n\nCURRENT_DRAFT_REVISION:")[0]);
     const request = prompt.split("\n\nUSER_REQUEST:\n")[1];
     if (request.startsWith("Provider failure")) throw new Error("Scripted provider failure");
     if (request.startsWith("Slow")) await new Promise(resolve => setTimeout(resolve, 650));
     const targets = input.stepDocuments ?? [{ stepId: input.selection.stepId, document: input.document ?? input.currentDocument }];
-    const operations = targets.flatMap(({ stepId, document }: { stepId?: string; document: { root: any } }, index: number) => {
+    const feedback = prompt.includes("SERVER_VALIDATION_FEEDBACK:") ? JSON.parse(prompt.split("SERVER_VALIDATION_FEEDBACK:\n").at(-1)!) : undefined;
+    const premium = request.startsWith("Redesign this onboarding modal");
+    const glass = request.startsWith("Create a translucent glass-style card");
+    const checklist = input.experience.kind === "checklist";
+    if (premium && image?.mimeType !== "image/png") throw new Error("Expected the attached reference image");
+    if (request.startsWith("Second") && !input.currentPresentations[0]?.css?.includes("backdrop-filter:blur(12px)")) throw new Error("Expected the latest approved visual style");
+    if (premium && feedback?.rejectedAttempt === 1 && !feedback.issues.join(" ").includes("unsupported_css_property")) throw new Error("Expected the actual CSS diagnostic");
+    if (premium && feedback?.rejectedAttempt === 2 && !feedback.issues.join(" ").includes("preview_overflow")) throw new Error("Expected the browser overflow diagnostic");
+    const presentations = request.startsWith("Second") || request.startsWith("Invalid") ? [] : targets.map(({ stepId, document }: { stepId?: string; document: { root: { id: string } } }) => {
+      const css = checklist
+        ? ".movcues-widget{background:linear-gradient(135deg,#edf4ff,#eee7ff);box-shadow:0 12px 28px #19294522}.movcues-widget .movcues-checklist-progress-track{background:#c1a9f0}.movcues-widget [data-movcues-checklist-role=title]{font-weight:700}"
+        : glass
+          ? input.currentPresentations[0].css.replace("blur(12px)", "blur(18px)")
+          : ".movcues-widget{background:linear-gradient(135deg,#e5f1ffdd,#eadcffaa);backdrop-filter:blur(12px);box-shadow:0 12px 28px #19294522}.movcues-widget [data-movcues-node-id=\"" + document.root.id + "\"]{border-radius:18px}@media (max-width: 480px){.movcues-widget [data-movcues-node-id=\"" + document.root.id + "\"]{gap:18px}}";
+      const faulty = premium && !feedback ? ".movcues-widget{z-index:2}" : premium && feedback?.rejectedAttempt === 1 ? ".movcues-widget .movcues-cell{padding-left:900px}" : "";
+      return { stepId, css: css + faulty };
+    });
+    const operations = glass || checklist ? [] : targets.flatMap(({ stepId, document }: { stepId?: string; document: { root: any } }, index: number) => {
       const find = (cell: any): any => cell?.block?.type === "heading" ? cell : cell?.children?.map(find).find(Boolean);
       const heading = find(document.root);
       const target = stepId ? { stepId } : {};
@@ -61,7 +78,7 @@ const flowProvider: AiProvider = {
         ...(stepId || request.startsWith("Second") ? [] : [{ type: "insert_block", ...target, targetCellId: heading.id, position: "before", blockType: "image", src: "http://127.0.0.1:4179/tests/integration/flow-art.svg", alt: "Workspace illustration" }]),
       ];
     });
-    return { text: JSON.stringify({ markdown: "The design is ready to review.", proposal: { summary: "Updated typography, colour and spacing.", operations } }),
+    return { text: JSON.stringify({ markdown: premium && feedback?.rejectedAttempt === 2 ? "The design is ready to review after two repairs." : "The design is ready to review.", proposal: { summary: "Updated typography, colour and spacing.", operations, presentations } }),
       provider: this.name, model: this.model, usage: { promptTokens: 60, completionTokens: 70, totalTokens: 130 } };
   },
 };
