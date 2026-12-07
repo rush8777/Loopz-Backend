@@ -7,6 +7,7 @@ import { agentSkills, experiences, geoAgentConversations, geoAgentGuidance, geoA
 import { safeEntryPath } from "../src/lib/geoAgent/guidance.js";
 import { processKnowledgeJob } from "../src/lib/knowledge/jobs.js";
 import { processSkillIndex } from "../src/lib/skills/registry.js";
+import { fact, geoTool, geoTranscript, geoTurn, scriptedGeoTurn } from "./fixtures/geo-model.js";
 import { createTestApp, signup } from "./helpers.js";
 
 const origin = "https://example.test";
@@ -21,18 +22,14 @@ describe("interactive Geo guidance", () => {
   let publicId: string;
   let headers: { authorization: string };
   let guides: string;
-  const output = (lines: string[]) => ({
-    text: JSON.stringify({ lines }), provider: "mock", model: "fixture",
-    usage: { promptTokens: 50, completionTokens: 15, totalTokens: 65 },
-  });
-  const generate = vi.fn<AiProvider["generate"]>();
+  const model = vi.fn<NonNullable<AiProvider["agentTurn"]>>();
   const embed = vi.fn(async (_texts: string[]) => ({ vectors: [[1, 0]], tokens: 4 }));
   const embedder = { key: "test:geo:2:v1", dimensions: 2, embed };
 
   beforeEach(async () => {
-    generate.mockReset().mockResolvedValue(output(["Open Billing to view your invoices. [[K1]]"]));
+    model.mockReset().mockImplementation(scriptedGeoTurn);
     embed.mockClear();
-    ctx = await createTestApp({ aiProvider: { name: "mock", model: "fixture", generate }, knowledgeEmbedder: embedder });
+    ctx = await createTestApp({ aiProvider: { name: "mock", model: "fixture", generate: vi.fn(), agentTurn: model }, knowledgeEmbedder: embedder });
     const owner = await signup(ctx.app);
     orgId = owner.org.id;
     headers = { authorization: `Bearer ${owner.accessToken}` };
@@ -178,15 +175,12 @@ describe("interactive Geo guidance", () => {
 
     const stale = await startChat(fixture.route);
     await ask(stale, "Help me with billing");
-    await ctx.db.update(agentSkills).set({ revision: "changed-revision" }).where(eq(agentSkills.id, otherSkill.id));
+    await ctx.db.update(agentSkills).set({ revision: "changed-revision", enabled: false }).where(eq(agentSkills.id, otherSkill.id));
     const unavailable = await ask(stale, "2");
     expect(unavailable.message).toContain("no longer available");
     expect(unavailable.actions).toEqual([]);
-    const sameTopic = await startChat(fixture.route);
-    const staleTurn = await ask(sameTopic, "Help me with billing");
-    const [row] = await ctx.db.select({ diagnostics: geoAgentTurns.skillDiagnostics }).from(geoAgentTurns).where(eq(geoAgentTurns.id, staleTurn.messageId));
-    expect(row.diagnostics?.conversation?.pending?.map(choice => choice.id)).toEqual([fixture.skill.id, otherSkill.id]);
-    expect(JSON.stringify(staleTurn)).not.toContain("changed-revision");
+    expect(JSON.stringify(unavailable)).not.toContain("changed-revision");
+    await ctx.db.update(agentSkills).set({ enabled: true }).where(eq(agentSkills.id, otherSkill.id));
 
     const otherChat = await startChat(fixture.route);
     expect((await ask(otherChat, "Help me with billing")).message).toBe(ambiguous.message);
@@ -238,14 +232,12 @@ describe("interactive Geo guidance", () => {
     expect((await report("visible", 1)).json().state).toBe("started");
     expect((await report("waiting", 2)).json().state).toBe("waiting");
     expect((await report("visible", 3)).json().state).toBe("started");
-    generate.mockClear();
+    model.mockClear();
     embed.mockClear();
     expect((await ask(chat, "What step am I on?")).message).toContain("step 1 of 1");
     expect((await ask(chat, "Cancel the walkthrough")).message).toContain("Cancel walkthrough");
-    expect(generate).not.toHaveBeenCalled();
+    expect(model).toHaveBeenCalledTimes(4);
     expect(embed).not.toHaveBeenCalled();
-    generate.mockResolvedValueOnce(output(["The walkthrough automatically sends invoices. [[W1]]",
-      "You’re on step 1 of 1 in the walkthrough. [[W1]]"]));
     const status = await ask(chat, "Explain my walkthrough status and the software requirements");
     expect(status.message).toBe("You’re on step 1 of 1 in the walkthrough.");
     expect(status.citations).toEqual([]);
@@ -270,29 +262,32 @@ describe("interactive Geo guidance", () => {
   it("grounds skill-only answers and rejects fabricated skill claims before streaming", async () => {
     const fixture = await setup({ onPage: true });
     const chat = await startChat(fixture.route);
-    generate.mockResolvedValueOnce(output([
-      "Create and save a customer invoice. [[S1]]",
-      "The workflow deletes every other invoice. [[S1]]",
-      "A fabricated source can verify this. [[S94]]",
-    ]));
+    model.mockImplementation(async input => {
+      const scripted = await scriptedGeoTurn(input);
+      if (scripted.calls.length) return scripted;
+      const { get } = geoTranscript(input);
+      const skill = get("search_skills")?.items?.[0];
+      if (!skill) return scripted;
+      return geoTurn([fact(metadata.description, skill.evidence),
+        fact("The workflow deletes every other invoice.", skill.evidence),
+        fact("A fabricated source can verify this.", "f".repeat(32))], [], get("start_guide")?.proposal);
+    });
     const answer = await ask(chat);
     expect(answer.message).toBe(metadata.description);
     expect(answer.citations).toEqual([]);
     expect(answer.actions).toHaveLength(1);
-    const request = JSON.parse(generate.mock.calls[0][0].prompt);
-    expect(request.excerpts.map(({ kind, id }: { kind: string; id: string }) => [kind, id])).toEqual([["skill", "S1"]]);
+    const request = model.mock.calls[1][0];
     expect(JSON.stringify(request)).not.toContain(fixture.skill.revision);
 
-    generate.mockResolvedValueOnce(output(["Press Auto Pay to send the invoice. [[S1]]", "Fake. [[W1]]"]));
     const preview = await admin("POST", `/${fixture.widget.id}/geo-agent/preview`, {
       config: fixture.definition.geoAgent, question: "Create an invoice",
     });
     expect(preview.statusCode, preview.body).toBe(200);
-    expect(preview.json().reasoning).toMatchObject({ flags: expect.arrayContaining(["no_documents", "invalid_attribution", "unsupported_claim", "grounded"]), providerCalls: 1 });
+    expect(preview.json().reasoning).toMatchObject({ flags: expect.arrayContaining(["unsupported_claim"]), providerCalls: 3 });
     expect(preview.json().message).toBe(metadata.description);
 
-    generate.mockRejectedValueOnce(new Error("credential-internal-exception"));
-    expect((await ask(chat)).message).toBe(metadata.description);
+    model.mockRejectedValueOnce(new Error("credential-internal-exception"));
+    expect((await ask(chat)).message).toContain("temporarily unavailable");
   });
 
   it("combines approved sources and charges a shared vector once in the real preview route", async () => {
@@ -309,25 +304,34 @@ describe("interactive Geo guidance", () => {
       config: { ...fixture.definition.geoAgent, sourceIds: [source.json().source.id] }, question: "Create an invoice",
     });
     embed.mockClear();
-    generate.mockResolvedValueOnce(output(["Create and save a customer invoice. [[S1]]", "Open Billing and choose New invoice. [[K1]]",
-      "Open Billing and choose Delete invoice. [[K1]]"]));
+    model.mockImplementation(async input => {
+      const { get } = geoTranscript(input);
+      const docs = get("search_knowledge");
+      const skills = get("search_skills");
+      if (!docs || !skills) return geoTurn([], [
+        geoTool("search_knowledge", { query: "Create an invoice" }), geoTool("search_skills", { query: "Create an invoice" }),
+      ]);
+      return geoTurn([fact(metadata.description, skills.items![0].evidence),
+        fact("Open Billing and choose New invoice.", docs.items![0].evidence),
+        fact("Open Billing and choose Delete invoice.", docs.items![0].evidence)]);
+    });
     const result = await preview();
     expect(result.statusCode, result.body).toBe(200);
     const parsed = result.json();
     expect(parsed.message).toBe("Create and save a customer invoice.\nOpen Billing and choose New invoice.");
     expect(parsed.citations).toHaveLength(1);
-    expect(parsed.reasoning).toMatchObject({ providerCalls: 1, embeddingCalls: 1, embeddingTokens: 4, inputTokens: 50, outputTokens: 15,
-      firstDeltaMs: expect.any(Number), totalMs: expect.any(Number), flags: expect.arrayContaining(["grounded", "unsupported_claim"]) });
+    expect(parsed.reasoning).toMatchObject({ providerCalls: 2, embeddingCalls: 1, embeddingTokens: 4, inputTokens: 120, outputTokens: 40,
+      firstDeltaMs: expect.any(Number), totalMs: expect.any(Number), flags: expect.arrayContaining(["unsupported_claim"]) });
     expect(embed).toHaveBeenCalledExactlyOnceWith(["Create an invoice"], expect.any(AbortSignal));
     console.info("Geo combined evidence mock measurement", parsed.reasoning);
 
     embed.mockRejectedValueOnce(new Error("service down"));
-    generate.mockResolvedValueOnce(output(["Open Billing and choose New invoice. [[K1]]"]));
+    model.mockImplementation(scriptedGeoTurn);
     const degraded = (await preview()).json();
     expect(degraded.message).toBe("Open Billing and choose New invoice.");
-    expect(degraded.reasoning).toMatchObject({ embeddingCalls: 1, embeddingTokens: 0, flags: expect.arrayContaining(["embedding_failure", "grounded"]) });
+    expect(degraded.reasoning).toMatchObject({ embeddingCalls: 1, embeddingTokens: 0, flags: expect.arrayContaining(["embedding_failure"]) });
 
-    generate.mockResolvedValueOnce({ ...output([]), text: "invalid output format" });
+    model.mockResolvedValueOnce({ ...geoTurn(), text: "invalid output format" });
     expect((await preview()).json().reasoning.flags).toContain("invalid_provider_output");
   });
 

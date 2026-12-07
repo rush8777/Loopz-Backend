@@ -1,5 +1,7 @@
 import { googleTextBody, googleTextChunk, readTextStream } from "./textStream.js";
 import { GoogleAuth } from "google-auth-library";
+import { AiAgentProviderError } from "./types.js";
+import { googleAgentTurn } from "./googleAgent.js";
 export class VertexAiProvider {
     model;
     project;
@@ -12,6 +14,15 @@ export class VertexAiProvider {
         this.project = project;
         this.location = location;
         this.fetcher = fetcher;
+    }
+    async agentTurn(input) {
+        const token = await this.auth.getClient().then(client => client.getAccessToken()).catch(() => null);
+        input.signal.throwIfAborted();
+        if (!token?.token)
+            throw new AiAgentProviderError("credentials");
+        const host = this.location === "global" ? "aiplatform.googleapis.com" : `${this.location}-aiplatform.googleapis.com`;
+        const endpoint = `https://${host}/v1/projects/${encodeURIComponent(this.project)}/locations/${encodeURIComponent(this.location)}/publishers/google/models/${encodeURIComponent(this.model)}:generateContent`;
+        return googleAgentTurn(this.name, this.model, this.fetcher, endpoint, { authorization: `Bearer ${token.token}` }, input);
     }
     async streamText(input, onDelta) {
         const client = await this.auth.getClient();

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { eq } from 'drizzle-orm';
+import { scriptedGeoTurn } from './geo-model.js';
 import { env } from '../../src/config.js';
 import { buildApp } from '../../src/app.js';
 import type { AiProvider } from '../../src/lib/ai/providers/types.js';
@@ -36,19 +37,8 @@ const guideCaptureProvider: AiProvider = {
 };
 const geoProvider: AiProvider = {
   name: "mock", model: "geo-agent-integration",
-  async generate() { throw new Error("Expected the visitor streaming provider"); },
-  async streamText(input, delta) {
-    const prompt = JSON.parse(input.prompt);
-    if (!prompt.excerpts?.length) throw new Error("Expected retrieved knowledge");
-    if (prompt.question.includes("slow")) await new Promise<void>((resolve, reject) => {
-      const abort = () => { clearTimeout(timer); reject(input.signal?.reason); };
-      const timer = setTimeout(() => { input.signal?.removeEventListener("abort", abort); resolve(); }, 3000);
-      input.signal?.addEventListener("abort", abort, { once: true });
-    });
-    delta(prompt.question === "How to create project?" ? "Choose Create project to open the setup form. [[K1]]\n"
-      : "Open Billing and choose New invoice. [[K1]]\n");
-    return { text: "", provider: "mock", model: this.model, usage: { promptTokens: 46, completionTokens: 14, totalTokens: 60 } };
-  },
+  async generate() { throw new Error("Expected the native Geo tool protocol"); },
+  agentTurn: scriptedGeoTurn,
 };
 const themeProvider: AiProvider = {
   name: "mock", model: "theme-repair-integration",

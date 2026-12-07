@@ -10,9 +10,6 @@ export const taskEvent = z.discriminatedUnion("event", [
     z.object({ event: z.enum(["arrive", "continue", "pause", "resume", "cancel"]), taskId: z.uuid(),
         revision: z.number().int().min(1), identityToken: z.string().max(5000).optional() }).strict(),
 ]);
-export function wantsAdaptiveTask(question) {
-    return /^(?:please )?(?:help me |guide me (?:through |to )|walk me through )/i.test(question.trim());
-}
 export function graphPlan(plan) {
     return { kind: "route", destination: plan.destination.id, steps: plan.steps.map(edge => ({
             page: edge.from.id, revision: edge.from.revision, control: edge.control.id, destination: edge.to.id,
@@ -42,25 +39,6 @@ export function documentedSteps(content) {
         steps.push({ text, target });
     }
     return steps;
-}
-export function documentedPlan(matches, question) {
-    const goal = [...new Set(question.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? [])]
-        .filter(word => !["please", "help", "guide", "walk", "through", "where", "find", "configure", "manage", "setup", "the", "can", "you", "how", "for", "with"].includes(word));
-    if (!goal.length)
-        return;
-    const candidates = matches.flatMap(match => {
-        const topic = (match.title + " " + (match.heading ?? "")).toLowerCase();
-        if (goal.filter(word => topic.includes(word)).length < Math.ceil(goal.length / 2))
-            return [];
-        const steps = documentedSteps(match.content).map(step => step.text);
-        return steps.length ? [{ match, steps }] : [];
-    });
-    const first = candidates[0];
-    if (!first || candidates.some(candidate => candidate.steps.join("\n") !== first.steps.join("\n")))
-        return;
-    const { documentId, title, url, chunkId } = first.match;
-    return { steps: first.steps, score: first.match.score, plan: { kind: "document", chunk: chunkId },
-        citation: { documentId, title, url } };
 }
 export async function activeDocumentSteps(db, scope, chunkId) {
     if (scope.sourceIds?.length === 0)

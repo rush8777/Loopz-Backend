@@ -1,5 +1,6 @@
 import { googleTextBody, googleTextChunk, readTextStream, type TextDelta } from "./textStream.js";
-import type { AiGenerateInput, AiGenerateResult, AiProvider } from "./types.js";
+import { type AiAgentInput, type AiGenerateInput, type AiGenerateResult, type AiProvider } from "./types.js";
+import { googleAgentTurn } from "./googleAgent.js";
 
 /** Google AI Studio / Gemini Developer API provider authenticated with an API key. */
 export class GeminiApiProvider implements AiProvider {
@@ -10,6 +11,11 @@ export class GeminiApiProvider implements AiProvider {
     private readonly apiKey: string,
     private readonly fetcher: typeof fetch = fetch,
   ) {}
+
+  agentTurn(input: AiAgentInput) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.model)}:generateContent`;
+    return googleAgentTurn(this.name, this.model, this.fetcher, endpoint, { "x-goog-api-key": this.apiKey }, input);
+  }
 
   async streamText(input: AiGenerateInput, onDelta: TextDelta): Promise<AiGenerateResult> {
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.model)}:streamGenerateContent?alt=sse`;

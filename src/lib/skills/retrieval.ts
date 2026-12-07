@@ -1,5 +1,4 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { env } from "../../config.js";
 import type { Db } from "../../db/client.js";
 import { agentSkills, experiences, experienceVersions, sites } from "../../db/schema.js";
 import { matchesExperienceAudience } from "../experiences/audience.js";
@@ -7,13 +6,11 @@ import { guideDefinitionSchema } from "../experiences/validation.js";
 import { resolveDeliveryUserId } from "../identity/deliveryIdentity.js";
 import { validateVectors, type KnowledgeEmbedder } from "../knowledge/embeddings.js";
 import type { KnowledgeScope } from "../knowledge/retrieval.js";
-import { skillRecommendation } from "./contracts.js";
 import { rankSkills, type RankedSkill } from "./ranking.js";
 import { skillScope } from "./registry.js";
 
 type SkillAccess = { origin?: string; verifiedIdentity?: string; inspect?: boolean; permitted?: boolean };
 type Candidate = { id: string; name: string; score: number; eligible: boolean; reason?: string };
-const guidanceLimit = 5;
 
 function availableBase(db: Db, scope: KnowledgeScope, ids: string[]) {
   return and(skillScope(scope), inArray(agentSkills.id, ids), eq(agentSkills.enabled, true), eq(agentSkills.indexState, "ready"),
@@ -75,14 +72,23 @@ export async function skillStillEligible(db: Db, scope: KnowledgeScope, skill: R
   return result.has(skill.id) && !result.get(skill.id);
 }
 
+export type SkillSearchResult = {
+  eligibleActions: (RankedSkill & { score: number })[];
+  candidates: Candidate[];
+  eligibleCount: number;
+  retrievalMs: number;
+  embeddingTokens: number;
+  degraded: boolean;
+};
+
 export async function retrieveSkills(db: Db, scope: KnowledgeScope, ids: string[], question: string, access: SkillAccess,
-  embedder: KnowledgeEmbedder | null, signal: AbortSignal, expectedRevision?: string) {
+  embedder: KnowledgeEmbedder | null, signal: AbortSignal, list = false): Promise<SkillSearchResult> {
   const started = performance.now();
-  const where = ids.length ? and(availableBase(db, scope, ids), expectedRevision ? eq(agentSkills.revision, expectedRevision) : undefined) : undefined;
+  const where = ids.length ? availableBase(db, scope, ids) : undefined;
   let embeddingTokens = 0;
   let degraded = false;
   let vector: number[] | undefined;
-  if (where && embedder && !expectedRevision && access.permitted !== false) {
+  if (where && !list && embedder && access.permitted !== false) {
     try {
       const [modelMatch] = await db.select({ id: agentSkills.id }).from(agentSkills)
         .where(and(where, eq(agentSkills.embeddingKey, embedder.key))).limit(1);
@@ -108,35 +114,13 @@ export async function retrieveSkills(db: Db, scope: KnowledgeScope, ids: string[
     return rows(false);
   });
   signal.throwIfAborted();
-  const shortlist = rankSkills(question, matches.map(row => ({ ...row, name: row.metadata.name })), env.GEO_SKILL_MAX_CANDIDATES).ranked;
-  const semantic = matches.filter(row => (row.similarity ?? 0) >= 0.8)
-    .sort((a, b) => b.similarity! - a.similarity! || a.id.localeCompare(b.id)).slice(0, 3)
-    .map(row => ({ ...row, name: row.metadata.name, score: row.similarity ?? 0, exactTask: false }));
-  const preflight = [...new Map([...shortlist, ...semantic].map(skill => [skill.id, skill])).values()];
-  const outcomes = await checkEligibility(db, scope, preflight, access);
-  const eligible = shortlist.filter(skill => outcomes.has(skill.id) && !outcomes.get(skill.id));
-  const { ranked, decision, clarification: clarificationSkills } = rankSkills(question, eligible, guidanceLimit, env.GEO_SKILL_RELEVANCE_THRESHOLD);
-  const recommendation = skillRecommendation.parse(decision);
-  const selected = recommendation.decision === "recommend_skill"
-    ? ranked.find(skill => skill.id === recommendation.skillId && skill.versionId === recommendation.skillVersionId) : undefined;
-  const candidates: Candidate[] = access.inspect ? shortlist.slice(0, 16).map(skill => ({
-    id: skill.id, name: skill.name, score: Math.round(skill.score * 1000) / 1000,
-    eligible: !outcomes.get(skill.id), reason: outcomes.get(skill.id),
+  const ranked = rankSkills(list ? "" : question, matches.map(row => ({ ...row, name: row.metadata.name })));
+  const outcomes = await checkEligibility(db, scope, ranked, access);
+  signal.throwIfAborted();
+  const eligibleActions = ranked.filter(skill => outcomes.has(skill.id) && !outcomes.get(skill.id));
+  const candidates: Candidate[] = access.inspect ? ranked.slice(0, 16).map(skill => ({
+    id: skill.id, name: skill.name, score: skill.score, eligible: !outcomes.get(skill.id), reason: outcomes.get(skill.id),
   })) : [];
-  if (access.inspect && ids.length) {
-    const current = new Set(matches.map(row => row.id));
-    const missing = ids.filter(id => !current.has(id));
-    if (missing.length) {
-      const unavailable = await db.select({ id: agentSkills.id, metadata: agentSkills.metadata, enabled: agentSkills.enabled, state: agentSkills.indexState })
-        .from(agentSkills).where(and(skillScope(scope), inArray(agentSkills.id, missing))).limit(16);
-      for (const skill of unavailable) candidates.push({
-        id: skill.id, name: skill.metadata.name, score: 0, eligible: false,
-        reason: !skill.enabled ? "disabled" : skill.state !== "ready" ? `index_${skill.state}` : "guide_unavailable",
-      });
-    }
-  }
-  return { selected, recommendation, eligibleActions: [...new Map([
-    ...ranked.filter(candidate => candidate.score >= env.GEO_SKILL_RELEVANCE_THRESHOLD),
-    ...semantic.filter(skill => outcomes.has(skill.id) && !outcomes.get(skill.id)),
-  ].map(candidate => [candidate.id, candidate])).values()].slice(0, 3), clarificationSkills, candidates, availableCount: matches.length, shortlistCount: shortlist.length, eligibleCount: eligible.length, retrievalMs: Math.round(performance.now() - started), embeddingTokens, degraded };
+  return { eligibleActions, candidates, eligibleCount: eligibleActions.length,
+    retrievalMs: Math.round(performance.now() - started), embeddingTokens, degraded };
 }

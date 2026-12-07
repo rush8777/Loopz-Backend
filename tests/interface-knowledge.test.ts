@@ -1,13 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
+import { scriptedGeoTurn } from "./fixtures/geo-model.js";
 import { createTestApp, signup } from "./helpers.js";
 import { env } from "../src/config.js";
 import { knowledgeSources, pageDefinitions, sessionEvents, sites } from "../src/db/schema.js";
 import { matchInterfaceRoute, observationInput } from "../src/lib/interfaceKnowledge/contracts.js";
 import { currentInterfacePage } from "../src/lib/interfaceKnowledge/registry.js";
-import { interfaceEvidence } from "../src/lib/interfaceKnowledge/reasoning.js";
-import { supportsClaim } from "../src/lib/geoAgent/evidence.js";
 import { processKnowledgeJob } from "../src/lib/knowledge/jobs.js";
 
 const origin = "https://example.test";
@@ -16,7 +15,7 @@ const button = { role: "button", category: "Controls", label: "Create project", 
 async function setup() {
   const generate = vi.fn(async () => ({ text: JSON.stringify({ suggestions: [] }), provider: "mock" as const, model: "fixture",
     usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 } }));
-  const ctx = await createTestApp({ aiProvider: { name: "mock", model: "fixture", generate }, knowledgeEmbedder: null });
+  const ctx = await createTestApp({ aiProvider: { name: "mock", model: "fixture", generate, agentTurn: scriptedGeoTurn }, knowledgeEmbedder: null });
   const owner = await signup(ctx.app);
   const headers = { authorization: `Bearer ${owner.accessToken}` };
   const site = (await ctx.app.inject({ url: "/auth/onboarding", headers })).json().site;
@@ -123,10 +122,6 @@ describe("approved interface registry", () => {
       expect(approved.statusCode, approved.body).toBe(200);
       const current = await currentInterfacePage(ctx.db, ctx.scope, new URL(origin + "/projects/customer-id"), false);
       expect(current?.active.elements[0]).toMatchObject({ id, readable: true });
-      const about = interfaceEvidence({ definition: current!.active, name: current!.name }, "Where can I create a project?");
-      expect(about.fallback).toContain("Opens the project creation form.");
-      expect(about.direct).toBeUndefined();
-
       const rescanned = await save(4, [{ ...button, description: "" }]);
       expect(rescanned.json().differences).toMatchObject({ unchanged: 1, added: 0, missing: 0, changed: 0 });
       expect((await load()).draft.elements[0]).toMatchObject({ id, description: button.description, readable: true });
@@ -147,31 +142,6 @@ describe("approved interface registry", () => {
     expect(matchInterfaceRoute("/projects/:projectId", "/projects/sub/123")).toBe(false);
     expect(observationInput.safeParse({ schemaVersion: 1, page: "/projects/:projectId", revision: randomUUID(), capturedAt: Date.now(), ticket: randomUUID(),
       elements: [{ id: randomUUID(), label: "private name", enabled: true }] }).success).toBe(false);
-    const element = { ...button, id: randomUUID(), readable: true, role: "combobox" as const, category: "Controls" as const, label: "Project filter" };
-    const definition = { schemaVersion: 1 as const, mode: "live" as const, audience: "all" as const, liveEnabled: true, staleDays: 30,
-      skillIds: [], description: "", elements: [element] };
-    const approved = interfaceEvidence({ name: "Projects", definition }, "Is the project filter open?");
-    expect(approved.direct).toBeUndefined();
-    expect(approved.fallback).toContain("can’t verify its current state");
-    const current = interfaceEvidence({ name: "Projects", definition, observation: [{ id: element.id, expanded: true }] }, "Is the project filter open?");
-    expect(current.direct).toBe("“Project filter” appears open.");
-    expect(supportsClaim("“Project filter” appears open.", current.evidence.filter(item => item.kind === "observation"))).toBe(true);
-    expect(supportsClaim("The project was archived.", current.evidence.filter(item => item.kind === "observation"))).toBe(false);
-  });
-
-  it("uses bounded matching on related approved pages without forwarding locators", () => {
-    const create = { ...button, id: randomUUID(), readable: true, parentLabel: "Project tools", region: "top-right" as const,
-      selectors: ['[data-testid="create-project"]'] };
-    const parent = { ...button, id: randomUUID(), readable: true, role: "navigation" as const, label: "Project tools" };
-    const definition = { schemaVersion: 1 as const, mode: "curated" as const, audience: "all" as const, liveEnabled: false,
-      staleDays: 30, skillIds: [], description: "", elements: [] };
-    const result = interfaceEvidence({ name: "Dashboard", definition,
-      related: [{ name: "Projects", route: "/projects", definition: { ...definition, elements: [create, parent] } }],
-    }, "How do I create one?\nWhere do I manage projects?");
-    expect(result.fallback).toContain("upper right");
-    expect(result.evidence[0]).toMatchObject({ kind: "interface", context: { page: "Projects", parent: "Project tools", region: "top-right" } });
-    expect(JSON.stringify(result.evidence)).not.toContain("data-testid");
-    expect(result.evidence.some(item => item.kind === "observation")).toBe(false);
   });
 });
 

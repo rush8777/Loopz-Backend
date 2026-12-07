@@ -30,6 +30,12 @@ export type SkillDiagnostics = {
   eligibleCount: number;
   embeddingTokens: number;
   degraded: boolean;
-  conversation?: import("../geoAgent/conversation.js").GeoConversationContext;
+  agent?: {
+    executionId: string; provider: string | null; model: string | null; flags: string[];
+    providerCalls: number; toolCalls: number; tools: { name: string; arguments: string[]; durationMs: number;
+      resultCount?: number; error?: string; cached?: boolean }[];
+    fallbackReason?: string; firstDeltaMs: number | null; totalMs: number; inputTokens: number;
+    outputTokens: number; totalTokens: number; embeddingTokens: number; embeddingCalls: number;
+  };
   action?: import("../geoAgent/actionDecision.js").ActionDecision & { issued: boolean };
 };

@@ -1,4 +1,15 @@
 import { readTextStream } from "./textStream.js";
+import { z } from "zod";
+import { agentHttp, providerTokens, uniqueCalls } from "./agentHttp.js";
+import { AiAgentProviderError } from "./types.js";
+const nativeCall = z.object({ id: z.string().min(1), type: z.literal("function"),
+    function: z.object({ name: z.string().min(1), arguments: z.string() }) });
+const agentReply = z.object({
+    choices: z.array(z.object({ finish_reason: z.string(), message: z.object({
+            content: z.string().nullish(), tool_calls: z.array(nativeCall).optional(), refusal: z.string().nullish(),
+        }) })).min(1),
+    usage: z.object({ prompt_tokens: z.unknown(), completion_tokens: z.unknown(), total_tokens: z.unknown() }).optional(),
+});
 const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
 const MAX_ATTEMPTS = 3;
 const MAX_INTERACTIVE_RETRY_DELAY_MS = 30_000;
@@ -29,6 +40,47 @@ export class OpenAiProvider {
     get requestReasoningEffort() {
         const isGpt5Mini = /^gpt-5-mini(?:-\d{4}-\d{2}-\d{2})?$/.test(this.model);
         return isGpt5Mini && this.reasoningEffort === "none" ? "minimal" : this.reasoningEffort;
+    }
+    async agentTurn(input) {
+        const messages = [{ role: "system", content: input.system }];
+        const transcript = input.messages.flatMap(message => {
+            if (message.role === "user")
+                return [{ role: "user", content: message.text }];
+            if (message.role === "assistant")
+                return [{ role: "assistant", content: message.text || null,
+                        ...(message.calls.length && { tool_calls: message.native }) }];
+            return message.results.map(({ call, result }) => ({
+                role: "tool", tool_call_id: call.id, content: JSON.stringify(result),
+            }));
+        });
+        const parsed = agentReply.safeParse(await agentHttp(this.fetcher, "https://api.openai.com/v1/chat/completions", { authorization: `Bearer ${this.apiKey}` }, {
+            model: this.model, messages: [...messages, ...transcript],
+            ...(/^(?:gpt-5|o[134])/.test(this.model) && { reasoning_effort: this.requestReasoningEffort }),
+            max_completion_tokens: input.maxOutputTokens,
+            ...(input.tools.length && { tools: input.tools.map(tool => ({ type: "function", function: tool })),
+                tool_choice: input.finalOnly ? "none" : "auto" }),
+            response_format: { type: "json_object" },
+        }, input));
+        if (!parsed.success)
+            throw new AiAgentProviderError("invalid_response");
+        const { message, finish_reason } = parsed.data.choices[0];
+        const calls = (message.tool_calls ?? []).map(call => {
+            let args;
+            try {
+                args = JSON.parse(call.function.arguments);
+            }
+            catch { /* The registry returns a typed error for malformed arguments. */ }
+            return { id: call.id, name: call.function.name, arguments: args };
+        });
+        uniqueCalls(calls.map(call => call.id));
+        const usage = parsed.data.usage;
+        return {
+            provider: this.name, model: this.model, text: message.content ?? "", calls, native: message.tool_calls,
+            finishReason: finish_reason === "length" ? "length" : message.refusal || finish_reason === "content_filter" ? "blocked"
+                : calls.length ? "tool_calls" : finish_reason === "stop" ? "stop" : "blocked",
+            usage: { promptTokens: providerTokens(usage?.prompt_tokens), completionTokens: providerTokens(usage?.completion_tokens),
+                totalTokens: providerTokens(usage?.total_tokens) },
+        };
     }
     async streamText(input, onDelta) {
         const response = await this.fetcher("https://api.openai.com/v1/chat/completions", {

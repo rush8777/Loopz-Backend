@@ -1,4 +1,3 @@
-import { isLocationWording } from "./intent.js";
 import { createHmac } from "node:crypto";
 import { z } from "zod";
 import { env } from "../../config.js";
@@ -24,10 +23,4 @@ export function highlightId(binding: {
   hash[8] = (hash[8] & 63) | 128;
   const hex = hash.subarray(0, 16).toString("hex");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
-
-export function isLocationQuestion(question: string) {
-  const request = question.trim();
-  if (/^(?:please )?use (?:the )?show me (?:where )?(?:(?:guidance )?skill )?to (?:locate|find|highlight)\b/i.test(request)) return true;
-  return isLocationWording(request) || /^(?:where\b|show me where\b|how (?:do|can|should) (?:i|we)\b|how to\b)/i.test(request);
 }

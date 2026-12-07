@@ -1,0 +1,108 @@
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+export class References {
+    entries = new Map();
+    keys = new Map();
+    add(key, value) {
+        const existing = this.keys.get(key);
+        if (existing)
+            return existing;
+        const ref = randomUUID().replaceAll("-", "");
+        this.entries.set(ref, value);
+        this.keys.set(key, ref);
+        return ref;
+    }
+    get(ref) { return this.entries.get(ref); }
+}
+const ref = z.string().regex(/^[a-f0-9]{32}$/);
+export const finalResponse = z.object({
+    lines: z.array(z.discriminatedUnion("kind", [
+        z.object({ kind: z.enum(["greeting", "clarification", "limitation", "transition"]), text: z.string().trim().min(1).max(220) }).strict(),
+        z.object({ kind: z.enum(["fact", "live"]), text: z.string().trim().min(1).max(600), evidence: z.array(ref).min(1).max(4) }).strict(),
+    ])).min(1).max(8),
+    proposal: ref.optional(),
+}).strict();
+const words = (text) => [...new Set(text.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])];
+const common = new Set("a an the i you to of in is are am it be on this that and your can please for from with as was by here how which my me currently".split(" "));
+const opposite = /\b(?:not|never|without|cannot|disabled|closed|failed|private|unavailable)\b/i;
+// These terms change what a visitor would do or what the application has done.
+const consequential = /\b(?:delete|remove|archive|charge|refund|pay|publish|send|share|export|disable|enable|cancel|completed|succeeded|failed|automatically|always|never|new)\b/gi;
+const liveWording = /\b(?:currently|right now|on (?:your|the current) screen|you(?:’|')re on|appears (?:open|closed|enabled|disabled))\b/i;
+const unsafeMarkup = /[<>\x00-\x09\x0b-\x1f]|\b(?:https?|javascript|mailto|data):|\]\(|\[\[/iu;
+function supported(text, evidence) {
+    const haystack = evidence.map(item => item.text).join(" ");
+    const available = words(haystack);
+    const significant = words(text).filter(word => !common.has(word) && word.length > 2);
+    const numbers = text.match(/\b\d+(?:\.\d+)?\b/g) ?? [];
+    const supportedNumbers = haystack.match(/\b\d+(?:\.\d+)?\b/g) ?? [];
+    if (numbers.some(value => !supportedNumbers.includes(value)))
+        return false;
+    if (opposite.test(haystack) !== opposite.test(text))
+        return false;
+    const conditions = /\b(?:if|unless|only if|provided|requires|with approval)\b/i;
+    if (conditions.test(haystack) && !conditions.test(text))
+        return false;
+    if (evidence.every(item => item.live)) {
+        const states = text.toLowerCase().match(/\b(?:open|closed|visible|enabled|disabled|required|completed|cancelled|paused|blocked)\b/g) ?? [];
+        if (states.some(state => !available.includes(state)))
+            return false;
+    }
+    const operational = text.toLowerCase().match(consequential) ?? [];
+    if (operational.some(term => !available.includes(term)))
+        return false;
+    const labels = [...text.matchAll(/[“"]([^”"]+)[”"]/gu)].map(match => match[1].toLowerCase());
+    if (labels.some(label => !haystack.toLowerCase().includes(label)))
+        return false;
+    const overlaps = significant.filter(term => available.some(word => word === term ||
+        term.length > 4 && word.length > 4 && word.replace(/(?:s|ing|ed)$/, "") === term.replace(/(?:s|ing|ed)$/, ""))).length;
+    return overlaps >= Math.min(2, significant.length) && overlaps >= Math.ceil(significant.length * 0.4) && significant.length > 0;
+}
+export async function validateResponse(raw, evidence, signal) {
+    let output;
+    const fenced = /^\s*```(?:json)?\s*\n([\s\S]+?)\n\s*```\s*$/i.exec(raw);
+    try {
+        output = JSON.parse(fenced?.[1] ?? raw);
+    }
+    catch {
+        return undefined;
+    }
+    const result = finalResponse.safeParse(output);
+    if (!result.success)
+        return undefined;
+    const approved = new Set();
+    const citations = new Map();
+    const lines = [];
+    const freshness = new Map();
+    for (const line of result.data.lines) {
+        signal.throwIfAborted();
+        if (unsafeMarkup.test(line.text))
+            continue;
+        if (!("evidence" in line)) {
+            if (liveWording.test(line.text) || line.kind === "clarification" && !/[?？؟]$/.test(line.text))
+                continue;
+            lines.push(line.text);
+            continue;
+        }
+        const refs = line.evidence.map(id => evidence.get(id));
+        if (refs.some(item => !item))
+            continue;
+        const found = refs;
+        if ((line.kind === "live" || liveWording.test(line.text)) && !found.every(item => item.live))
+            continue;
+        if (!supported(line.text, found))
+            continue;
+        for (const item of found)
+            if (!freshness.has(item))
+                freshness.set(item, !item.current || await item.current());
+        if (found.some(item => !freshness.get(item)))
+            continue;
+        lines.push(line.text);
+        line.evidence.forEach(id => approved.add(id));
+        for (const { citation } of found)
+            if (citation)
+                citations.set(citation.documentId, citation);
+    }
+    return { message: lines.join("\n"), approved, citations: [...citations.values()],
+        proposal: result.data.proposal, rejectedLines: result.data.lines.length - lines.length };
+}
+//# sourceMappingURL=grounding.js.map

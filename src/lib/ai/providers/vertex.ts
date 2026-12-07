@@ -1,6 +1,7 @@
 import { googleTextBody, googleTextChunk, readTextStream, type TextDelta } from "./textStream.js";
 import { GoogleAuth } from "google-auth-library";
-import type { AiGenerateInput, AiGenerateResult, AiProvider } from "./types.js";
+import { AiAgentProviderError, type AiAgentInput, type AiGenerateInput, type AiGenerateResult, type AiProvider } from "./types.js";
+import { googleAgentTurn } from "./googleAgent.js";
 
 export class VertexAiProvider implements AiProvider {
   readonly name = "vertex" as const;
@@ -12,6 +13,15 @@ export class VertexAiProvider implements AiProvider {
     private readonly location: string,
     private readonly fetcher: typeof fetch = fetch,
   ) {}
+
+  async agentTurn(input: AiAgentInput) {
+    const token = await this.auth.getClient().then(client => client.getAccessToken()).catch(() => null);
+    input.signal.throwIfAborted();
+    if (!token?.token) throw new AiAgentProviderError("credentials");
+    const host = this.location === "global" ? "aiplatform.googleapis.com" : `${this.location}-aiplatform.googleapis.com`;
+    const endpoint = `https://${host}/v1/projects/${encodeURIComponent(this.project)}/locations/${encodeURIComponent(this.location)}/publishers/google/models/${encodeURIComponent(this.model)}:generateContent`;
+    return googleAgentTurn(this.name, this.model, this.fetcher, endpoint, { authorization: `Bearer ${token.token}` }, input);
+  }
 
   async streamText(input: AiGenerateInput, onDelta: TextDelta): Promise<AiGenerateResult> {
     const client = await this.auth.getClient();

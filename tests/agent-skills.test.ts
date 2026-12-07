@@ -7,6 +7,7 @@ import type { AiProvider } from "../src/lib/ai/providers/types.js";
 import type { KnowledgeEmbedder } from "../src/lib/knowledge/embeddings.js";
 import { processSkillIndex } from "../src/lib/skills/registry.js";
 import { retrieveSkills } from "../src/lib/skills/retrieval.js";
+import { scriptedGeoTurn } from "./fixtures/geo-model.js";
 import { createTestApp, signup } from "./helpers.js";
 
 const origin = "https://example.test";
@@ -27,7 +28,7 @@ describe("Agent skills", () => {
 
   beforeEach(async () => {
     generate.mockReset();
-    ctx = await createTestApp({ aiProvider: { name: "mock", model: "suggest", generate }, knowledgeEmbedder: null });
+    ctx = await createTestApp({ aiProvider: { name: "mock", model: "suggest", generate, agentTurn: scriptedGeoTurn }, knowledgeEmbedder: null });
     const owner = await signup(ctx.app);
     orgId = owner.org.id;
     headers = { authorization: `Bearer ${owner.accessToken}` };
@@ -89,15 +90,15 @@ describe("Agent skills", () => {
     const match = (await list())[0];
     const scope = { orgId, siteId };
     const hybrid = await retrieveSkills(ctx.db, scope, [match.id], "I need to bill a customer", { origin }, embedding, signal);
-    expect(hybrid.selected?.id).toBe(match.id);
+    expect(hybrid.eligibleActions[0]?.id).toBe(match.id);
     expect(hybrid.embeddingTokens).toBe(12);
     const unauthorized = await retrieveSkills(ctx.db, { ...scope, orgId: other.org.id }, [match.id], metadata.name, { origin }, embedding, signal);
-    expect(unauthorized.selected).toBeUndefined();
+    expect(unauthorized.eligibleActions).toEqual([]);
     const disallowed = await retrieveSkills(ctx.db, scope, [match.id], metadata.name, { permitted: false, inspect: true }, null, signal);
     expect(disallowed.candidates[0]).toMatchObject({ eligible: false, reason: "widget_targeting" });
     const failedEmbedding = { ...embedding, embed: async () => { throw new Error("offline"); } };
     const keyword = await retrieveSkills(ctx.db, scope, [match.id], metadata.name, {}, failedEmbedding, signal);
-    expect(keyword.selected?.id).toBe(match.id);
+    expect(keyword.eligibleActions[0]?.id).toBe(match.id);
     expect(keyword.degraded).toBe(true);
   });
 
@@ -126,14 +127,14 @@ describe("Agent skills", () => {
     expect((await list())[0]).toMatchObject({ status: "pending", id: old.id, guideVersionId: newer.json().publishedVersionId });
     await processSkillIndex(ctx.db, null, signal);
     const query = () => retrieveSkills(ctx.db, { orgId, siteId }, [old.id], metadata.name, { origin }, null, signal);
-    expect((await query()).selected?.id).toBe(old.id);
+    expect((await query()).eligibleActions[0]?.id).toBe(old.id);
     expect((await publish(draft.id)).statusCode).toBe(200);
     expect((await list())[0].status).toBe("unavailable");
-    expect((await query()).selected).toBeUndefined();
+    expect((await query()).eligibleActions).toEqual([]);
     expect((await publish(draft.id, approved)).statusCode).toBe(200);
     await processSkillIndex(ctx.db, null, signal);
     expect((await send("POST", `/experiences/${draft.id}/pause`)).statusCode).toBe(200);
-    expect((await query()).selected).toBeUndefined();
+    expect((await query()).eligibleActions).toEqual([]);
     const [paused] = await list();
     expect((await send("PUT", path, { guideVersionId: paused.guideVersionId, expectedRevision: paused.revision, skill: { enabled: false } })).statusCode).toBe(200);
     expect((await list())[0].status).toBe("disabled");
@@ -160,6 +161,7 @@ describe("Agent skills", () => {
     const geo = (await send("POST", "/experiences", { kind: "widget", widgetType: "geo_agent", builderMode: "geo_agent", name: "Geo" })).json();
     const definition = geo.draftVersion.definition;
     definition.geoAgent.skillIds = [skill.id];
+    definition.geoAgent.guidance = { enabled: true, collapseOnStart: true, reopenOnEnd: true };
     const configured = await send("PATCH", `/experiences/${geo.id}`, { definition, revision: geo.draftVersion.revision });
     expect(configured.statusCode, configured.body).toBe(200);
     const previewPath = `/experiences/${geo.id}/geo-agent/preview`;
@@ -183,14 +185,14 @@ describe("Agent skills", () => {
     expect(turn.statusCode, turn.body).toBe(200);
     const result = JSON.parse(turn.body.trim().split("\n").at(-1)!).result;
     expect(result).toEqual({ schemaVersion: 1, conversationId: conversation.json().conversationId, messageId: expect.any(String),
-      actions: [], citations: [], message: metadata.description });
+      actions: [expect.objectContaining({ type: "start_guide", actionId: expect.any(String) })], citations: [], message: metadata.description });
     expect(turn.body).not.toContain(skill.id);
     const [row] = await ctx.db.select().from(geoAgentTurns).where(eq(geoAgentTurns.id, result.messageId));
     expect(row.skillDiagnostics?.recommendation).toMatchObject({ decision: "recommend_skill", skillId: skill.id });
     const history = await ctx.app.inject({ method: "GET", url: endpoint + qs, headers: visitor });
     expect(history.statusCode).toBe(200);
     expect(history.body).not.toContain(skill.id);
-    expect(history.body).toContain('"actions":[]');
+    expect(history.json().messages[0].answer.actions).toEqual(result.actions);
   });
   it("requires a signed identity that satisfies the guide audience in visitor simulation", async () => {
     const draft = await guide();
@@ -215,6 +217,7 @@ describe("Agent skills", () => {
     const { privateKey, publicKey } = generateKeyPairSync("ed25519");
     config.identityPublicKey = publicKey.export({ type: "spki", format: "pem" }).toString();
     config.skillIds = [skill.id];
+    config.guidance = { enabled: true, collapseOnStart: true, reopenOnEnd: true };
     const token = (iss: string, sub: string) => {
       const encoded = [JSON.stringify({ alg: "EdDSA" }), JSON.stringify({ iss, sub, aud: "movcues-geo-agent", exp: Math.floor(Date.now() / 1000) + 120 })]
         .map(value => Buffer.from(value).toString("base64url")).join(".");

@@ -2,10 +2,21 @@ import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { knowledgeChunks as chunks, knowledgeDocuments as documents, knowledgeSources as sources } from "../../db/schema.js";
 import { validateVectors } from "./embeddings.js";
 const commonWords = new Set(["how", "what", "when", "where", "would", "could", "should", "about", "the", "and", "that", "this", "are", "can", "does", "have", "with", "from", "into", "for", "you", "your", "find", "please", "need", "want", "help", "trying", "just", "show", "mine", "some", "tell"]);
+function knowledgeQueryScope(query) {
+    return and(eq(sources.orgId, query.orgId), eq(sources.siteId, query.siteId), eq(sources.enabled, true), query.publicOnly ? eq(sources.visibility, "public") : undefined, query.sourceIds ? inArray(sources.id, query.sourceIds) : undefined, eq(documents.revision, sources.activeRevision), sql `NOT EXISTS (SELECT 1 FROM json_each(${sources.excludedKeys}) WHERE value = ${documents.key})`);
+}
+export async function currentPublicChunk(db, query, chunkId) {
+    if (query.sourceIds?.length === 0)
+        return false;
+    const [row] = await db.select({ id: chunks.id }).from(sources)
+        .innerJoin(documents, eq(documents.sourceId, sources.id)).innerJoin(chunks, eq(chunks.documentId, documents.id))
+        .where(and(knowledgeQueryScope({ ...query, publicOnly: true }), eq(chunks.id, chunkId))).limit(1);
+    return !!row;
+}
 export async function retrieveKnowledge(db, embedder, query) {
     if (query.sourceIds?.length === 0)
         return { matches: [], embeddingTokens: 0 };
-    const scope = and(eq(sources.orgId, query.orgId), eq(sources.siteId, query.siteId), eq(sources.enabled, true), query.publicOnly ? eq(sources.visibility, "public") : undefined, query.sourceIds ? inArray(sources.id, query.sourceIds) : undefined, eq(documents.revision, sources.activeRevision), sql `NOT EXISTS (SELECT 1 FROM json_each(${sources.excludedKeys}) WHERE value = ${documents.key})`);
+    const scope = knowledgeQueryScope(query);
     const select = {
         documentId: documents.id, title: documents.title, url: documents.url, chunkId: chunks.id,
         sourceId: sources.id, heading: chunks.heading, content: chunks.content, key: documents.key,

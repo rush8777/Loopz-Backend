@@ -1,4 +1,5 @@
 import { googleTextBody, googleTextChunk, readTextStream } from "./textStream.js";
+import { googleAgentTurn } from "./googleAgent.js";
 /** Google AI Studio / Gemini Developer API provider authenticated with an API key. */
 export class GeminiApiProvider {
     model;
@@ -9,6 +10,10 @@ export class GeminiApiProvider {
         this.model = model;
         this.apiKey = apiKey;
         this.fetcher = fetcher;
+    }
+    agentTurn(input) {
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.model)}:generateContent`;
+        return googleAgentTurn(this.name, this.model, this.fetcher, endpoint, { "x-goog-api-key": this.apiKey }, input);
     }
     async streamText(input, onDelta) {
         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.model)}:streamGenerateContent?alt=sse`;

@@ -1,0 +1,47 @@
+import type { Db } from "../../../db/client.js";
+import type { AiProvider } from "../../ai/providers/types.js";
+import type { InterfaceDefinition, InterfaceObservation } from "../../interfaceKnowledge/contracts.js";
+import type { NavigationGraph } from "../../interfaceKnowledge/navigation.js";
+import type { KnowledgeEmbedder } from "../../knowledge/embeddings.js";
+import type { KnowledgeScope } from "../../knowledge/retrieval.js";
+import type { GeoAgentConfig } from "../config.js";
+import type { WalkthroughContext } from "../evidence.js";
+
+export type AgentPage = { id: string; name: string; route: string; revision: string; definition: InterfaceDefinition };
+export type AgentOptions = {
+  db: Db;
+  scope: KnowledgeScope;
+  config: GeoAgentConfig;
+  provider: AiProvider | null;
+  embedder: KnowledgeEmbedder | null;
+  question: string;
+  history: readonly { question: string; message: string }[];
+  signal: AbortSignal;
+  onDelta(text: string): void;
+  page?: AgentPage;
+  navigation?: () => Promise<NavigationGraph>;
+  task?: () => Promise<TaskProgress | undefined>;
+  productContext?: WalkthroughContext;
+  screen?: {
+    available: boolean;
+    consent: boolean;
+    observedAt?: number;
+    observation?: Pick<InterfaceObservation, "elements" | "structure">;
+    current(): Promise<boolean>;
+  };
+  access: {
+    origin?: string;
+    pageUrl?: string;
+    siteName?: string;
+    verifiedIdentity?: string;
+    permitted: boolean;
+    preview?: boolean;
+    canStart: boolean;
+    hasActiveGuidance?: boolean;
+  };
+};
+
+export type TaskProgress = {
+  status: string; objective?: string; instruction?: string; step: number; total?: number;
+  completed?: number; remaining?: number;
+};
