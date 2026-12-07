@@ -169,8 +169,12 @@ export const siteExperienceTemplates = sqliteTable("site_experience_templates", 
   siteId: text("site_id").notNull().references(() => sites.id, { onDelete: "cascade" }),
   name: text("name").notNull(),
   layout: text("layout", { mode: "json" }).notNull().$type<import("../lib/experiences/layoutTemplate.js").ExperienceLayout>(),
+  defaultComponent: text("default_component").$type<import("../lib/themes/types.js").ThemeComponent>(),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(sql`(unixepoch('now') * 1000)`),
-}, table => [uniqueIndex("site_experience_templates_name_idx").on(table.siteId, table.name)]);
+}, table => [
+  uniqueIndex("site_experience_templates_name_idx").on(table.siteId, table.name),
+  uniqueIndex("site_experience_templates_default_idx").on(table.siteId, table.defaultComponent),
+]);
 
 /** Billing belongs to the organization. Provider identifiers are stored here,
  * but plan policy remains internal and provider-neutral. */

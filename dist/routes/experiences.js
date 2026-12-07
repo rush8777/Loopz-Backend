@@ -1,3 +1,4 @@
+import { handleEditorAiChat } from "./editor-ai-chat.js";
 import { defaultThemeLayoutKey } from "../lib/themes/presentation.js";
 import { generateSurveyProposal } from "../lib/experiences/structuredSurveyAi.js";
 import { deliveryConfig, geoAgentConfig } from "../lib/geoAgent/config.js";
@@ -9,7 +10,7 @@ import { GUIDE_CAPTURE_PLACEHOLDER, isPendingGuideCapture } from "../lib/experie
 import { env } from "../config.js";
 import { DraftWriteError, onsiteCompatible, saveExperienceDraft, validateReferences, assertNewDefinitionFeatures } from "../lib/experiences/draftWrites.js";
 import crypto from "node:crypto";
-import { and, desc, eq, gte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { aiProviderUsage, experienceEditorSessions, guideCaptureCheckpoints, experiences, experienceVersions, pageDefinitions, sites, siteExperienceTemplates, siteStylePresets, siteThemes } from "../db/schema.js";
 import { authenticate } from "../middleware/authenticate.js";
@@ -397,10 +398,61 @@ const PREVIEW_TARGET = { primarySelector: "#theme-preview-target", fallbackSelec
 function savedTemplateSummary(template) {
     const { layout } = template;
     return {
-        id: template.id, name: template.name, version: 1, category: layout.kind, description: "Saved layout",
+        id: template.id, name: template.name, version: 1, category: layout.kind, description: layout.visual ? "Saved design" : "Saved layout",
+        ...(template.defaultComponent && { defaultComponent: template.defaultComponent }),
         ...(layout.kind === "widget" ? { widgetType: layout.widgetType } : layout.kind === "survey" ? { widgetType: "survey" } : {}),
         accent: "#4f46e5", surface: "#f8fafc", preset: "modern",
     };
+}
+function layoutComponent(layout) {
+    return layout.kind === "widget" ? layout.widgetType : layout.kind;
+}
+function applyReusableVisual(layout, selected) {
+    if (!layout?.visual)
+        return selected;
+    const state = structuredClone(selected.state);
+    // The saved composition owns the layout. It inherits the brand tokens
+    // without a legacy theme presentation substituting a different design.
+    delete state.baseTokens.presentations;
+    delete state.templateTokens.presentations;
+    state.overrides = structuredClone(layout.visual.overrides);
+    const tokens = structuredClone(state.baseTokens);
+    const overrides = state.overrides;
+    if (overrides.primary) {
+        tokens.colors.primary = overrides.primary;
+        if (tokens.shared?.primaryButton)
+            tokens.shared.primaryButton.background = overrides.primary;
+    }
+    if (overrides.secondary)
+        tokens.colors.surface = overrides.secondary;
+    if (overrides.background)
+        tokens.colors.background = overrides.background;
+    if (overrides.text)
+        tokens.colors.text = overrides.text;
+    if (overrides.bodyFontFamily)
+        tokens.typography.bodyFontFamily = overrides.bodyFontFamily;
+    if (overrides.headingFontFamily)
+        tokens.typography.headingFontFamily = overrides.headingFontFamily;
+    if (overrides.bodyFontSize)
+        tokens.typography.bodyFontSize = overrides.bodyFontSize;
+    if (overrides.headingFontSize)
+        tokens.typography.headingFontSize = overrides.headingFontSize;
+    if (overrides.radius !== undefined)
+        tokens.radii = {
+            sm: overrides.radius / 2, md: overrides.radius, lg: Math.min(100, overrides.radius * 1.5),
+        };
+    if (overrides.buttonRadius !== undefined) {
+        tokens.radii.md = overrides.buttonRadius;
+        if (tokens.shared?.primaryButton)
+            tokens.shared.primaryButton.radius = overrides.buttonRadius;
+        if (tokens.shared?.secondaryButton)
+            tokens.shared.secondaryButton.radius = overrides.buttonRadius;
+    }
+    if (overrides.shadow)
+        tokens.shadows = { sm: overrides.shadow, md: overrides.shadow };
+    if (overrides.spacing !== undefined)
+        tokens.spacing = overrides.spacing;
+    return { tokens, state };
 }
 function matchesLayout(layout, kind, widgetType) {
     if (kind === "widget" && widgetType === "survey")
@@ -408,41 +460,49 @@ function matchesLayout(layout, kind, widgetType) {
     return layout.kind === kind && (layout.kind !== "widget" || layout.widgetType === widgetType);
 }
 const themePreviewSamples = new Map();
-function themePreview(component, theme) {
+function themePreview(component, theme, saved) {
     if (component === "geo_agent") {
         const config = geoAgentConfig.parse({ schemaVersion: 1, themeSnapshot: theme, appearance: {
                 name: "Geo Agent", theme: "light", brandColor: /^#[0-9a-f]{6}$/i.test(theme.colors.primary) ? theme.colors.primary : "#2563eb",
                 welcome: "Hi! How can I help?", launcher: "label",
             } });
         return { id: component, versionId: "theme-preview", kind: "widget", widgetType: "geo_agent", priority: 0,
-            definition: { configuration: deliveryConfig(config) } };
+            definition: { configuration: deliveryConfig(config) }, templateName: "Geo Agent", customDefault: false };
     }
     const tokens = authoringThemeSnapshot(theme, component);
     const kind = component === "guide" || component === "checklist" ? component : "widget";
     const widgetType = kind === "widget" ? component : null;
-    const template = templatesFor(kind, widgetType)[0];
+    const template = saved ? savedTemplateSummary(saved) : templatesFor(kind, widgetType)[0];
     const sampleKey = component === "modal" && theme.surfaceFinish === "glass" ? "modal-glass" : component;
-    let sample = themePreviewSamples.get(sampleKey);
+    let sample = saved ? undefined : themePreviewSamples.get(sampleKey);
     if (!sample) {
         const base = initialDefinition(kind, widgetType, [], undefined, "onsite");
-        const definition = instantiateTemplate(base, kind, widgetType, template?.id ?? "blank", tokens);
+        const definition = saved ? base : instantiateTemplate(base, kind, widgetType, template?.id ?? "blank", tokens);
+        if (saved)
+            applyExperienceLayout(definition, saved.layout);
         let stepId;
         if ("steps" in definition) {
             const step = definition.steps.find(step => step.pattern === "anchored_card") ?? definition.steps[0];
-            step.pattern = "anchored_card";
-            step.target = PREVIEW_TARGET;
-            step.builder = onsiteBuilder(step.content, "anchored_card");
+            if (!saved) {
+                step.pattern = "anchored_card";
+                step.builder = onsiteBuilder(step.content, "anchored_card");
+            }
+            if (step.pattern !== "modal")
+                step.target = PREVIEW_TARGET;
             stepId = step.id;
         }
         if ("content" in definition && (widgetType === "anchored_card" || widgetType === "hotspot"))
             definition.target = PREVIEW_TARGET;
         sample = { definition, stepId };
-        themePreviewSamples.set(sampleKey, sample);
+        if (!saved)
+            themePreviewSamples.set(sampleKey, sample);
     }
     const definition = structuredClone(sample.definition);
-    const { state } = visualTheme(template ?? null, component, { source: "site" }, tokens);
-    applyDesign(definition, { ...themedDesign(tokens), ...(widgetType ? { size: defaultWidgetSize(widgetType) } : {}) }, state, template?.id);
-    return { id: component, versionId: "theme-preview", kind, widgetType, definition, stepId: sample.stepId };
+    const selected = applyReusableVisual(saved?.layout, visualTheme(template ?? null, component, { source: "site" }, tokens));
+    const size = saved?.layout.visual?.size ?? (widgetType ? defaultWidgetSize(widgetType) : undefined);
+    applyDesign(definition, { ...themedDesign(selected.tokens), ...(size && { size }) }, selected.state, template?.id);
+    return { id: component, versionId: "theme-preview", kind, widgetType, definition, stepId: sample.stepId,
+        templateName: template?.name, customDefault: Boolean(saved) };
 }
 async function serializeExperience(db, row) {
     const versions = await db.select().from(experienceVersions).where(eq(experienceVersions.experienceId, row.id)).orderBy(desc(experienceVersions.versionNumber));
@@ -570,6 +630,30 @@ export function registerExperienceRoutes(app, db, aiProvider) {
         const layouts = await db.select().from(siteExperienceTemplates).where(eq(siteExperienceTemplates.siteId, site.id)).orderBy(desc(siteExperienceTemplates.createdAt));
         return reply.send({ templates: layouts.map(savedTemplateSummary) });
     });
+    app.put("/orgs/:orgId/sites/:siteId/saved-experience-templates/:templateId/default", {
+        preHandler: [authenticate, requireOrgRole(db, "ADMIN")],
+    }, async (request, reply) => {
+        const { siteId, templateId } = request.params;
+        const site = await loadSiteInOrg(db, siteId, request.membership.orgId);
+        if (!site)
+            return reply.code(404).send({ error: "site_not_found" });
+        const input = z.object({ enabled: z.boolean() }).strict().safeParse(request.body);
+        if (!input.success)
+            return reply.code(400).send({ error: "invalid_body" });
+        const updated = await runEntitlementTransaction(db, async (tx) => {
+            const target = and(eq(siteExperienceTemplates.siteId, site.id), eq(siteExperienceTemplates.id, templateId));
+            const [template] = await tx.select().from(siteExperienceTemplates).where(target).limit(1);
+            if (!template)
+                return;
+            const component = layoutComponent(template.layout);
+            if (input.data.enabled) {
+                await tx.update(siteExperienceTemplates).set({ defaultComponent: null }).where(and(eq(siteExperienceTemplates.siteId, site.id), eq(siteExperienceTemplates.defaultComponent, component)));
+            }
+            await tx.update(siteExperienceTemplates).set({ defaultComponent: input.data.enabled ? component : null }).where(target);
+            return tx.select().from(siteExperienceTemplates).where(eq(siteExperienceTemplates.siteId, site.id)).orderBy(desc(siteExperienceTemplates.createdAt));
+        });
+        return updated ? reply.send({ templates: updated.map(savedTemplateSummary) }) : reply.code(404).send({ error: "template_not_found" });
+    });
     app.delete("/orgs/:orgId/sites/:siteId/saved-experience-templates/:templateId", { preHandler: [authenticate, requireOrgRole(db, "ADMIN")] }, async (request, reply) => {
         const { siteId, templateId } = request.params;
         const site = await loadSiteInOrg(db, siteId, request.membership.orgId);
@@ -588,7 +672,7 @@ export function registerExperienceRoutes(app, db, aiProvider) {
             return reply.code(404).send({ error: "experience_not_found" });
         if (row.builderMode !== "onsite")
             return reply.code(409).send({ error: "template_unsupported", message: "Only structured on-site designs can be saved as templates." });
-        const input = z.object({ name: z.string().trim().min(1).max(80), versionId: z.string().min(1).max(100), revision: z.number().int().positive() }).strict().safeParse(request.body);
+        const input = z.object({ name: z.string().trim().min(1).max(80), versionId: z.string().min(1).max(100), revision: z.number().int().positive(), retainCopy: z.boolean().optional(), stepId: z.string().min(1).max(64).optional() }).strict().safeParse(request.body);
         if (!input.success)
             return reply.code(400).send({ error: "invalid_body" });
         const [version] = await db.select().from(experienceVersions).where(and(eq(experienceVersions.experienceId, row.id), eq(experienceVersions.id, input.data.versionId))).limit(1);
@@ -601,7 +685,7 @@ export function registerExperienceRoutes(app, db, aiProvider) {
             return reply.code(409).send({ error: "template_unsupported" });
         let layout;
         try {
-            layout = captureExperienceLayout(definition.data, row.widgetType);
+            layout = captureExperienceLayout(definition.data, row.widgetType, input.data);
         }
         catch (error) {
             return reply.code(409).send({ error: "template_unsupported", message: error instanceof Error ? error.message : "This design cannot be templated." });
@@ -629,8 +713,10 @@ export function registerExperienceRoutes(app, db, aiProvider) {
         const parsed = siteThemeTokensSchema.safeParse(request.body);
         if (!parsed.success)
             return reply.code(400).send({ error: "invalid_theme_tokens" });
+        const defaults = await db.select().from(siteExperienceTemplates).where(and(eq(siteExperienceTemplates.siteId, site.id), isNotNull(siteExperienceTemplates.defaultComponent)));
+        const byComponent = new Map(defaults.map(template => [template.defaultComponent, template]));
         return reply.send({
-            previews: THEME_COMPONENTS.map(component => themePreview(component, parsed.data)),
+            previews: THEME_COMPONENTS.map(component => themePreview(component, parsed.data, byComponent.get(component))),
             templates: EXPERIENCE_TEMPLATES,
         });
     });
@@ -691,7 +777,7 @@ export function registerExperienceRoutes(app, db, aiProvider) {
             selectedTemplate = savedTemplateSummary(saved);
             layout = saved.layout;
         }
-        const selectedTheme = visualTheme(selectedTemplate, component, theme?.source === "saved" ? undefined : theme, activeTheme, savedStyle);
+        const selectedTheme = applyReusableVisual(layout, visualTheme(selectedTemplate, component, theme?.source === "saved" ? undefined : theme, activeTheme, savedStyle));
         if ("geoAgent" in definition && (savedStyle || activeTheme) && selectedTheme.state.source !== "template") {
             const themeSnapshot = selectedTheme.tokens;
             definition.geoAgent = geoAgentConfig.parse({ ...definition.geoAgent, themeSnapshot,
@@ -702,7 +788,8 @@ export function registerExperienceRoutes(app, db, aiProvider) {
                 applyExperienceLayout(definition, layout);
             else if (!parsed.data.guideCreation)
                 definition = instantiateTemplate(definition, parsed.data.kind, visualType, isLegacyChecklistPreset ? "blank" : parsed.data.template, selectedTheme.tokens);
-            const design = { ...themedDesign(selectedTheme.tokens), ...(parsed.data.kind === "widget" ? { size: defaultWidgetSize(visualType) } : {}) };
+            const size = layout?.visual?.size ?? (parsed.data.kind === "widget" ? defaultWidgetSize(visualType) : undefined);
+            const design = { ...themedDesign(selectedTheme.tokens), ...(size && { size }) };
             applyDesign(definition, design, selectedTheme.state, selectedTemplate?.id);
             if (parsed.data.kind === "checklist" && isChecklistDefinition(definition) && (parsed.data.template === "blank" || isLegacyChecklistPreset))
                 applyOnsiteDocument(definition.builder, createOnsiteChecklistDocument(definition), "checklist", undefined, definition);
@@ -767,16 +854,19 @@ export function registerExperienceRoutes(app, db, aiProvider) {
         const draft = versions.find((version) => version.state === "draft");
         if (!draft)
             return reply.code(409).send({ error: "draft_not_found" });
-        if (parsed.data.definition !== undefined || parsed.data.settings !== undefined) {
+        if (parsed.data.definition !== undefined || parsed.data.settings !== undefined || parsed.data.composition !== undefined) {
             const stored = draft.definition;
             const structuredSurvey = "survey" in stored && stored.survey?.presentation === "structured";
             if (parsed.data.definition !== undefined && row.builderMode !== "grapesjs" && row.builderMode !== "geo_agent" && !structuredSurvey)
                 return reply.code(409).send({ error: "builder_mode_mismatch" });
+            if (parsed.data.composition !== undefined && (row.builderMode !== "onsite" || structuredSurvey || isPendingGuideCapture(stored))) {
+                return reply.code(409).send({ error: "builder_mode_mismatch" });
+            }
             if (draft.revision !== parsed.data.revision)
                 return reply.code(409).send({ error: "draft_conflict", currentRevision: draft.revision });
             let candidate = parsed.data.settings
                 ? { ...draft.definition, targeting: parsed.data.settings.targeting }
-                : parsed.data.definition;
+                : parsed.data.composition ?? parsed.data.definition;
             if (parsed.data.settings?.flow) {
                 if (row.builderMode !== "onsite")
                     return reply.code(409).send({ error: "builder_mode_mismatch" });
@@ -805,6 +895,17 @@ export function registerExperienceRoutes(app, db, aiProvider) {
         }
         const [updated] = await db.update(experiences).set({ ...(parsed.data.name ? { name: parsed.data.name } : {}), updatedAt: new Date() }).where(eq(experiences.id, row.id)).returning();
         return reply.send(await serializeExperience(db, updated));
+    });
+    app.post("/orgs/:orgId/sites/:siteId/experiences/:experienceId/flow-ai/chat", {
+        preHandler: [authenticate, requireOrgRole(db, "ADMIN")],
+        config: { rateLimit: { max: 12, timeWindow: "1 minute" } },
+    }, async (request, reply) => {
+        const { siteId, experienceId } = request.params;
+        const site = await loadSiteInOrg(db, siteId, request.membership.orgId);
+        const row = site && await loadExperience(db, site.id, experienceId);
+        if (!site || !row)
+            return reply.code(404).send({ error: "experience_not_found" });
+        return handleEditorAiChat(request, reply, db, aiProvider, site, row, request.user.id, "flow");
     });
     app.post("/orgs/:orgId/sites/:siteId/experiences/:experienceId/survey-proposal", { preHandler: [authenticate, requireOrgRole(db, "ADMIN")] }, async (request, reply) => {
         const { siteId, experienceId } = request.params;

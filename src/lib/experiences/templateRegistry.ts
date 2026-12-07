@@ -1,6 +1,6 @@
 import type { WidgetType } from "./types.js";
 import { VISUAL_PRESETS } from "../themes/presets.js";
-import type { VisualPresetId } from "../themes/types.js";
+import type { ThemeComponent, VisualPresetId } from "../themes/types.js";
 export type { VisualPresetId } from "../themes/types.js";
 
 export type ExperienceTemplateCategory = "widget" | "guide" | "survey" | "checklist";
@@ -17,6 +17,7 @@ export interface ExperienceTemplateSummary {
   accent: string;
   surface: string;
   preset: VisualPresetId;
+  defaultComponent?: ThemeComponent;
 }
 
 /** Bundled and deliberately data-only. Definitions are instantiated by the

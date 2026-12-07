@@ -1,3 +1,4 @@
+import { handleEditorAiChat } from "./editor-ai-chat.js";
 import { registerGuideCaptureRoutes } from "./guide-capture.js";
 import { isPendingGuideCapture } from "../lib/experiences/guideCaptureContract.js";
 import { resolveDeliveryUserId } from "../lib/identity/deliveryIdentity.js";
@@ -5,14 +6,13 @@ import { surveyPath } from "../lib/experiences/surveyLogic.js";
 import { DraftWriteError, saveExperienceDraft } from "../lib/experiences/draftWrites.js";
 import { sendEntitlementError } from "../lib/entitlements/http.js";
 import crypto from "node:crypto";
-import { PassThrough } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import { and, desc, eq, gte, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { runInTransaction } from "../db/transaction.js";
 import type { Db, DbExecutor } from "../db/client.js";
-import { aiConversations, aiMessages, aiProviderUsage, aiToolExecutions, experienceEditorSessions, experienceEvents, experienceImpressions, experiences, experienceVersions, segments, sites, siteExperienceTemplates, siteStylePresets, siteThemes, surveyResponses } from "../db/schema.js";
+import { experienceEditorSessions, experienceEvents, experienceImpressions, experiences, experienceVersions, segments, sites, siteExperienceTemplates, siteStylePresets, siteThemes, surveyResponses } from "../db/schema.js";
 import { env } from "../config.js";
 import { signEditorAccessToken, verifyEditorAccessToken } from "../lib/auth.js";
 import { createSurveyResponseSchema, definitionSchemaFor, impressionSchema, manifestQuerySchema, updateDraftSchema, updateSurveyResponseSchema } from "../lib/experiences/validation.js";
@@ -24,8 +24,6 @@ import { deliveryConfig } from "../lib/geoAgent/config.js";
 import { deliveredChecklist } from "./public-checklists.js";
 import { getOrganizationSubscription, subscriptionIsActive } from "../lib/entitlements/subscription.js";
 import { siteThemeTokensSchema } from "../lib/themes/validation.js";
-import { EditorAiTurnError, editorAiRequestSchema, runEditorAiTurn, validateEditorContextAgainstDraft, validateEditorProposalAgainstDraft } from "../lib/ai/editor.js";
-import { EDITOR_AI_STREAM_MEDIA_TYPE, editorAiStreamFrame, type EditorAiStreamEvent, type EditorAiStreamEventInput } from "../lib/ai/editorProgress.js";
 import { createConfiguredAiProvider, type AiProvider } from "../lib/ai/providers/index.js";
 
 function rawTokenHash(token: string): string {
@@ -441,7 +439,7 @@ export function registerPublicExperienceRoutes(app: FastifyInstance, db: Db, pro
     const [experience] = await db.select().from(experiences).where(eq(experiences.id, session.experienceId)).limit(1);
     if (!experience) return reply.code(404).send({ error: "experience_not_found" });
     const parsed = updateDraftSchema.safeParse(request.body);
-    if (!parsed.success || parsed.data.definition === undefined) return reply.code(400).send({ error: "invalid_body" });
+    if (!parsed.success || parsed.data.definition === undefined || parsed.data.composition !== undefined) return reply.code(400).send({ error: "invalid_body" });
     const definition = definitionSchemaFor(experience.kind as ExperienceKind, experience.widgetType).safeParse(parsed.data.definition);
     if (!definition.success) return reply.code(400).send({ error: "invalid_definition", details: { ...definition.error.flatten(), issues: definition.error.issues } });
     if (experience.kind === "widget" && experience.widgetType && !widgetSizeIsValid(experience.widgetType as WidgetType, definition.data)) return reply.code(400).send({ error: "invalid_widget_size" });
@@ -463,102 +461,12 @@ export function registerPublicExperienceRoutes(app: FastifyInstance, db: Db, pro
     const session = await validateEditorAccess(request, db);
     const { sessionId } = request.params as { sessionId: string };
     if (!session || session.id !== sessionId) return reply.code(401).send({ error: "invalid_editor_access" });
-    if (!aiProvider) return reply.code(503).send({ error: "ai_disabled", message: "Geo is not configured on the backend." });
-    const parsed = editorAiRequestSchema.safeParse(request.body);
-    if (!parsed.success) return reply.code(400).send({ error: "invalid_body", details: parsed.error.flatten() });
-    const [experience] = await db.select().from(experiences).where(and(eq(experiences.id, session.experienceId), eq(experiences.siteId, session.siteId))).limit(1);
-    const [site] = await db.select().from(sites).where(eq(sites.id, session.siteId)).limit(1);
+    const [[experience], [site]] = await Promise.all([
+      db.select().from(experiences).where(and(eq(experiences.id, session.experienceId), eq(experiences.siteId, session.siteId))).limit(1),
+      db.select().from(sites).where(eq(sites.id, session.siteId)).limit(1),
+    ]);
     if (!experience || !site) return reply.code(404).send({ error: "experience_not_found" });
-    if (experience.builderMode !== "onsite" || !["widget", "guide", "checklist"].includes(experience.kind)) return reply.code(409).send({ error: "ai_editor_unsupported" });
-    const guideContext = "guide" in parsed.data.context;
-    const surveyContext = "steps" in parsed.data.context;
-    const checklistContext = "checklist" in parsed.data.context;
-    if (parsed.data.context.experience.id !== experience.id || parsed.data.context.experience.widgetType !== experience.widgetType || guideContext !== (experience.kind === "guide") || surveyContext !== (experience.widgetType === "survey") || checklistContext !== (experience.kind === "checklist")) return reply.code(409).send({ error: "stale_editor_context" });
-    const versions = await db.select().from(experienceVersions).where(eq(experienceVersions.experienceId, experience.id));
-    const draft = versions.find(item => item.state === "draft");
-    if (!draft || draft.revision !== parsed.data.revision) return reply.code(409).send({ error: "draft_conflict", currentRevision: draft?.revision });
-    const serverResources = checklistContext ? {
-      guides: await db.select({ id: experiences.id, name: experiences.name, status: experiences.status }).from(experiences).where(and(eq(experiences.siteId, session.siteId), eq(experiences.kind, "guide"))).limit(200),
-      segments: await db.select({ id: segments.id, name: segments.name }).from(segments).where(eq(segments.siteId, session.siteId)).limit(200),
-    } : undefined;
-    try {
-      validateEditorContextAgainstDraft(draft.definition as ExperienceDefinition, parsed.data, serverResources);
-    } catch (error) {
-      request.log.warn({ err: error, sessionId }, "Editor AI context is stale");
-      return reply.code(409).send({ error: "stale_editor_context", message: error instanceof Error ? error.message : "Editor context no longer matches the draft." });
-    }
-    const dayStart = new Date(); dayStart.setUTCHours(0, 0, 0, 0);
-    const usage = await db.select({ totalTokens: aiProviderUsage.totalTokens }).from(aiProviderUsage).where(and(eq(aiProviderUsage.orgId, site.orgId), gte(aiProviderUsage.createdAt, dayStart)));
-    if (usage.reduce((total, row) => total + row.totalTokens, 0) >= env.AI_DAILY_TOKEN_LIMIT) return reply.code(429).send({ error: "ai_daily_limit", message: "This workspace reached its daily AI usage limit." });
-    let conversation = parsed.data.conversationId ? (await db.select().from(aiConversations).where(and(eq(aiConversations.id, parsed.data.conversationId), eq(aiConversations.siteId, site.id), eq(aiConversations.userId, session.dashboardUserId))).limit(1))[0] : undefined;
-    if (parsed.data.conversationId && !conversation) return reply.code(404).send({ error: "conversation_not_found" });
-    if (!conversation) [conversation] = await db.insert(aiConversations).values({ orgId: site.orgId, siteId: site.id, userId: session.dashboardUserId, title: `Builder: ${experience.name}`.slice(0, 120) }).returning();
-    const now = new Date();
-    const [userMessage] = await db.insert(aiMessages).values({ conversationId: conversation.id, role: "user", content: parsed.data.prompt, createdAt: now }).returning();
-    const [execution] = await db.insert(aiToolExecutions).values({
-      conversationId: conversation.id,
-      messageId: userMessage.id,
-      toolName: "live_editor_generation",
-      status: "running",
-      inputSummary: { promptLength: parsed.data.prompt.length, revision: parsed.data.revision, selectionKind: parsed.data.context.selection.kind },
-      startedAt: now,
-    }).returning();
-    const history = await db.select({ role: aiMessages.role, content: aiMessages.content }).from(aiMessages).where(eq(aiMessages.conversationId, conversation.id)).orderBy(desc(aiMessages.createdAt)).limit(10);
-    const wantsStream = String(request.headers.accept ?? "").toLowerCase().includes(EDITOR_AI_STREAM_MEDIA_TYPE);
-    const startedAt = Date.now(); const abort = new AbortController(); let stream: PassThrough | null = null; let sequence = 0; let terminal = false; let heartbeat: NodeJS.Timeout | undefined;
-    const elapsedMs = () => Math.max(0, Date.now() - startedAt);
-    const writeEvent = (event: EditorAiStreamEventInput) => {
-      if (!stream || terminal) return;
-      const terminalEvent = event.type === "result" || event.type === "error";
-      stream.write(editorAiStreamFrame({ ...event, requestId: execution.id, sequence: ++sequence, elapsedMs: elapsedMs() } as EditorAiStreamEvent));
-      if (terminalEvent) { terminal = true; stream.end(); }
-    };
-    const onIncomingAborted = () => abort.abort(new DOMException("The client disconnected.", "AbortError"));
-    const onOutgoingClose = () => { if (!reply.raw.writableEnded) abort.abort(new DOMException("The client disconnected.", "AbortError")); };
-    if (wantsStream) {
-      stream = new PassThrough();
-      request.raw.once("aborted", onIncomingAborted); reply.raw.once("close", onOutgoingClose);
-      reply.header("cache-control", "no-cache, no-transform").header("x-accel-buffering", "no").type(EDITOR_AI_STREAM_MEDIA_TYPE).send(stream);
-      heartbeat = setInterval(() => writeEvent({ type: "heartbeat" }), 10_000);
-    }
-    try {
-      const definition = draft.definition as ExperienceDefinition;
-      const result = await runEditorAiTurn(aiProvider, parsed.data, history.reverse(), abort.signal, proposal => validateEditorProposalAgainstDraft(draft.definition as ExperienceDefinition, parsed.data, proposal, serverResources), {
-        deadlineMs: env.EDITOR_AI_DEADLINE_MS,
-        theme: "visualTheme" in definition && definition.visualTheme ? definition.design?.theme : undefined,
-        onProgress: progress => writeEvent({ type: "progress", ...progress }),
-      });
-      const finalResult = { conversationId: conversation.id, revision: draft.revision, markdown: result.markdown, proposal: result.proposal };
-      const completedAt = new Date();
-      await Promise.all([
-        db.insert(aiMessages).values({ conversationId: conversation.id, role: "assistant", content: result.markdown, proposal: result.proposal, createdAt: completedAt }),
-        db.insert(aiProviderUsage).values({ orgId: site.orgId, siteId: site.id, userId: session.dashboardUserId, conversationId: conversation.id, provider: result.generation.provider, model: result.generation.model, promptTokens: result.generation.usage.promptTokens, completionTokens: result.generation.usage.completionTokens, totalTokens: result.generation.usage.totalTokens }),
-        db.update(aiToolExecutions).set({ status: "completed", outputSummary: { proposalOperations: result.proposal?.operations.length ?? 0, logicalAttempts: result.generation.logicalAttempts, providerHttpAttempts: result.generation.httpAttempts ?? result.generation.logicalAttempts, phases: result.generation.phases, provider: result.generation.provider, model: result.generation.model, durationMs: elapsedMs(), outcome: result.proposal ? "proposal" : "explanation" }, completedAt }).where(eq(aiToolExecutions.id, execution.id)),
-        db.update(aiConversations).set({ updatedAt: completedAt }).where(eq(aiConversations.id, conversation.id)),
-      ]);
-      if (wantsStream) { writeEvent({ type: "result", result: finalResult }); return reply; }
-      return finalResult;
-    } catch (error) {
-      request.log.error({ err: error, sessionId }, "Editor AI turn failed");
-      const failure = error instanceof Error && error.message.trim() ? error.message : "ai_generation_failed";
-      const generation = error instanceof EditorAiTurnError ? error.generation : undefined;
-      const failedAt = new Date(); const writes: Array<Promise<unknown>> = [
-        db.update(aiToolExecutions).set({ status: abort.signal.aborted ? "cancelled" : "failed", errorCode: error instanceof EditorAiTurnError ? error.code : failure, outputSummary: { logicalAttempts: generation?.logicalAttempts ?? 0, providerHttpAttempts: generation?.httpAttempts ?? 0, phases: generation?.phases, provider: generation?.provider ?? aiProvider.name, model: generation?.model ?? aiProvider.model, durationMs: elapsedMs(), outcome: abort.signal.aborted ? "cancelled" : "failed" }, completedAt: failedAt }).where(eq(aiToolExecutions.id, execution.id)),
-      ];
-      if (generation && generation.usage.totalTokens > 0) writes.push(db.insert(aiProviderUsage).values({ orgId: site.orgId, siteId: site.id, userId: session.dashboardUserId, conversationId: conversation.id, provider: generation.provider, model: generation.model, promptTokens: generation.usage.promptTokens, completionTokens: generation.usage.completionTokens, totalTokens: generation.usage.totalTokens }));
-      await Promise.all(writes);
-      const errorCode = abort.signal.aborted ? "ai_request_cancelled" : error instanceof EditorAiTurnError && error.code === "deadline_exceeded" ? "ai_deadline_exceeded" : "ai_generation_failed";
-      const message = abort.signal.aborted ? "The AI request was canceled."
-        : error instanceof EditorAiTurnError && error.code === "output_invalid" ? "The generated proposal did not pass the editor checks after one focused repair. Your message was preserved; try a more focused request."
-        : error instanceof EditorAiTurnError && error.code === "candidate_too_large" ? failure
-        : `${failure}. Your message was preserved; please retry.`;
-      if (wantsStream) { writeEvent({ type: "error", error: errorCode, conversationId: conversation.id, message }); return reply; }
-      return reply.code(errorCode === "ai_deadline_exceeded" ? 504 : errorCode === "ai_request_cancelled" ? 499 : 502).send({ error: errorCode, conversationId: conversation.id, message: errorCode === "ai_generation_failed" ? `AI request failed: ${message}` : message });
-    } finally {
-      if (heartbeat) clearInterval(heartbeat);
-      request.raw.removeListener("aborted", onIncomingAborted); reply.raw.removeListener("close", onOutgoingClose);
-      if (wantsStream && stream && !terminal) stream.end();
-    }
+    return handleEditorAiChat(request, reply, db, aiProvider, site, experience, session.dashboardUserId, "live");
   });
 
   app.get("/public/experience-editor/:sessionId/layout-templates/:templateId", async (request, reply) => {

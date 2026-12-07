@@ -385,6 +385,7 @@ export const createExperienceSchema = z.object({
 export const updateDraftSchema = z.object({
     name: z.string().trim().min(1).max(200).optional(),
     definition: z.unknown().optional(),
+    composition: z.unknown().optional(),
     settings: z.object({
         targeting: z.union([targetingSchema, checklistTargetingSchema]),
         flow: z.discriminatedUnion("kind", [
@@ -407,11 +408,13 @@ export const updateDraftSchema = z.object({
     }).strict().optional(),
     revision: z.number().int().positive().optional(),
 }).strict().superRefine((value, ctx) => {
-    if (value.name === undefined && value.definition === undefined && value.settings === undefined)
+    if (value.name === undefined && value.definition === undefined && value.settings === undefined && value.composition === undefined)
         ctx.addIssue({ code: "custom", message: "at least one field is required" });
+    if (value.composition !== undefined && (value.definition !== undefined || value.settings !== undefined))
+        ctx.addIssue({ code: "custom", path: ["composition"], message: "composition must be submitted on its own" });
     if (value.definition !== undefined && value.settings !== undefined)
         ctx.addIssue({ code: "custom", path: ["settings"], message: "definition and settings cannot be updated together" });
-    if ((value.definition !== undefined || value.settings !== undefined) && value.revision === undefined)
+    if ((value.definition !== undefined || value.settings !== undefined || value.composition !== undefined) && value.revision === undefined)
         ctx.addIssue({ code: "custom", path: ["revision"], message: "revision is required for draft changes" });
 });
 export const manifestQuerySchema = z.object({
