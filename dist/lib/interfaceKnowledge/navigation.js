@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { interfacePages } from "../../db/schema.js";
 import { isLocationQuestion } from "../geoAgent/highlight.js";
+import { resolveActionIntent } from "../geoAgent/intent.js";
 import { interfaceDefinition } from "./contracts.js";
 import { pageScope } from "./registry.js";
 import { sameInterfaceEnvironment } from "./pageUrl.js";
@@ -55,7 +56,10 @@ export function buildNavigationGraph(pages) {
             || a.to.route.localeCompare(b.to.route)));
     }
     return { pages: pages.map(page => ({ ...page, definition: { ...page.definition,
-                elements: page.definition.elements.filter(control => !control.destination || routes.get(control.destination)) } })), edges };
+                elements: page.definition.elements.filter(control => !control.destination || routes.get(control.destination)) } })), edges, routes };
+}
+export function navigationEvidenceContext(graph, source) {
+    return { related: graph?.edges.get(source)?.map(({ to }) => to), destinations: graph?.routes };
 }
 export function shortestPaths(graph, source) {
     const visited = new Map([[source, []]]);
@@ -89,13 +93,25 @@ function scoreTerms(terms, text) {
 }
 export function planNavigation(graph, source, query) {
     const [question, history] = query.split("\n", 2);
-    if (!isLocationQuestion(question))
+    const intent = resolveActionIntent(question);
+    const destination = intent.intent === "navigate" ? intent.target : "";
+    if (intent.rejected || intent.explanationOnly || !destination && !isLocationQuestion(question))
         return undefined;
-    const terms = tokens(question);
+    const terms = tokens(destination || question);
     if (!terms.size)
         return undefined;
     const prior = tokens(history ?? "");
+    const paths = shortestPaths(graph, source);
     const choices = graph.pages.map(page => {
+        if (destination) {
+            const labels = [page.name, paths.get(page.id)?.at(-1)?.control.label ?? ""];
+            const score = Math.max(...labels.map(label => {
+                const labelTerms = tokens(label);
+                const common = scoreTerms(terms, label);
+                return common < terms.size ? 0 : (labelTerms.size === common ? 100 : 0) + common * 5;
+            }));
+            return { page, score, control: undefined };
+        }
         const pageScore = scoreTerms(terms, page.name) * 5 + scoreTerms(terms, page.definition.description) * 2;
         const controls = page.definition.elements.filter(control => control.readable && !control.destination).map(control => ({
             control, score: scoreTerms(terms, control.label) * 5 + scoreTerms(terms, control.description) * 2,
@@ -106,7 +122,7 @@ export function planNavigation(graph, source, query) {
         return { page, control, score: score + (score >= 5 ? scoreTerms(prior, page.name + " " + (control?.label ?? "")) : 0) };
     }).filter(choice => choice.score >= 5).sort((a, b) => b.score - a.score);
     const best = choices[0];
-    if (!best || best.page.id === source)
+    if (!best || !destination && best.page.id === source)
         return undefined;
     const tied = choices.filter(choice => best.score - choice.score < 2);
     if (tied.length > 1) {
@@ -114,7 +130,9 @@ export function planNavigation(graph, source, query) {
         return { kind: "clarify", message: names.length > 1 ? `Which page do you mean: ${names.join(" or ")}?`
                 : "Which section of the product do you mean?" };
     }
-    const steps = shortestPaths(graph, source).get(best.page.id);
+    if (best.page.id === source)
+        return { kind: "current", message: `You’re already on the ${best.page.name} page.` };
+    const steps = paths.get(best.page.id);
     if (!steps?.length)
         return { kind: "unreachable", message: `Look for ${best.page.name}. I couldn’t verify a route from this page.` };
     const plan = { schemaVersion: 1, destination: best.page, steps, control: best.control };

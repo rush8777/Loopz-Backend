@@ -1,6 +1,6 @@
 import { resolveActionIntent } from "../lib/geoAgent/intent.js";
 import { acceptsNewTask, activeDocumentSteps, graphPlan, taskEvent, taskOffer, taskStatus, wantsAdaptiveTask } from "../lib/geoAgent/task.js";
-import { buildNavigationGraph, eligibleNavigationPages, navigationSummary, planNavigation, shortestPaths } from "../lib/interfaceKnowledge/navigation.js";
+import { buildNavigationGraph, eligibleNavigationPages, navigationEvidenceContext, navigationSummary, planNavigation, shortestPaths } from "../lib/interfaceKnowledge/navigation.js";
 import { canHighlight, highlightAction, highlightId, isLocationQuestion } from "../lib/geoAgent/highlight.js";
 import { consumeScreen, readPolicy, SCREEN_CONSENT_MS, SCREEN_TICKET_MS } from "../lib/interfaceKnowledge/screen.js";
 import { currentInterfacePage } from "../lib/interfaceKnowledge/registry.js";
@@ -16,7 +16,7 @@ import { and, count, desc, eq, gte, inArray, lt, lte, sql } from "drizzle-orm";
 import { z } from "zod";
 import { env } from "../config.js";
 import { runEntitlementTransaction } from "../db/transaction.js";
-import { experienceEvents, experiences, geoAgentConversations as conversations, geoAgentTurns as turns, geoAgentGuidance as guidanceSessions, geoAgentUsage as usage, sites } from "../db/schema.js";
+import { agentSkills, experienceEvents, experiences, geoAgentConversations as conversations, geoAgentTurns as turns, geoAgentGuidance as guidanceSessions, geoAgentUsage as usage, sites } from "../db/schema.js";
 import { issueVisitorToken, loadPublishedAgent, verifyCustomerIdentity, visitorClaims, visitorIsEligible } from "../lib/geoAgent/access.js";
 import { answerFromKnowledge } from "../lib/geoAgent/answer.js";
 import { geoAgentConfig } from "../lib/geoAgent/config.js";
@@ -314,15 +314,17 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 }
                 if (!target)
                     throw new GeoError(410, "highlight_expired");
+                let instruction;
                 if (target.destination) {
                     const targetUrl = new URL(target.destination, runtime.agent.origin);
                     const rules = runtime.agent.definition.targeting.pageRules;
                     const destination = (!rules.length || matchesRules(targetUrl.pathname, rules)) && await approvedPage(tx, runtime, targetUrl.href);
                     if (!destination || destination.route !== target.destination)
                         throw new GeoError(410, "highlight_expired");
+                    instruction = `Select “${target.label}” to open ${destination.name}.`;
                 }
                 const { label, role, container, selectors, parentLabel, destination } = target;
-                return { page: page.route, revision: page.revision, target: { label, role, container, selectors, parentLabel, destination },
+                return { page: page.route, revision: page.revision, target: { label, role, container, selectors, parentLabel, destination }, instruction,
                     expiresAt: Math.min(expiresAt, access.expiresAt, Date.now() + 20_000) };
             });
         });
@@ -607,6 +609,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                     const interfacePage = !revoked && await approvedPage(db, runtime, browserUrl);
                     const validObservation = interfacePage && observed && interfacePage.revision === observed.revision ? observed.data : undefined;
                     const needsGraph = interfacePage && (wantsAdaptiveTask(question) || isLocationQuestion(question)
+                        || resolveActionIntent(question, history, Date.now(), interfacePage.revision).intent === "navigate"
                         || interfacePage.active.elements.some(element => element.readable && element.destination));
                     const registered = needsGraph ? await eligibleNavigationPages(db, { orgId: agent.site.orgId, siteId: agent.site.id }, new URL(browserUrl), !!runtime.claims.identity, path => path === interfacePage.route || !path.includes(":")
                         && (!agent.definition.targeting.pageRules.length || matchesRules(path, agent.definition.targeting.pageRules))) : [];
@@ -615,7 +618,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                         : { id: interfacePage.id, name: interfacePage.name, definition: interfacePage.active });
                     const interfaceContext = current ? { name: current.name, definition: current.definition,
                         observation: validObservation?.elements, structure: validObservation?.structure,
-                        related: (graph?.edges.get(current.id) ?? []).slice(0, 4).flatMap(({ to }) => graph?.pages.find(page => page.id === to.id) ?? []) } : undefined;
+                        ...navigationEvidenceContext(graph, current.id) } : undefined;
                     const taskProgressQuestion = resolveActionIntent(question).intent === "continue_task" || /^how do i continue[?.! ]*$/i.test(question.trim());
                     const currentTask = !revoked && !workflow && taskProgressQuestion && adaptiveTask && taskStatus(adaptiveTask) === "guiding"
                         ? await taskInstruction(db, runtime, adaptiveTask, interfacePage || null) : undefined;
@@ -800,8 +803,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
             && (!evaluation.targeting?.pageRules.length || matchesRules(path, evaluation.targeting.pageRules)))) : undefined;
         const previewCurrent = previewPage && previewGraph?.pages.find(page => page.id === previewPage.id && page.revision === previewPage.revision);
         const interfaceContext = previewCurrent ? { name: previewCurrent.name, definition: previewCurrent.definition,
-            related: (previewGraph?.edges.get(previewCurrent.id) ?? []).slice(0, 4)
-                .flatMap(({ to }) => previewGraph?.pages.find(page => page.id === to.id) ?? []) } : undefined;
+            ...navigationEvidenceContext(previewGraph, previewCurrent.id) } : undefined;
         const result = await answerFromKnowledge({
             db, scope: params, config: permitted ? config : { ...config, sourceIds: [] }, question, provider, embedder,
             publicOnly: true, interfaceContext, interfaceRevision: previewPage?.revision, navigation: previewGraph && previewCurrent ? { graph: previewGraph, source: previewCurrent.id } : undefined, history: evaluation?.priorQuestion ? [{ question: evaluation.priorQuestion, message: "" }] : [],
@@ -833,36 +835,113 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
     app.get(`${adminPath}/metrics`, { preHandler: admin, errorHandler: respondError }, async (request) => {
         const params = request.params;
         await adminAgent(params);
+        const query = z.object({ since: z.iso.datetime().optional(), until: z.iso.datetime().optional(),
+            granularity: z.enum(["hour", "day", "week"]).default("day"), compare: z.enum(["true", "false"]).default("false"),
+        }).parse(request.query);
+        const requestedSince = query.since ? new Date(query.since) : undefined;
+        const until = query.until ? new Date(query.until) : undefined;
+        const day = 86_400_000;
+        const bucketSize = { hour: day / 24, day, week: day * 7 }[query.granularity];
+        const duration = requestedSince && until ? until.getTime() - requestedSince.getTime() : 0;
+        if (Boolean(requestedSince) !== Boolean(until) || requestedSince && (duration <= 0 || duration > 91 * day || duration > 220 * bucketSize)) {
+            throw new GeoError(400, "invalid_metrics_range");
+        }
+        const retentionStart = Date.now() - env.GEO_AGENT_RETENTION_DAYS * day;
+        const partialHistory = requestedSince !== undefined && requestedSince.getTime() < retentionStart;
+        const since = partialHistory ? new Date(retentionStart) : requestedSince;
+        if (until && until.getTime() <= retentionStart) {
+            return { outsideRetention: true, retentionDays: env.GEO_AGENT_RETENTION_DAYS };
+        }
         const scope = and(eq(conversations.siteId, params.siteId), eq(conversations.experienceId, params.experienceId));
-        const [[people], [messages], [guidance]] = await Promise.all([
-            db.select({ conversations: count(), visitors: sql `count(distinct ${conversations.owner})` }).from(conversations).where(scope),
-            db.select({
-                messages: count(), responses: sql `count(case when ${turns.status} = 'completed' then 1 end)`,
-                failed: sql `count(case when ${turns.status} = 'failed' then 1 end)`,
-                helpful: sql `count(case when ${turns.feedback} = 'helpful' then 1 end)`,
-                unhelpful: sql `count(case when ${turns.feedback} = 'unhelpful' then 1 end)`,
-                answeredWithKnowledge: sql `count(case when ${turns.status} = 'completed' and ${turns.retrievedCount} > 0 then 1 end)`,
-                tokens: sql `coalesce(sum(${turns.usedTokens}), 0)`,
-                guidanceRecommendations: sql `count(case when json_extract(${turns.answer}, '$.actions[0].type') = 'start_guide' then 1 end)`,
-                skillRecommendations: sql `count(case when json_extract(${turns.skillDiagnostics}, '$.recommendation.decision') = 'recommend_skill' then 1 end)`,
-                skillClarifications: sql `count(case when json_extract(${turns.skillDiagnostics}, '$.recommendation.decision') = 'clarify' then 1 end)`,
-                skillNoMatches: sql `count(case when json_extract(${turns.skillDiagnostics}, '$.recommendation.decision') = 'insufficient_evidence' then 1 end)`,
-                averageSkillRetrievalMs: sql `avg(json_extract(${turns.skillDiagnostics}, '$.retrievalMs'))`,
-                averageLatencyMs: sql `round(avg(${turns.latencyMs}))`,
-                averageFirstDeltaMs: sql `round(avg(${turns.firstDeltaMs}))`,
-            }).from(turns).innerJoin(conversations, eq(turns.conversationId, conversations.id)).where(scope),
-            db.select({
-                accepted: count(),
-                started: sql `count(${guidanceSessions.startedAt})`,
-                completed: sql `count(case when ${guidanceSessions.state} = 'completed' then 1 end)`,
-                cancelled: sql `count(case when ${guidanceSessions.state} = 'cancelled' then 1 end)`,
-                failed: sql `count(case when ${guidanceSessions.state} = 'failed' then 1 end)`,
-                missingTargets: sql `count(case when ${guidanceSessions.failure} = 'missing_target' then 1 end)`,
-                recoveries: sql `coalesce(sum(${guidanceSessions.recoveries}), 0)`,
-                stepAdvances: sql `coalesce(sum(${guidanceSessions.advances}), 0)`,
-            }).from(guidanceSessions).where(and(eq(guidanceSessions.siteId, params.siteId), eq(guidanceSessions.widgetId, params.experienceId))),
+        const guidanceScope = and(eq(guidanceSessions.siteId, params.siteId), eq(guidanceSessions.widgetId, params.experienceId));
+        const peopleFields = { conversations: count(), visitors: sql `count(distinct ${conversations.owner})` };
+        const responseFields = {
+            helpful: sql `count(case when ${turns.feedback} = 'helpful' then 1 end)`,
+            unhelpful: sql `count(case when ${turns.feedback} = 'unhelpful' then 1 end)`,
+            averageLatencyMs: sql `round(avg(${turns.latencyMs}))`,
+        };
+        const offered = sql `json_extract(${turns.answer}, '$.actions[0].type') = 'start_guide'`;
+        const messageFields = {
+            ...responseFields,
+            messages: count(), responses: sql `count(case when ${turns.status} = 'completed' then 1 end)`,
+            failed: sql `count(case when ${turns.status} = 'failed' then 1 end)`,
+            answeredWithKnowledge: sql `count(case when ${turns.status} = 'completed' and ${turns.retrievedCount} > 0 then 1 end)`,
+            tokens: sql `coalesce(sum(${turns.usedTokens}), 0)`,
+            guidanceRecommendations: sql `count(case when ${offered} then 1 end)`,
+            skillRecommendations: sql `count(case when json_extract(${turns.skillDiagnostics}, '$.recommendation.decision') = 'recommend_skill' then 1 end)`,
+            skillClarifications: sql `count(case when json_extract(${turns.skillDiagnostics}, '$.recommendation.decision') = 'clarify' then 1 end)`,
+            skillNoMatches: sql `count(case when json_extract(${turns.skillDiagnostics}, '$.recommendation.decision') = 'insufficient_evidence' then 1 end)`,
+            averageSkillRetrievalMs: sql `avg(json_extract(${turns.skillDiagnostics}, '$.retrievalMs'))`,
+            averageFirstDeltaMs: sql `round(avg(${turns.firstDeltaMs}))`,
+        };
+        const guidanceFields = {
+            accepted: sql `count(${guidanceSessions.id})`,
+            started: sql `count(${guidanceSessions.startedAt})`,
+            completed: sql `count(case when ${guidanceSessions.state} = 'completed' then 1 end)`,
+            cancelled: sql `count(case when ${guidanceSessions.state} = 'cancelled' then 1 end)`,
+            failed: sql `count(case when ${guidanceSessions.state} = 'failed' then 1 end)`,
+            missingTargets: sql `count(case when ${guidanceSessions.failure} = 'missing_target' then 1 end)`,
+            recoveries: sql `coalesce(sum(${guidanceSessions.recoveries}), 0)`,
+            stepAdvances: sql `coalesce(sum(${guidanceSessions.advances}), 0)`,
+        };
+        const period = (column, start, end) => and(gte(column, start), lt(column, end));
+        const conversationFilter = since && until ? and(scope, period(conversations.createdAt, since, until)) : scope;
+        const turnFilter = (start, end) => and(scope, eq(turns.siteId, params.siteId), period(turns.createdAt, start, end));
+        const currentTurns = since && until ? turnFilter(since, until) : scope;
+        const summary = Promise.all([
+            db.select(peopleFields).from(conversations).where(conversationFilter),
+            db.select(messageFields).from(turns).innerJoin(conversations, eq(turns.conversationId, conversations.id)).where(currentTurns),
+            since && until
+                ? db.select(guidanceFields).from(turns).innerJoin(conversations, eq(turns.conversationId, conversations.id))
+                    .innerJoin(guidanceSessions, eq(guidanceSessions.turnId, turns.id)).where(and(currentTurns, guidanceScope))
+                : db.select(guidanceFields).from(guidanceSessions).where(guidanceScope),
+        ]).then(([[people], [messages], [guidance]]) => ({ ...people, ...messages, guidance }));
+        if (!requestedSince || !since || !until)
+            return summary;
+        const previousStart = new Date(requestedSince.getTime() - duration);
+        const previous = query.compare === "true" && previousStart.getTime() >= retentionStart
+            ? Promise.all([
+                db.select(peopleFields).from(conversations).where(and(scope, period(conversations.createdAt, previousStart, requestedSince))),
+                db.select(responseFields).from(turns).innerJoin(conversations, eq(turns.conversationId, conversations.id))
+                    .where(turnFilter(previousStart, requestedSince)),
+            ]).then(([[people], [responses]]) => ({ ...people, ...responses }))
+            : null;
+        // Shift the weekly boundary to Monday in UTC. The Unix epoch began on Thursday.
+        const offset = query.granularity === "week" ? 3 * day : 0;
+        const bucket = (column) => sql `cast((${column} + ${offset}) / ${bucketSize} as integer) * ${bucketSize} - ${offset}`;
+        const conversationBucket = bucket(conversations.createdAt);
+        const turnBucket = bucket(turns.createdAt);
+        const skillId = sql `coalesce(${guidanceSessions.skillId}, json_extract(${turns.skillDiagnostics}, '$.recommendation.skillId'))`;
+        const question = sql `lower(trim(${turns.question}))`;
+        const questionCount = count();
+        const ranked = (filter) => db.select({ label: question, count: questionCount }).from(turns)
+            .innerJoin(conversations, eq(turns.conversationId, conversations.id)).where(and(currentTurns, filter))
+            .groupBy(question).having(sql `${questionCount} >= 2`).orderBy(desc(questionCount), question).limit(5);
+        const [totals, prior, usageBuckets, responseBuckets, skills, questions, knowledgeGaps] = await Promise.all([
+            summary, previous,
+            db.select({ bucket: conversationBucket, ...peopleFields }).from(conversations).where(conversationFilter).groupBy(conversationBucket),
+            db.select({ bucket: turnBucket, ...responseFields }).from(turns)
+                .innerJoin(conversations, eq(turns.conversationId, conversations.id)).where(currentTurns).groupBy(turnBucket),
+            db.select({ id: skillId, name: sql `json_extract(${agentSkills.metadata}, '$.name')`,
+                recommendations: sql `count(case when ${offered} then 1 end)`,
+                accepted: guidanceFields.accepted, started: guidanceFields.started, completed: guidanceFields.completed, }).from(turns).innerJoin(conversations, eq(turns.conversationId, conversations.id))
+                .leftJoin(guidanceSessions, and(eq(guidanceSessions.turnId, turns.id), guidanceScope))
+                .leftJoin(agentSkills, and(eq(agentSkills.id, skillId), eq(agentSkills.siteId, params.siteId), eq(agentSkills.orgId, params.orgId)))
+                .where(and(currentTurns, offered, sql `${skillId} is not null`)).groupBy(skillId, agentSkills.metadata)
+                .orderBy(desc(sql `count(*)`), skillId),
+            ranked(), ranked(and(eq(turns.status, "completed"), eq(turns.retrievedCount, 0))),
         ]);
-        return { ...people, ...messages, guidance };
+        const usageByBucket = new Map(usageBuckets.map(row => [row.bucket, row]));
+        const responsesByBucket = new Map(responseBuckets.map(row => [row.bucket, row]));
+        const trend = [];
+        for (let time = Math.floor((since.getTime() + offset) / bucketSize) * bucketSize - offset; time < until.getTime(); time += bucketSize) {
+            const people = usageByBucket.get(time);
+            const responses = responsesByBucket.get(time);
+            trend.push({ date: new Date(time).toISOString(), conversations: people?.conversations ?? 0, visitors: people?.visitors ?? 0,
+                helpful: responses?.helpful ?? 0, unhelpful: responses?.unhelpful ?? 0, averageLatencyMs: responses?.averageLatencyMs ?? null });
+        }
+        return { ...totals, previous: prior, trend, skills, questions, knowledgeGaps, retentionDays: env.GEO_AGENT_RETENTION_DAYS,
+            partialHistory };
     });
     let cleanup;
     app.addHook("onReady", async () => {

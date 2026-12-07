@@ -3,6 +3,7 @@ import { answerFromKnowledge } from "../src/lib/geoAgent/answer.js";
 import { geoAgentConfig } from "../src/lib/geoAgent/config.js";
 import { resolveActionIntent } from "../src/lib/geoAgent/intent.js";
 import { interfaceEvidence } from "../src/lib/interfaceKnowledge/reasoning.js";
+import * as retrieval from "../src/lib/geoAgent/adaptiveRetrieval.js";
 import type { Db } from "../src/db/client.js";
 import type { AiProvider } from "../src/lib/ai/providers/types.js";
 
@@ -19,6 +20,61 @@ const base = {
   provider: null, publicOnly: true, embedder: null, history: [],
   signal: new AbortController().signal, onDelta() {}, interfaceRevision: "current",
 };
+
+it("offers guidance for an exact how-to target when the model returns only grounded text", async () => {
+  const approved = fixture(["Dashboard", "Sync workspace", "Workspace actions", "Activity"]);
+  const knowledge = vi.spyOn(retrieval, "retrieveGeoKnowledge").mockResolvedValueOnce({
+    matches: [{ chunkId: "chunk", sourceId: "source", documentId: "doc", title: "Dashboard docs", heading: null,
+      content: "Clicking Sync workspace starts a background job.", url: null, score: 1 }],
+    rounds: 1, extraTimedOut: false,
+  });
+  const generate = vi.fn<AiProvider["generate"]>(async () => ({
+    text: JSON.stringify({ lines: ["Clicking Sync workspace starts a background job. [[K1]]"] }), provider: "mock", model: "local",
+    usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 },
+  }));
+  const result = await answerFromKnowledge({ ...base, interfaceContext: approved,
+    question: "how to sync workspace", history: [{ question: "how to go to dashboard?", message: "I couldn’t find an answer." }],
+    provider: { name: "mock", model: "local", generate } });
+  knowledge.mockRestore();
+  expect(generate).toHaveBeenCalledOnce();
+  expect(result.message).toBe("Clicking Sync workspace starts a background job.");
+  expect(result.highlight).toBe("child");
+});
+
+it("uses a readable Dashboard link for a navigation request before its destination is verified", async () => {
+  const approved = fixture(["Home", "Dashboard", "Main navigation", "Activity"]);
+  approved.definition.elements[2] = { ...approved.definition.elements[2], role: "link", category: "Navigation", description: "Link labeled Dashboard." };
+  const result = await answerFromKnowledge({ ...base, interfaceContext: approved, question: "how to go to dashboard?" });
+  expect(result.message).toContain("I couldn’t verify where it leads.");
+  expect(result.highlight).toBe("child");
+});
+
+it("grounds the model in the verified destination and approved site content without exposing restricted links", async () => {
+  const approved = fixture(["Home", "Workspace settings", "Main navigation", "Activity"]);
+  const link = { ...approved.definition.elements[2], role: "link" as const, category: "Navigation" as const, description: "", destination: "/settings" };
+  approved.definition.elements = [link, { ...link, id: "restricted", label: "Restricted settings", destination: "/restricted" }];
+  const description = "Workspace settings lets you manage billing and integrations.";
+  const settings = { name: "Settings", route: "/settings", definition: { ...approved.definition, elements: [], description } };
+  approved.related = [settings];
+  approved.destinations = new Map([[settings.route, settings]]);
+  const generate = vi.fn<AiProvider["generate"]>(async () => ({
+    text: JSON.stringify({ lines: [`${description} [[I2]]`] }), provider: "mock", model: "local",
+    usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 },
+  }));
+  const result = await answerFromKnowledge({ ...base, interfaceContext: approved, question: "What are workspace settings for?",
+    provider: { name: "mock", model: "local", generate } });
+  const prompt = JSON.parse(generate.mock.calls[0][0].prompt);
+  expect(prompt.excerpts).toEqual([
+    expect.objectContaining({ id: "I1", role: "link", excerpt: expect.stringContaining("“Workspace settings” links to the Settings page.") }),
+    expect.objectContaining({ id: "I2", role: "page", excerpt: description }),
+  ]);
+  expect(prompt).not.toHaveProperty("candidates");
+  expect(result.message).toBe(description);
+  expect(result.highlight).toBeUndefined();
+  const linkAnswer = await answerFromKnowledge({ ...base, interfaceContext: approved, question: "Where does the Workspace settings link go?" });
+  expect(linkAnswer.message).toContain("links to the Settings page.");
+  expect(linkAnswer.highlight).toBeUndefined();
+});
 const followUps = products.flatMap(product => {
   const [, label, parent] = product;
   const question = `How do I ${label.toLowerCase()}?`;

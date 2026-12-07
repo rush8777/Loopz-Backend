@@ -5,6 +5,8 @@ const guidanceRejected = /\b(?:don['’]?t|do\s+not|never|no need to)\s+(?:pleas
 const showFollowUp = /^(?:please )?(?:show me(?: (?:where|it))?|point it out|highlight it)[?!. ]*$/i;
 const verbalTarget = /^(?:how (?:do|can|should) (?:i|we)|how to|what does)\s+(.+?)(?:\s+do)?[?!. ]*$/i;
 const guideFollowUp = /^(?:please )?(?:walk me through|guide me through)(?:\s+(?:it|this|that))?[?!. ]*$/i;
+const navigationPrefix = /^(?:(?:help me (?:get|navigate|go) to|guide me to|take me to)|(?:(?:how (?:do|can|should) (?:i|we)|how to|where (?:do|can|should) i) (?:go to|get to|navigate to|return to|reach)))\s+/i;
+const linkDestinationQuestion = /^(?:where does (.+?) (?:go|lead|take (?:me|us))|what (?:page )?does (.+?) (?:open|link to))[?!. ]*$/i;
 export function isLocationWording(question) {
     const request = question.trim().replace(/^(?:please |can you |could you )/i, "");
     return locationStart.test(request) && !/^show me how\b/i.test(request);
@@ -41,20 +43,23 @@ export function resolveActionIntent(question, history = [], now = Date.now(), re
         if (topic)
             query = `Walk me through ${topic.replace(/[?!. ]+$/, "")}`;
     }
-    const location = isLocationWording(query);
+    const linkQuestion = linkDestinationQuestion.exec(query);
+    const location = !linkQuestion && isLocationWording(query);
+    const destination = query.match(navigationPrefix) ? query.replace(navigationPrefix, "").replace(/^the\s+|[?!. ]+$|\s+page[?!. ]*$/gi, "").trim() : "";
     const intent = rejected ? "explain"
         : /^(?:cancel\b|never ?mind\b|stop\b)/i.test(query) ? "cancel_guidance"
             : /^(?:what(?:['’]s| is)? next|continue|resume|show me the next step|where do i go now)[?!. ]*$/i.test(query) ? "continue_task"
-                : /^(?:help me (?:get|navigate|go) to|guide me to|take me to)\b/i.test(query) ? "navigate"
-                    : /^(?:walk me through|guide me through|show me how|help me)\b/i.test(query) && !location ? "guide_workflow"
-                        : location ? "locate_element"
-                            : /^(?:is|are|what|which)\b.*\b(?:open|closed|expanded|enabled|disabled|visible|required|on my screen)\b/i.test(query) ? "inspect_state"
-                                : "explain";
-    const phrase = location && !/^where (?:can|do|should) i (?!find\b)/i.test(query) && !showFollowUp.test(query) ? query.replace(locationPrefix, "").replace(/[?!. ]+$/, "").trim() : "";
+                : destination ? "navigate"
+                    : linkQuestion ? "explain"
+                        : /^(?:walk me through|guide me through|show me how|help me)\b/i.test(query) && !location ? "guide_workflow"
+                            : location ? "locate_element"
+                                : /^(?:is|are|what|which)\b.*\b(?:open|closed|expanded|enabled|disabled|visible|required|on my screen)\b/i.test(query) ? "inspect_state"
+                                    : "explain";
+    const phrase = destination || linkQuestion?.[1] || linkQuestion?.[2] || (location && !/^where (?:can|do|should) i (?!find\b)/i.test(query) && !showFollowUp.test(query) ? query.replace(locationPrefix, "").replace(/[?!. ]+$/, "").trim() : "");
     const [requested = "", parent = ""] = phrase.split(/\s+(?:inside|under|within|in)\s+/i, 2);
     const primary = requested.replace(/\s+(?:is|are|on (?:this|the current) (?:page|screen))$/i, "").trim();
     const role = primary.match(/\s+(button|link|tab|menuitem|combobox|textbox|checkbox|radio|switch|option)$/i)?.[1].toLowerCase();
-    return { intent, rejected, explanationOnly, query, contextual: query !== request,
+    return { intent, rejected, explanationOnly: explanationOnly || !!linkQuestion, linkQuestion: !!linkQuestion, query, contextual: query !== request,
         unresolvedReference: query === request && (showFollowUp.test(request) || guideFollowUp.test(request)), target: primary.replace(/^the\s+/i, "").replace(/\s+(?:button|link|tab|menuitem|combobox|textbox|checkbox|radio|switch|option)$/i, "")
             .replace(/\s+(?:is|are|on (?:this|the current) (?:page|screen))$/i, "").trim(), parent: parent.replace(/^the\s+/i, "").trim(), role };
 }

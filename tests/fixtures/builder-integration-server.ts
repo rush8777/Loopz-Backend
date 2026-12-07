@@ -45,7 +45,8 @@ const geoProvider: AiProvider = {
       const timer = setTimeout(() => { input.signal?.removeEventListener("abort", abort); resolve(); }, 3000);
       input.signal?.addEventListener("abort", abort, { once: true });
     });
-    delta("Open Billing and choose New invoice. [[K1]]\n");
+    delta(prompt.question === "How to create project?" ? "Choose Create project to open the setup form. [[K1]]\n"
+      : "Open Billing and choose New invoice. [[K1]]\n");
     return { text: "", provider: "mock", model: this.model, usage: { promptTokens: 46, completionTokens: 14, totalTokens: 60 } };
   },
 };

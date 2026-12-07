@@ -100,13 +100,15 @@ export async function answerFromKnowledge(options: {
       outputTokens: usage?.usage.completionTokens ?? 0, firstDeltaMs, totalMs: Math.round(performance.now() - started) },
   });
   const interfaceResult = options.interfaceContext && interfaceEvidence(options.interfaceContext, visitorQuery);
-  const navigation = !productContext && !turn.selected && options.navigation
-    ? planNavigation(options.navigation.graph, options.navigation.source, adaptiveIntent ? `Where can I ${visitorQuery}` : visitorQuery) : undefined;
+  const navigation = !productContext && !turn.selected && !intent.rejected && options.navigation
+    && (intent.intent === "navigate" || !interfaceResult?.exactAction)
+    ? planNavigation(options.navigation.graph, options.navigation.source, adaptiveIntent && intent.intent !== "navigate" ? `Where can I ${visitorQuery}` : visitorQuery) : undefined;
   let usedNavigation: typeof navigation;
   let taskPlan: TaskPlan | undefined;
   const respondWithNavigation = (plan: NonNullable<typeof navigation>) => {
     usedNavigation = plan;
-    if (plan.kind === "planned" && adaptiveIntent && routeFirst && !plan.plan.control) taskPlan = graphPlan(plan.plan);
+    if (plan.kind === "planned" && adaptiveIntent && routeFirst && !plan.plan.control
+      && (intent.intent !== "navigate" || plan.plan.steps.length > 1 || wantsAdaptiveTask(visitorQuery) || /^take me to\b/i.test(visitorQuery))) taskPlan = graphPlan(plan.plan);
     context.response = plan.kind === "clarify" ? "clarification" : "answer";
     flags.add(plan.kind === "clarify" ? "ambiguous_intent" : "grounded");
     add(plan.message);
@@ -191,6 +193,17 @@ export async function answerFromKnowledge(options: {
   if (interfaceResult?.missingTarget && intent.parent) {
     actionDecision.reason = "insufficient_interface_evidence";
   }
+  if (intent.intent === "navigate" && navigation && navigation.kind !== "unreachable") {
+    respondWithNavigation(navigation);
+    return { ...baseResult(), retrievedCount: 0, candidates: [], documentation: [] };
+  }
+  if (intent.intent === "navigate" && interfaceResult?.exactAction && interfaceResult.fallback) {
+    matchedHighlight = interfaceResult.exactAction;
+    context.response = "answer";
+    flags.add("grounded");
+    add(interfaceResult.fallback);
+    return { ...baseResult(), retrievedCount: 0, candidates: [], documentation: [] };
+  }
   if (navigation?.kind === "planned" && routeFirst && (!config.guidance?.enabled || !config.skillIds?.length || /^where\b|^show me where\b/i.test(question.trim()))) {
     respondWithNavigation(navigation);
     return { ...baseResult(), retrievedCount: 0, candidates: [], documentation: [] };
@@ -273,7 +286,7 @@ export async function answerFromKnowledge(options: {
   if (interfaceResult) evidence.push(...interfaceResult.evidence);
   const procedureIndex = procedure ? documents.findIndex(document => document.chunkId === procedure.plan.chunk) : -1;
   const actionCandidates = !intent.rejected && !intent.explanationOnly && !walkthrough && !options.taskContext ? [
-    ...(!interfaceResult?.highlight ? (interfaceResult?.candidates ?? []).map(candidate => ({
+    ...(!interfaceResult?.highlight && !interfaceResult?.exactAction ? (interfaceResult?.candidates ?? []).map(candidate => ({
       type: "highlight_element" as const, ...candidate,
     })) : []),
     ...(!eligible && config.guidance?.enabled && intent.intent !== "locate_element" ? (skills?.eligibleActions ?? []).map((skill, index) => ({
@@ -303,7 +316,10 @@ export async function answerFromKnowledge(options: {
     flags.add("grounded");
     add(text);
   };
-  if (!retrievedCount && !eligible && !walkthrough && interfaceResult?.fallback && !interfaceResult.approximateTarget && (!provider || !actionCandidates.length)) {
+  const hasSiteContent = interfaceResult?.evidence.some(item => item.kind === "interface" &&
+    (item.role === "page" || item.role === "heading" || item.role === "note" || !!item.context?.destination));
+  if (!retrievedCount && !eligible && !walkthrough && interfaceResult?.fallback && !interfaceResult.approximateTarget
+    && (!provider || !actionCandidates.length && !hasSiteContent)) {
     flags.add("grounded");
     add(interfaceResult.fallback);
     matchedHighlight = interfaceResult.highlight;
@@ -458,6 +474,14 @@ export async function answerFromKnowledge(options: {
     const candidate = interfaceResult.candidates.find(item => item.id === interfaceResult.highlight);
     if (candidate && (groundedRefs.has(candidate.ref) || groundedRefs.has(candidate.liveRef)) &&
       ![...groundedRefs].some(ref => /^[IL]/.test(ref) && ref !== candidate.ref && ref !== candidate.liveRef)) matchedHighlight = candidate.id;
+  }
+  if (accepted.length && !taskPlan && !walkthrough && !options.taskContext && interfaceResult?.exactAction) {
+    const target = interfaceResult.candidates.find(candidate => candidate.id === interfaceResult.exactAction);
+    if (target && ![...groundedRefs].some(ref => /^[IL]/.test(ref) && ref !== target.ref && ref !== target.liveRef)) {
+      matchedHighlight = target.id;
+      actionDecision.candidate = target.name;
+      actionDecision.evidenceRef = target.ref;
+    }
   }
   if (accepted.length) context.response = "answer";
   else if (skills?.clarificationSkills?.length && skillAccess) {

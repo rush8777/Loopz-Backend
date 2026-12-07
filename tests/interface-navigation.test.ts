@@ -48,4 +48,13 @@ describe("approved interface navigation", () => {
     expect(shortestPaths(graph, "/").get("/team")?.[0].control.label).toBe("Team navigation");
     expect(planNavigation(graph, "/", "Where can I invite a member?")).toMatchObject({ kind: "clarify" });
   });
+
+  it("understands ordinary navigation questions and verified link aliases", () => {
+    const home = page("Home", "/home", [link("Continue to overview", "/")]);
+    const graph = buildNavigationGraph([home, dashboard, settings, team]);
+    expect(planNavigation(graph, home.id, "how to go to dashboard?")).toMatchObject({ kind: "planned", plan: { destination: { id: dashboard.id } } });
+    expect(planNavigation(graph, home.id, "Take me to Continue to overview")?.kind).toBe("planned");
+    expect(planNavigation(graph, dashboard.id, "How do I go to Team?")).toMatchObject({ kind: "planned", plan: { steps: [expect.anything(), expect.anything()] } });
+    expect(planNavigation(graph, dashboard.id, "How do I get to Dashboard?")?.kind).toBe("current");
+  });
 });

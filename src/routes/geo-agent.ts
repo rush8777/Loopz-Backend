@@ -1,6 +1,6 @@
 import { resolveActionIntent } from "../lib/geoAgent/intent.js";
 import { acceptsNewTask, activeDocumentSteps, graphPlan, taskEvent, taskOffer, taskStatus, wantsAdaptiveTask, type AdaptiveTask } from "../lib/geoAgent/task.js";
-import { buildNavigationGraph, eligibleNavigationPages, navigationSummary, planNavigation, shortestPaths } from "../lib/interfaceKnowledge/navigation.js";
+import { buildNavigationGraph, eligibleNavigationPages, navigationEvidenceContext, navigationSummary, planNavigation, shortestPaths } from "../lib/interfaceKnowledge/navigation.js";
 import { canHighlight, highlightAction, highlightId, isLocationQuestion } from "../lib/geoAgent/highlight.js";
 import { consumeScreen, readPolicy, SCREEN_CONSENT_MS, SCREEN_TICKET_MS } from "../lib/interfaceKnowledge/screen.js";
 import { currentInterfacePage } from "../lib/interfaceKnowledge/registry.js";
@@ -319,14 +319,16 @@ export function registerGeoAgentRoutes(
           }));
         }
         if (!target) throw new GeoError(410, "highlight_expired");
+        let instruction: string | undefined;
         if (target.destination) {
           const targetUrl = new URL(target.destination, runtime.agent.origin);
           const rules = runtime.agent.definition.targeting.pageRules;
           const destination = (!rules.length || matchesRules(targetUrl.pathname, rules)) && await approvedPage(tx, runtime, targetUrl.href);
           if (!destination || destination.route !== target.destination) throw new GeoError(410, "highlight_expired");
+          instruction = `Select “${target.label}” to open ${destination.name}.`;
         }
         const { label, role, container, selectors, parentLabel, destination } = target;
-        return { page: page.route, revision: page.revision, target: { label, role, container, selectors, parentLabel, destination },
+        return { page: page.route, revision: page.revision, target: { label, role, container, selectors, parentLabel, destination }, instruction,
           expiresAt: Math.min(expiresAt, access.expiresAt, Date.now() + 20_000) };
       });
     });
@@ -603,6 +605,7 @@ export function registerGeoAgentRoutes(
           const interfacePage = !revoked && await approvedPage(db, runtime, browserUrl);
           const validObservation = interfacePage && observed && interfacePage.revision === observed.revision ? observed.data : undefined;
           const needsGraph = interfacePage && (wantsAdaptiveTask(question) || isLocationQuestion(question)
+            || resolveActionIntent(question, history, Date.now(), interfacePage.revision).intent === "navigate"
             || interfacePage.active.elements.some(element => element.readable && element.destination));
           const registered = needsGraph ? await eligibleNavigationPages(db, { orgId: agent.site.orgId, siteId: agent.site.id },
             new URL(browserUrl), !!runtime.claims.identity, path => path === interfacePage.route || !path.includes(":")
@@ -612,7 +615,7 @@ export function registerGeoAgentRoutes(
             : { id: interfacePage.id, name: interfacePage.name, definition: interfacePage.active });
           const interfaceContext = current ? { name: current.name, definition: current.definition,
             observation: validObservation?.elements, structure: validObservation?.structure,
-            related: (graph?.edges.get(current.id) ?? []).slice(0, 4).flatMap(({ to }) => graph?.pages.find(page => page.id === to.id) ?? []) } : undefined;
+            ...navigationEvidenceContext(graph, current.id) } : undefined;
           const taskProgressQuestion = resolveActionIntent(question).intent === "continue_task" || /^how do i continue[?.! ]*$/i.test(question.trim());
           const currentTask = !revoked && !workflow && taskProgressQuestion && adaptiveTask && taskStatus(adaptiveTask) === "guiding"
             ? await taskInstruction(db, runtime, adaptiveTask, interfacePage || null) : undefined;
@@ -791,8 +794,7 @@ export function registerGeoAgentRoutes(
         && (!evaluation.targeting?.pageRules.length || matchesRules(path, evaluation.targeting.pageRules)))) : undefined;
     const previewCurrent = previewPage && previewGraph?.pages.find(page => page.id === previewPage.id && page.revision === previewPage.revision);
     const interfaceContext = previewCurrent ? { name: previewCurrent.name, definition: previewCurrent.definition,
-      related: (previewGraph?.edges.get(previewCurrent.id) ?? []).slice(0, 4)
-        .flatMap(({ to }) => previewGraph?.pages.find(page => page.id === to.id) ?? []) } : undefined;
+      ...navigationEvidenceContext(previewGraph, previewCurrent.id) } : undefined;
     const result = await answerFromKnowledge({
       db, scope: params, config: permitted ? config : { ...config, sourceIds: [] }, question, provider, embedder,
       publicOnly: true, interfaceContext, interfaceRevision: previewPage?.revision, navigation: previewGraph && previewCurrent ? { graph: previewGraph, source: previewCurrent.id } : undefined, history: evaluation?.priorQuestion ? [{ question: evaluation.priorQuestion, message: "" }] : [],
