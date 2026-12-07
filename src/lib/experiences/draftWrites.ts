@@ -59,40 +59,42 @@ export async function validateReferences(db: Db, siteId: string, definition: Exp
 }
 
 async function setGuidanceCursor(db: Db, siteId: string, definition: GeoAgentDefinition, previous: ExperienceDefinition) {
-  // This snapshot is derived only from a published version owned by this site.
+  // Resolve an appearance snapshot from the site’s own saved widget version.
   delete definition.guidanceCursor;
-  const versionId = definition.geoAgent.guidancePresentation?.cursorVersionId;
-  if (!versionId) return;
-  if ("geoAgent" in previous && previous.geoAgent.guidancePresentation?.cursorVersionId === versionId && previous.guidanceCursor) {
+  const selection = definition.geoAgent.guidancePresentation;
+  if (!selection?.cursorVersionId) return;
+  const selectedBefore = "geoAgent" in previous ? previous.geoAgent.guidancePresentation : undefined;
+  if ("geoAgent" in previous && selectedBefore?.cursorVersionId === selection.cursorVersionId &&
+    selectedBefore.cursorVersionRevision === selection.cursorVersionRevision && previous.guidanceCursor) {
     definition.guidanceCursor = previous.guidanceCursor;
     return;
   }
-  const invalid = () => new DraftWriteError(400, "invalid_geo_guidance_cursor");
-  const [source] = await db.select({ definition: experienceVersions.definition }).from(experienceVersions)
+  const [source] = await db.select({
+    definition: experienceVersions.definition, state: experienceVersions.state, revision: experienceVersions.revision,
+  }).from(experienceVersions)
     .innerJoin(experiences, eq(experiences.id, experienceVersions.experienceId))
     .where(and(eq(experiences.siteId, siteId), eq(experiences.kind, "widget"), eq(experiences.widgetType, "cursor_follow"),
-      eq(experienceVersions.id, versionId), eq(experienceVersions.state, "published"))).limit(1);
-  const parsed = widgetDefinitionSchema.safeParse(source?.definition);
-  if (!parsed.success) throw invalid();
+      eq(experienceVersions.id, selection.cursorVersionId))).limit(1);
+  if (!source || (source.state !== "draft" && source.state !== "published")) {
+    throw new DraftWriteError(400, "invalid_geo_guidance_cursor");
+  }
+  if ((source.state === "draft" || selection.cursorVersionRevision !== undefined) && source.revision !== selection.cursorVersionRevision) {
+    throw new DraftWriteError(409, "geo_guidance_cursor_changed");
+  }
+  const parsed = widgetDefinitionSchema.safeParse(source.definition);
+  if (!parsed.success) throw new DraftWriteError(400, "invalid_geo_guidance_layout");
   const { design, behavior, builder } = parsed.data;
   const snapshot: NonNullable<GeoAgentDefinition["guidanceCursor"]> = { design, cursorOffset: behavior.cursorOffset };
   if (builder) {
     // A guidance appearance never delivers the widget's actions, copy, or
     // editable document. Keep its authored visual structure and scoped CSS.
-    if (Buffer.byteLength(builder.html) + Buffer.byteLength(builder.css) > 64 * 1024) throw invalid();
     const fragment = parseFragment(builder.html);
-    let instructionSlots = 0;
     const scrub = (node: DefaultTreeAdapterMap["node"]): void => {
       if ("value" in node) node.value = "";
-      if ("attrs" in node) {
-        if (node.attrs.some(attr => attr.name === "data-movcues-content" && attr.value === "body" ||
-          attr.name === "class" && attr.value.split(/\s+/).includes("movcues-widget__body"))) instructionSlots++;
-        node.attrs = node.attrs.filter(attr => !["href", "target", "rel", "title", "aria-label", "alt"].includes(attr.name));
-      }
+      if ("attrs" in node) node.attrs = node.attrs.filter(attr => !["href", "target", "rel", "title", "aria-label", "alt"].includes(attr.name));
       if ("childNodes" in node) node.childNodes.forEach(scrub);
     };
     scrub(fragment);
-    if (instructionSlots !== 1) throw invalid();
     const sourceSurface = (builder.projectData.movcues as { authoringSurface?: unknown } | undefined)?.authoringSurface === "source";
     const defaultStyle = defaultThemeLayoutKey("", builder.css);
     const compatible = builder.projectData.defaultThemeStyle === defaultStyle ||

@@ -22,6 +22,7 @@ export const geoAgentAppearance = z.object({
 const guidancePresentation = z.object({
     mode: z.enum(["highlight", "cursor_follow", "anchored"]),
     cursorVersionId: z.string().min(1).max(64).optional(),
+    cursorVersionRevision: z.number().int().positive().optional(),
     autoScroll: z.boolean().default(true),
     outline: z.boolean().default(true),
     backdrop: z.object({
