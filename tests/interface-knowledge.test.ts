@@ -136,6 +136,19 @@ describe("approved interface registry", () => {
       expect(withdrawn.statusCode).toBe(200);
       expect((await load()).active.elements[0].readable).toBe(false);
 
+      const emoji = { ...button, label: "🧑🏽‍💻 Export project", description: "Button labeled 🧑🏽‍💻 Export project." };
+      const ambiguous = { ...button, label: "📌 Pin project" };
+      const localized = { ...button, label: "🏷️ Tag project", selectors: ['[data-testid="tag-project"]'] };
+      const decorated = await save(6, [
+        emoji, ambiguous, { ...ambiguous, label: "📌 PIN PROJECT" },
+        { ...localized, label: "🏷️ TAG PROJECT", selectors: [] }, localized,
+      ]);
+      expect(decorated.statusCode, decorated.body).toBe(200);
+      expect(decorated.json().differences).toMatchObject({ added: 2, ambiguous: 3 });
+      expect((await load()).draft.elements).toEqual([
+        expect.objectContaining({ id }), expect.objectContaining(emoji), expect.objectContaining(localized),
+      ]);
+
       const other = await signup(ctx.app);
       const otherHeaders = { authorization: `Bearer ${other.accessToken}` };
       expect((await ctx.app.inject({ url, headers: otherHeaders })).statusCode).toBe(404);

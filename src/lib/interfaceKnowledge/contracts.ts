@@ -66,6 +66,8 @@ export const interfaceElement = z.object({
   lastObservedAt: z.iso.datetime().optional(),
   semantic: interfaceSemantics.optional(),
 }).strict();
+export const interfaceElementKey = ({ role, label, selectors }: Pick<InterfaceElement, "role" | "label" | "selectors">) =>
+  [role, label.toLowerCase(), ...selectors].join("\n");
 export const interfaceDefinition = z.object({
   schemaVersion: z.literal(1), description: approvedText(360, 0), mode: z.enum(["curated", "live"]),
   liveEnabled: z.boolean(), audience: z.enum(["all", "verified"]),
@@ -75,7 +77,7 @@ export const interfaceDefinition = z.object({
   const keys = new Set<string>();
   const ids = new Set<string>();
   for (const element of definition.elements) {
-    const key = [element.role, element.label.toLowerCase(), ...element.selectors].join("\n");
+    const key = interfaceElementKey(element);
     if (keys.has(key) || ids.has(element.id)) ctx.addIssue({ code: "custom", message: "duplicate_interface_element" });
     keys.add(key);
     ids.add(element.id);

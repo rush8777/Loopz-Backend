@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { interfacePages as pages } from "../../db/schema.js";
-import { interfaceDefinition, MAX_ELEMENTS, matchInterfaceRoute } from "./contracts.js";
+import { interfaceDefinition, interfaceElementKey, MAX_ELEMENTS, matchInterfaceRoute } from "./contracts.js";
 import { genericDescription } from "./semantics.js";
 import { isInterfaceDevUrl, isLoopback, sameInterfaceEnvironment } from "./pageUrl.js";
 export const pageScope = (scope) => and(eq(pages.orgId, scope.orgId), eq(pages.siteId, scope.siteId));
@@ -53,17 +53,35 @@ export function rescan(page, input, now) {
     const elements = [...page.draft.elements];
     const differences = { unchanged: 0, added: 0, missing: 0, changed: 0, ambiguous: 0, overflow: 0 };
     const seen = new Set();
+    const counts = new Map();
+    const names = new Map();
+    const nameKey = (candidate) => interfaceElementKey({ ...candidate, selectors: [] });
     for (const candidate of input.elements) {
+        const key = interfaceElementKey(candidate);
+        const name = nameKey(candidate);
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+        names.set(name, (names.get(name) ?? 0) + 1);
+    }
+    for (const candidate of input.elements) {
+        const key = interfaceElementKey(candidate);
+        if ((counts.get(key) ?? 0) > 1 || !candidate.selectors.length && (names.get(nameKey(candidate)) ?? 0) > 1) {
+            differences.ambiguous++;
+            continue;
+        }
         const selectors = new Set(candidate.selectors);
         const sameRole = elements.filter(element => element.role === candidate.role);
         const locatorMatches = sameRole.filter(element => element.selectors.some(selector => selectors.has(selector)));
         const matches = locatorMatches.length ? locatorMatches : sameRole.filter(element => (!element.selectors.length || !candidate.selectors.length)
-            && element.label === candidate.label && element.container === candidate.container);
+            && element.label.toLowerCase() === candidate.label.toLowerCase() && element.container === candidate.container);
         if (matches.length > 1) {
             differences.ambiguous++;
             continue;
         }
         const previous = matches[0];
+        if (sameRole.some(element => element !== previous && interfaceElementKey(element) === key)) {
+            differences.ambiguous++;
+            continue;
+        }
         if (previous) {
             if (seen.has(previous.id)) {
                 differences.ambiguous++;
