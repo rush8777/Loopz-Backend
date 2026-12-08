@@ -64,6 +64,13 @@ export async function enrichInterfaceDescriptions(db: Db, provider: AiProvider, 
     signal.throwIfAborted();
 
     const proofs: Proof[] = [];
+    const peers = new Map<string, InterfaceElement[]>();
+    for (const element of page.draft.elements.filter(element => element.readable)) {
+      const key = normalized(element.label);
+      const sameLabel = peers.get(key) ?? [];
+      sameLabel.push(element);
+      peers.set(key, sameLabel);
+    }
     function add(text: string, source: Source, controls: number[]) {
       const checked = approvedText(240).safeParse(text);
       if (!checked.success) return;
@@ -78,7 +85,13 @@ export async function enrichInterfaceDescriptions(db: Db, provider: AiProvider, 
     function addSentences(text: string, source: Source) {
       const sentences = plainEvidence(text).split(/(?<=[.!?。！？])\s+|\n+/u);
       for (const sentence of sentences) {
-        const matches = targets.flatMap((target, index) => labelIn(sentence, target.label) ? [index + 1] : []);
+        const matches = targets.flatMap((target, index) => {
+          if (!labelIn(sentence, target.label)) return [];
+          const sameLabel = peers.get(normalized(target.label)) ?? [];
+          if (sameLabel.length === 1) return [index + 1];
+          const described = sameLabel.filter(control => control.parentLabel && labelIn(sentence, control.parentLabel));
+          return described.length === 1 && described[0].id === target.id ? [index + 1] : [];
+        });
         // A label mention alone does not describe behavior.
         if (interfaceTerms(sentence).length > 3) add(sentence, source, matches);
       }
@@ -96,8 +109,9 @@ export async function enrichInterfaceDescriptions(db: Db, provider: AiProvider, 
         addSentences(element.description, { kind: "interface", id: element.id });
         if (!element.semantic) {
           add(element.description, { kind: "interface", id: element.id }, targets.flatMap((target, index) =>
-            target.id !== element.id && target.label === element.label && target.role === element.role &&
-              target.parentLabel === element.parentLabel && target.destination === element.destination ? [index + 1] : []));
+            target.label === element.label && target.role === element.role && target.parentLabel === element.parentLabel &&
+              target.destination === element.destination && (target.id === element.id ||
+                target.selectors.some(selector => element.selectors.includes(selector))) ? [index + 1] : []));
         }
       }
     }

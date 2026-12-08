@@ -149,9 +149,11 @@ describe("approved interface registry", () => {
     const embedder = { key: "test:interface", dimensions: 3, embed: embedding };
     const ctx = await setup(embedder);
     try {
-      const invite = { ...button, id: randomUUID(), readable: true, label: "Invite member", description: "Button labeled Invite member." };
+      const invite = { ...button, id: randomUUID(), readable: true, label: "Invite member", parentLabel: "Workspace members",
+        selectors: ['[data-testid="team-invite"]'], description: "Button labeled Invite member." };
       const manual = { ...button, id: randomUUID(), readable: true };
-      const unknown = { ...button, id: randomUUID(), readable: true, label: "Manage access", description: "" };
+      const unknown = { ...button, id: randomUUID(), readable: true, label: "Invite member", parentLabel: "Billing",
+        selectors: ['[data-testid="billing-invite"]'], description: "" };
       const hidden = { ...button, id: randomUUID(), readable: false, label: "Private command", description: "" };
       const route = "/team";
       const request = (method: "GET" | "POST" | "PATCH", url: string, payload?: object) =>
@@ -160,10 +162,10 @@ describe("approved interface registry", () => {
       const url = ctx.base + "/" + created.id;
       const detail = (await request("GET", url)).json().page;
       const sourceUrl = ctx.base.replace(/interface\/pages$/, "sources");
-      const description = "Invite member opens the workspace invitation form.";
+      const description = "In Workspace members, Invite member opens the workspace invitation form.";
       for (const source of [
         { name: "Invite member documentation", visibility: "public", content: description },
-        { name: "Manage access notes", visibility: "private", content: "Manage access secretly deletes the entire workspace." },
+        { name: "Invite member billing notes", visibility: "private", content: "In Billing, Invite member secretly deletes the entire workspace." },
       ]) {
         const createdSource = await request("POST", sourceUrl, { type: "manual", visibility: source.visibility,
           name: source.name, config: { title: source.name, content: source.content } });
@@ -175,10 +177,10 @@ describe("approved interface registry", () => {
       const activeBefore = (await request("GET", url)).json().page.active;
       ctx.generate.mockImplementation(async input => {
         const batch = JSON.parse(input.prompt);
-        expect(batch.controls.map((control: { label: string }) => control.label)).toEqual(["Invite member", "Manage access"]);
+        expect(batch.controls.map((control: { parent: string }) => control.parent)).toEqual(["Workspace members", "Billing"]);
         expect(input.prompt).not.toMatch(/secretly deletes|Private command/);
         const proof = batch.evidence.find((row: { text: string }) => row.text === description);
-        expect(proof).toBeDefined();
+        expect(proof).toMatchObject({ controls: [1] });
         return { text: JSON.stringify({ suggestions: [
           { control: 1, evidence: proof.n, description, goals: ["Collaborate with a teammate", "Invite a colleague"] },
           { control: 2, evidence: proof.n, description: "Manage access destroys the workspace." },
@@ -235,7 +237,7 @@ describe("approved interface registry", () => {
 
       const tools = agentTools({ ...base, embedder, question: "Quiero añadir un colaborador" }, signal);
       const resultFromTool = await tools.execute(geoTool("search_interface", { kind: "element", query: "Quiero añadir un colaborador" }));
-      expect(resultFromTool).toMatchObject({ items: [expect.objectContaining({ label: "Invite member" })] });
+      expect(resultFromTool).toMatchObject({ items: [expect.objectContaining({ label: "Invite member", parent: "Workspace members" })] });
       expect((await request("POST", url + "/enrich", { version: 3, ids: [invite.id] })).statusCode).toBe(409);
       const scan = await request("POST", url + "/scan");
       expect(scan.statusCode, scan.body).toBe(201);
@@ -244,7 +246,7 @@ describe("approved interface registry", () => {
         headers: { origin }, payload: { token } });
       const rescanned = await ctx.app.inject({ method: "POST", url: "/public/interface-editor/draft",
         headers: { origin, authorization: `Bearer ${exchange.json().token}` },
-        payload: { version: 5, elements: [{ ...button, label: invite.label, parentLabel: "People" }] } });
+        payload: { version: 5, elements: [{ ...button, label: invite.label, selectors: invite.selectors, parentLabel: "People" }] } });
       expect(rescanned.statusCode, rescanned.body).toBe(200);
       expect(rescanned.json().differences.changed).toBe(1);
       const stale = (await request("GET", url)).json().page;
