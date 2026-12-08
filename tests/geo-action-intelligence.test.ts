@@ -8,7 +8,7 @@ import { agentTools } from "../src/lib/geoAgent/agent/tools.js";
 import { geoAgentConfig } from "../src/lib/geoAgent/config.js";
 import type { InterfaceElement } from "../src/lib/interfaceKnowledge/contracts.js";
 import { buildNavigationGraph } from "../src/lib/interfaceKnowledge/navigation.js";
-import { fact, geoTool, geoTranscript, geoTurn, limitation } from "./fixtures/geo-model.js";
+import { fact, interactive, geoTool, geoTranscript, geoTurn, limitation } from "./fixtures/geo-model.js";
 
 const scope = { siteId: "site", orgId: "org" };
 const control = (label: string, changes: Partial<InterfaceElement> = {}): InterfaceElement => ({
@@ -63,16 +63,15 @@ describe("LLM-first conversational entry", () => {
       const { get } = geoTranscript(input);
       const found = get("search_interface");
       const planned = get("plan_navigation");
-      const action = get("start_task");
       if (!found) return geoTurn([], [geoTool("search_interface", { query: "charges", kind: "page" }),
         geoTool("search_interface", { query: "Billing", kind: "page" })]);
       if (!planned) return geoTurn([], [geoTool("plan_navigation", { destination: found.items![0].page!.ref })]);
-      if (!action) return geoTurn([], [geoTool("start_task", { plan: planned.verifiedPlan })]);
-      return geoTurn([fact("Open Settings from Home, then select Billing from Settings.", planned.evidence!)], [], action.proposal);
+      return geoTurn([fact("Open Settings from Home, then select Billing from Settings.", planned.evidence!)], [],
+        interactive("start_task", planned.verifiedPlan!));
     }, { page: home, navigation: graph });
     const result = await fixture.answer();
     expect(result.taskPlan).toMatchObject({ kind: "route", destination: billing.id, steps: [{ page: home.id }, { page: settings.id }] });
-    expect(result.reasoning).toMatchObject({ providerCalls: 4, toolCalls: 4, inputTokens: 240, outputTokens: 80, totalTokens: 320 });
+    expect(result.reasoning).toMatchObject({ providerCalls: 3, toolCalls: 3, inputTokens: 180, outputTokens: 60, totalTokens: 240 });
     expect(graph).toHaveBeenCalledTimes(1);
     expect(result.message).toContain("select Billing");
   });
@@ -149,23 +148,78 @@ describe("scoped Geo tools and evidence", () => {
     expect((await fixture.answer()).message).toBe("New invoice opens the invoicing form.");
   });
 
-  it("removes an offer if the model changes its decision or the visitor no longer consents", async () => {
-    const run = (revoke: boolean) => {
-      let consent = true;
-      return setup("Show me the invoice form", async (input: AiAgentInput) => {
-        const { get } = geoTranscript(input);
-        const candidates = get("list_highlightable_elements");
-        if (!candidates) return geoTurn([], [geoTool("list_highlightable_elements")]);
-        const candidate = candidates.items![0];
-        const prepared = get("highlight_element");
-        if (!prepared) return geoTurn([], [geoTool("highlight_element", { element: candidate.ref })]);
-        if (revoke) consent = false;
-        return geoTurn([fact("New invoice opens the invoicing form.", candidate.evidence)], [], revoke ? prepared.proposal : undefined);
-      }, { page: billing, screen: { available: true, consent: true, async current() { return consent; } } });
-    };
-    expect((await run(false).answer()).highlight).toBeUndefined();
-    const revoked = await run(true).answer();
-    expect(revoked.highlight).toBeUndefined();
-    expect(revoked.reasoning.flags).toContain("invalid_action_proposal");
+  it.each([true, false])("offers a current-page highlight in one call with consent %s", async consent => {
+    const graph = vi.fn();
+    const read = vi.fn(async () => consent);
+    const fixture = setup("I need to invioce a customer", async input => {
+      const transcript = geoTranscript(input);
+      const [target] = transcript.currentPage!.controls;
+      expect(target).toMatchObject({ label: invoice.label, highlightable: true });
+      expect(JSON.stringify(transcript.currentPage)).not.toContain(invoice.id);
+      expect(JSON.stringify(transcript.currentPage)).not.toContain("data-testid");
+      return geoTurn([fact("New invoice opens the invoicing form.", target.evidence)], [], interactive("highlight_element", target.ref));
+    }, { page: billing, navigation: graph, screen: { available: true, consent, current: read } });
+    const result = await fixture.answer();
+    expect(result).toMatchObject({ highlight: invoice.id,
+      actionDecision: { intent: "locate_element", outcome: "interactive" },
+      reasoning: { providerCalls: 1, toolCalls: 0, firstActionMs: expect.any(Number) } });
+    expect(graph).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("keeps initial control context bounded and lets the model honor text-only preferences", async () => {
+    const other = Array.from({ length: 24 }, (_, index) => control("Workspace " + index,
+      { description: "Workspace settings. ".repeat(26), selectors: [] }));
+    const current = { ...billing, definition: { ...billing.definition, elements: [...other, invoice] } };
+    const fixture = setup("Just explain what New invoice does", async input => {
+      const { currentPage } = geoTranscript(input);
+      expect(currentPage!.controls.length).toBeLessThanOrEqual(8);
+      expect(Buffer.byteLength(JSON.stringify(currentPage!.controls))).toBeLessThanOrEqual(2800);
+      const target = currentPage!.controls[0];
+      expect(target.label).toBe(invoice.label);
+      return geoTurn([fact("New invoice opens the invoicing form.", target.evidence)], [],
+        { kind: "text_only", reason: "visitor_requested" });
+    }, { page: current, screen: { available: true, consent: false, async current() { return false; } } });
+    const result = await fixture.answer();
+    expect(result.highlight).toBeUndefined();
+    expect(result.actionDecision.outcome).toBe("text_only");
+    expect(fixture.calls).toHaveBeenCalledTimes(1);
+  });
+
+  it("corrects a reply that cites an available control but claims guidance is unavailable", async () => {
+    const fixture = setup("I want to invoice my colleague", async input => {
+      const [target] = geoTranscript(input).currentPage!.controls;
+      const line = fact("New invoice opens the invoicing form.", target.evidence);
+      return input.finalOnly ? geoTurn([line], [], interactive("highlight_element", target.ref)) :
+        geoTurn([line, limitation("I can’t offer guidance.")], [],
+          { kind: "guidance_unavailable", intent: "locate_element", reason: "no_verified_match" });
+    }, { page: billing, screen: { available: true, consent: false, async current() { return false; } } });
+    const result = await fixture.answer();
+    expect(result.highlight).toBe(invoice.id);
+    expect(result.reasoning).toMatchObject({ providerCalls: 2, flags: ["guidance_decision_mismatch", "corrected_decision"] });
+  });
+
+  it("bounds correction and drops fabricated references and unsupported completion claims", async () => {
+    const fixture = setup("Help me with a missing destination", async () =>
+      geoTurn([{ kind: "transition", text: "I completed the task for you." }], [],
+        interactive("highlight_element", "f".repeat(32))));
+    const result = await fixture.answer();
+    expect(result.highlight).toBeUndefined();
+    expect(result.message).toBe(config.fallback);
+    expect(result.reasoning).toMatchObject({ providerCalls: 2, firstActionMs: null,
+      flags: expect.arrayContaining(["unsupported_claim", "invalid_action_proposal"]) });
+  });
+
+  it("continues the verified active task without creating or advancing an action", async () => {
+    const fixture = setup("Can we keep going?", async input => {
+      const progress = geoTranscript(input).get("get_task_progress");
+      return progress ? geoTurn([fact(progress.instruction!, progress.evidence!, "live")], [], { kind: "continuation" })
+        : geoTurn([], [geoTool("get_task_progress")]);
+    }, { page: home, access: { permitted: true, canStart: false, hasActiveGuidance: true },
+      task: async () => ({ status: "guiding", step: 1, total: 2, instruction: "Open Workspace settings." }) });
+    const result = await fixture.answer();
+    expect(result).toMatchObject({ message: "Open Workspace settings.", actionDecision: { outcome: "continuation" } });
+    expect(result.taskPlan).toBeUndefined();
+    expect(result.highlight).toBeUndefined();
   });
 });

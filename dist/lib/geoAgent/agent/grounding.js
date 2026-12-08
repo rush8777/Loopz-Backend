@@ -14,13 +14,29 @@ export class References {
     }
     get(ref) { return this.entries.get(ref); }
 }
-const ref = z.string().regex(/^[a-f0-9]{32}$/);
-export const finalResponse = z.object({
+export const agentRef = z.string().regex(/^[a-f0-9]{32}$/);
+const actionable = z.enum(["locate_element", "guide_workflow"]);
+const actionReference = z.discriminatedUnion("type", [
+    z.object({ type: z.literal("highlight_element"), target: agentRef }).strict(),
+    z.object({ type: z.literal("start_guide"), target: agentRef }).strict(),
+    z.object({ type: z.literal("start_task"), target: agentRef }).strict(),
+    z.object({ type: z.literal("prepared"), target: agentRef }).strict(),
+]);
+const unavailableReason = z.enum(["no_verified_match", "capability_unavailable", "active_guidance", "visitor_ineligible"]);
+const decision = z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("interactive"), intent: actionable, action: actionReference }).strict(),
+    z.object({ kind: z.literal("text_only"), reason: z.enum(["visitor_requested", "explanation", "conversation"]) }).strict(),
+    z.object({ kind: z.literal("clarification") }).strict(),
+    z.object({ kind: z.literal("continuation") }).strict(),
+    z.object({ kind: z.literal("guidance_unavailable"), intent: z.enum(["explain", ...actionable.options]),
+        reason: unavailableReason, target: actionReference.optional() }).strict(),
+]);
+const finalResponse = z.object({
     lines: z.array(z.discriminatedUnion("kind", [
         z.object({ kind: z.enum(["greeting", "clarification", "limitation", "transition"]), text: z.string().trim().min(1).max(220) }).strict(),
-        z.object({ kind: z.enum(["fact", "live"]), text: z.string().trim().min(1).max(600), evidence: z.array(ref).min(1).max(4) }).strict(),
+        z.object({ kind: z.enum(["fact", "live"]), text: z.string().trim().min(1).max(600), evidence: z.array(agentRef).min(1).max(4) }).strict(),
     ])).min(1).max(8),
-    proposal: ref.optional(),
+    decision,
 }).strict();
 const words = (text) => [...new Set(text.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])];
 const common = new Set("a an the i you to of in is are am it be on this that and your can please for from with as was by here how which my me currently".split(" "));
@@ -72,15 +88,18 @@ export async function validateResponse(raw, evidence, signal) {
     const approved = new Set();
     const citations = new Map();
     const lines = [];
+    const kinds = new Set();
     const freshness = new Map();
     for (const line of result.data.lines) {
         signal.throwIfAborted();
         if (unsafeMarkup.test(line.text))
             continue;
         if (!("evidence" in line)) {
-            if (liveWording.test(line.text) || line.kind === "clarification" && !/[?？؟]$/.test(line.text))
+            if (liveWording.test(line.text) || /\b(?:completed|succeeded|saved|sent|deleted|submitted|published)\b/i.test(line.text)
+                || line.kind === "clarification" && !/[?？؟]$/.test(line.text))
                 continue;
             lines.push(line.text);
+            kinds.add(line.kind);
             continue;
         }
         const refs = line.evidence.map(id => evidence.get(id));
@@ -97,12 +116,13 @@ export async function validateResponse(raw, evidence, signal) {
         if (found.some(item => !freshness.get(item)))
             continue;
         lines.push(line.text);
+        kinds.add(line.kind);
         line.evidence.forEach(id => approved.add(id));
         for (const { citation } of found)
             if (citation)
                 citations.set(citation.documentId, citation);
     }
     return { message: lines.join("\n"), approved, citations: [...citations.values()],
-        proposal: result.data.proposal, rejectedLines: result.data.lines.length - lines.length };
+        decision: result.data.decision, kinds, rejectedLines: result.data.lines.length - lines.length };
 }
 //# sourceMappingURL=grounding.js.map

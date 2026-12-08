@@ -15,8 +15,56 @@ const providerMessages = {
     invalid_response: "Geo couldn’t verify the model’s response. Try asking about a specific feature.",
     unavailable: "Geo’s model is temporarily unavailable. Try again shortly.",
 };
+async function validateDecision(result, tools, access, screenAvailable, signal) {
+    const { decision, kinds, approved } = result;
+    if (!result.message)
+        return { error: "Use at least one grounded fact or a suitable neutral line." };
+    if (decision.kind === "interactive") {
+        const proposal = await tools.resolveAction(decision.action, signal);
+        if (!proposal)
+            return { error: "The action reference is unknown or ineligible. Use a verified action or explain why guidance is unavailable." };
+        if ((decision.intent === "locate_element") !== (proposal.type === "highlight_element")) {
+            return { error: "Use locate_element for a highlight and guide_workflow for a route or walkthrough." };
+        }
+        if (kinds.has("clarification") || kinds.has("limitation") ||
+            (approved.size > 0 ? !tools.supportsAction(proposal, approved) : !kinds.has("transition"))) {
+            return { error: "The offer must match the selected action. Use its supporting evidence or a neutral offer." };
+        }
+        return { proposal };
+    }
+    if (decision.kind === "clarification") {
+        return kinds.has("clarification") ? {} : { error: "Include a short clarification question." };
+    }
+    if (decision.kind === "continuation") {
+        return access.hasActiveGuidance && tools.isProgressEvidence(approved) && !kinds.has("clarification") ? {}
+            : { error: "Continuation requires evidence from the active guidance progress tool. Ask a question or explain the limitation if that evidence is unavailable." };
+    }
+    if (decision.kind === "text_only") {
+        if (kinds.has("clarification") || decision.reason === "conversation" && (approved.size > 0 || !kinds.has("greeting") && !kinds.has("transition"))) {
+            return { error: "Use the decision that matches the reply. Use clarification for a question, and guidance_unavailable for an actionable goal without a verified action." };
+        }
+        return {};
+    }
+    const { reason, target } = decision;
+    const validReason = kinds.has("limitation") && !kinds.has("clarification") && (reason === "visitor_ineligible" ? !access.permitted :
+        reason === "active_guidance" ? !!access.hasActiveGuidance :
+            reason === "capability_unavailable" ? !!target || decision.intent === "locate_element" && !screenAvailable :
+                !target);
+    if (!validReason || target && (!tools.hasActionReference(target) || await tools.resolveAction(target, signal))) {
+        return { error: "Give a supported action or an applicable reason with a brief limitation. Never cite an unknown reference as the reason." };
+    }
+    if (reason === "no_verified_match" && decision.intent !== "explain") {
+        for (const action of tools.referencedActions(approved)) {
+            if ((decision.intent === "locate_element") === (action.type === "highlight_element") &&
+                await tools.resolveAction(action, signal)) {
+                return { error: "The reply cites an eligible action. Offer it, or use text_only when the visitor requested text only." };
+            }
+        }
+    }
+    return {};
+}
 export async function answerFromKnowledge(options) {
-    const { config, provider, signal, onDelta, access, page } = options;
+    const { config, provider, signal, onDelta, access } = options;
     const executionId = randomUUID();
     const started = performance.now();
     const deadline = AbortSignal.timeout(env.GEO_AGENT_REASONING_MS);
@@ -29,13 +77,17 @@ export async function answerFromKnowledge(options) {
     let toolCalls = 0;
     let result;
     let proposal;
+    let correction;
+    let firstActionMs = null;
     let fallback = config.fallback;
-    let firstDeltaMs = null;
     const seenCallIds = new Set();
     const initial = JSON.stringify({
         site: access.siteName?.slice(0, 100) ?? config.appearance.name,
         preferences: access.permitted ? config.instructions.slice(0, 1000) : "",
-        currentPage: page && { name: page.name, route: page.route, revision: page.revision },
+        currentPage: tools.initialPage(),
+        capabilities: { offerHighlight: access.permitted && access.canStart && !!options.screen?.available,
+            verifiedNavigation: access.permitted && access.canStart && !!options.navigation,
+            publishedGuides: access.permitted && access.canStart && !!config.guidance?.enabled && !!config.skillIds?.length },
         screen: { available: options.screen?.available ?? false, consent: options.screen?.consent ?? false },
         guidance: options.productContext ? { active: true, step: options.productContext.step, total: options.productContext.total }
             : { active: !!access.hasActiveGuidance },
@@ -51,12 +103,14 @@ export async function answerFromKnowledge(options) {
         let contextBytes = Buffer.byteLength(initial);
         for (let round = 0; round < env.GEO_AGENT_MODEL_ROUNDS; round++) {
             work.throwIfAborted();
-            const finalOnly = round === env.GEO_AGENT_MODEL_ROUNDS - 1 || toolCalls >= env.GEO_AGENT_TOOL_CALLS || contextBytes >= 16_000 || usage.totalTokens >= 15_000;
+            const finalOnly = !!correction || round === env.GEO_AGENT_MODEL_ROUNDS - 1 || toolCalls >= env.GEO_AGENT_TOOL_CALLS || contextBytes >= 16_000 || usage.totalTokens >= 15_000;
             const remaining = env.GEO_AGENT_REASONING_MS - (performance.now() - started);
             const turnSignal = AbortSignal.any([work, AbortSignal.timeout(Math.max(1, Math.ceil(finalOnly ? remaining : remaining * 0.85)))]);
             providerCalls++;
             const turn = await withinSignal(provider.agentTurn({
-                system: systemPrompt, messages, tools: tools.definitions, finalOnly,
+                system: correction ? systemPrompt + "\n\nThe previous final decision failed validation. " + correction +
+                    " Return a corrected final JSON object using only the references already provided." : systemPrompt,
+                messages, tools: tools.definitions, finalOnly,
                 maxOutputTokens: env.GEO_AGENT_OUTPUT_TOKENS, signal: turnSignal,
             }), turnSignal);
             usage.promptTokens += turn.usage.promptTokens;
@@ -68,12 +122,27 @@ export async function answerFromKnowledge(options) {
                 break;
             }
             if (!turn.calls.length) {
-                result = await withinSignal(validateResponse(turn.text, tools.evidence, work), work);
-                if (!result)
-                    flags.add("invalid_provider_output");
-                else if (result.rejectedLines)
+                const checked = await withinSignal(validateResponse(turn.text, tools.evidence, work), work);
+                const validation = checked && await withinSignal(validateDecision(checked, tools, access, !!options.screen?.available, work), work);
+                if (checked?.rejectedLines)
                     flags.add("unsupported_claim");
-                break;
+                if (checked && validation && !validation.error) {
+                    result = checked;
+                    proposal = validation.proposal;
+                    if (proposal)
+                        firstActionMs = Math.round(performance.now() - started);
+                    break;
+                }
+                flags.add(checked ? "guidance_decision_mismatch" : "invalid_provider_output");
+                if (checked?.decision.kind === "interactive")
+                    flags.add("invalid_action_proposal");
+                if (correction || round + 1 >= env.GEO_AGENT_MODEL_ROUNDS || usage.totalTokens >= 15_000 || contextBytes >= 16_000) {
+                    fallbackReason = "invalid_guidance_decision";
+                    break;
+                }
+                correction = validation?.error ?? "Use the specified decision and lines schema.";
+                flags.add("corrected_decision");
+                continue;
             }
             if (finalOnly) {
                 flags.add("budget_exhausted");
@@ -100,13 +169,6 @@ export async function answerFromKnowledge(options) {
             contextBytes += Buffer.byteLength(JSON.stringify({ native: turn.native, calls: turn.calls, results }));
             messages.push({ role: "tools", results });
         }
-        if (result?.proposal) {
-            const selected = tools.proposals.get(result.proposal);
-            if (selected && result.approved.has(selected.evidence) && await withinSignal(selected.validate(work), work))
-                proposal = selected;
-            else
-                flags.add("invalid_action_proposal");
-        }
     }
     catch (error) {
         signal.throwIfAborted();
@@ -127,7 +189,7 @@ export async function answerFromKnowledge(options) {
     }
     signal.throwIfAborted();
     const message = result?.message || fallback;
-    firstDeltaMs = Math.round(performance.now() - started);
+    const firstDeltaMs = Math.round(performance.now() - started);
     onDelta(message);
     if (tools.embeds.usage.failed)
         flags.add("embedding_failure");
@@ -136,18 +198,21 @@ export async function answerFromKnowledge(options) {
         ? { schemaVersion: 1, decision: "recommend_skill", skillId: proposal.skill.id, skillVersionId: proposal.skill.versionId,
             reason: "Selected by Geo from the eligible published walkthroughs." }
         : { schemaVersion: 1, decision: "answer_only" };
+    const decision = result?.decision;
     const actionDecision = {
-        intent: proposal?.type === "highlight_element" ? "locate_element" : proposal ? "guide_workflow" : "explain",
+        intent: decision && "intent" in decision ? decision.intent : decision?.kind === "continuation" ? "guide_workflow" : "explain",
+        outcome: decision?.kind ?? "fallback",
         resolution: "model", candidateCount: proposal ? 1 : 0, capability: proposal?.type,
         candidate: proposal?.name, evidenceRef: proposal?.evidence,
-        ...(flags.has("invalid_action_proposal") && { reason: "answer_action_mismatch" }),
+        reason: decision?.kind === "guidance_unavailable" ? decision.reason
+            : !decision && flags.has("guidance_decision_mismatch") ? "answer_action_mismatch" : undefined,
     };
     const retrievalMs = tools.trace.reduce((sum, tool) => sum + (tool.cached ? 0 : tool.durationMs), 0);
     const reasoning = { executionId, provider: provider?.name ?? null, model: provider?.model ?? null, flags: [...flags],
         providerCalls, toolCalls, tools: tools.trace, retrievalRounds: tools.trace.filter(tool => !tool.cached && /^(?:search_|list_)/.test(tool.name)).length,
-        path: providerCalls > 1 ? "adaptive" : "standard", fallbackReason, embeddingCalls: tools.embeds.usage.calls,
+        path: providerCalls > 1 ? "adaptive" : proposal?.type === "highlight_element" ? "fast" : "standard", fallbackReason, embeddingCalls: tools.embeds.usage.calls,
         embeddingTokens: tools.embeds.usage.tokens, inputTokens: usage.promptTokens, outputTokens: usage.completionTokens,
-        totalTokens: usage.totalTokens + tools.embeds.usage.tokens, firstDeltaMs, totalMs: Math.round(performance.now() - started) };
+        totalTokens: usage.totalTokens + tools.embeds.usage.tokens, firstDeltaMs, firstActionMs, totalMs: Math.round(performance.now() - started) };
     const diagnostics = { recommendation, retrievalMs: metrics?.retrievalMs ?? 0,
         eligibleCount: metrics?.eligibleCount ?? 0, embeddingTokens: tools.embeds.usage.tokens,
         degraded: metrics?.degraded ?? tools.embeds.usage.failed, agent: reasoning };

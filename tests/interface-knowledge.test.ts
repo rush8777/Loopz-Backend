@@ -252,9 +252,10 @@ describe("adaptive guidance", () => {
         const registered = await ctx.app.inject({ method: "POST", url: ctx.base, headers: ctx.headers, payload: { name, route, url: origin + route } });
         expect(registered.statusCode, registered.body).toBe(201);
         const url = `${ctx.base}/${registered.json().page.id}`;
+        const liveEnabled = route === "/account-options";
         if (destination) {
           const { page } = (await ctx.app.inject({ url, headers: ctx.headers })).json();
-          const edited = await ctx.app.inject({ method: "PATCH", url, headers: ctx.headers, payload: { version: 1, draft: { ...page.draft, elements: [{
+          const edited = await ctx.app.inject({ method: "PATCH", url, headers: ctx.headers, payload: { version: 1, draft: { ...page.draft, liveEnabled, elements: [{
             id: randomUUID(), role: "link", category: "Navigation", label: "Security shortcut", readable: true,
             description: "", selectors: [], destination,
           }] } } });
@@ -262,10 +263,11 @@ describe("adaptive guidance", () => {
         }
         const approved = await ctx.app.inject({ method: "POST", url: url + "/approve", headers: ctx.headers, payload: { version: destination ? 2 : 1 } });
         expect(approved.statusCode, approved.body).toBe(200);
+        return approved.json().page.revision;
       };
       await createPage("Dashboard", "/dashboard");
       await createPage("Two-factor authentication", "/security");
-      await createPage("Account options", "/account-options", "/security");
+      const startRevision = await createPage("Account options", "/account-options", "/security");
       await createPage("Workspace tools", "/workspace-tools", "/security");
       const source = await ctx.app.inject({ method: "POST", url: admin + "/knowledge/sources", headers: ctx.headers, payload: {
         type: "manual", visibility: "public", name: "Two-factor authentication", config: {
@@ -322,10 +324,16 @@ describe("adaptive guidance", () => {
       expect(blocked.json()).toMatchObject({ status: "blocked", reason: "The approved procedure is no longer available." });
       expect((await send("cancel", blocked.json().revision)).json()).toMatchObject({ status: "cancelled" });
       const routeAnswer = await request(path + "/messages", { question: "Guide me to Two-factor authentication", requestId: randomUUID() }, "/account-options");
-      const [routeOffer] = JSON.parse(routeAnswer.body.trim().split("\n").at(-1)!).result.actions;
+      const routeResult = JSON.parse(routeAnswer.body.trim().split("\n").at(-1)!).result;
+      expect(routeResult.requiresScreen).toBe(true);
+      const [routeOffer] = routeResult.actions;
       expect(routeOffer).toMatchObject({ type: "start_task" });
       const routeEvent = (event: string, route: string, revision?: number) =>
         request(path + "/task", { event, taskId: routeOffer.actionId, revision }, route);
+      expect((await routeEvent("accept", "/workspace-tools")).json()).toMatchObject({ error: "task_route_changed" });
+      expect((await routeEvent("accept", "/account-options")).json()).toMatchObject({ error: "screen_unavailable" });
+      const consent = await request(path + "/screen-access", { revision: startRevision }, "/account-options");
+      expect(consent.statusCode, consent.body).toBe(200);
       const routeAccepted = await routeEvent("accept", "/account-options");
       expect(routeAccepted.json()).toMatchObject({ status: "guiding", revision: 2, step: 1 });
       const samePage = await routeEvent("continue", "/account-options", 2);

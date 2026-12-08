@@ -1,30 +1,38 @@
 // Scripted model for exercising real tools over the existing public chat and preview routes.
 import { randomUUID } from "node:crypto";
+import type { ActionReference, ResponseDecision } from "../../src/lib/geoAgent/agent/grounding.js";
 import type { AiAgentInput, AiAgentResult, AiProvider } from "../../src/lib/ai/providers/types.js";
 
-type Item = { ref: string; evidence: string; title?: string; name?: string; label?: string; description?: string; excerpt?: string;
+type Item = { ref: string; evidence: string; parent?: string; highlightable?: boolean; title?: string; name?: string; label?: string; description?: string; excerpt?: string;
   page?: { ref: string }; live?: { evidence: string }; plans?: unknown };
 type Result = { items?: Item[]; controls?: Item[]; proposal?: string; evidence?: string; ref?: string; verifiedPlan?: string;
   steps?: { instruction: string }[]; instruction?: string; step?: number; total?: number; active?: boolean };
 export function geoTool(name: string, args: object = {}) {
   return { id: randomUUID(), name, arguments: args };
 }
-export function geoTurn(lines: object[] = [], calls: ReturnType<typeof geoTool>[] = [], proposal?: string): AiAgentResult {
-  return { text: calls.length ? "" : JSON.stringify({ lines, proposal }), calls, provider: "mock", model: "geo-fixture",
+export function geoTurn(lines: { kind: string; text: string; evidence?: string[] }[] = [], calls: ReturnType<typeof geoTool>[] = [],
+  decision?: ResponseDecision): AiAgentResult {
+  const outcome = decision ?? (lines.some(line => line.kind === "clarification") ? { kind: "clarification" }
+    : lines.some(line => line.kind === "fact" || line.kind === "live") ? { kind: "text_only", reason: "explanation" }
+    : lines.some(line => line.kind === "greeting") ? { kind: "text_only", reason: "conversation" }
+    : { kind: "guidance_unavailable", intent: "explain", reason: "no_verified_match" });
+  return { text: calls.length ? "" : JSON.stringify({ lines, decision: outcome }), calls, provider: "mock", model: "geo-fixture",
     finishReason: calls.length ? "tool_calls" : "stop", usage: { promptTokens: 60, completionTokens: 20, totalTokens: 80 } };
 }
 export const fact = (text: string, evidence: string, kind = "fact") => ({ kind, text, evidence: [evidence] });
+export const interactive = (type: Exclude<ActionReference["type"], "prepared">, target: string): ResponseDecision =>
+  ({ kind: "interactive", intent: type === "highlight_element" ? "locate_element" : "guide_workflow", action: { type, target } });
 export const limitation = (text: string) => ({ kind: "limitation", text });
 export function geoTranscript(input: AiAgentInput) {
   const initial = input.messages[0];
   if (initial.role !== "user") throw new Error("Missing initial visitor message");
-  const context = JSON.parse(initial.text) as { question: string; history: { question: string; message: string }[]; guidance: { active: boolean }; screen: { consent: boolean } };
+  const context = JSON.parse(initial.text) as { question: string; history: { question: string; message: string }[]; guidance: { active: boolean }; screen: { consent: boolean }; currentPage?: { name: string; controls: Item[] } };
   const results = input.messages.flatMap(message => message.role === "tools" ? message.results : []);
   return { ...context, get: (name: string) => results.findLast(({ call }) => call.name === name)?.result as Result | undefined };
 }
 
 export const scriptedGeoTurn: NonNullable<AiProvider["agentTurn"]> = async input => {
-  const { question, history, get, guidance, screen } = geoTranscript(input);
+  const { question, history, get, guidance, currentPage } = geoTranscript(input);
   const has = (tool: string) => input.tools.some(item => item.name === tool);
   const calls = (name: string, args?: object) => geoTurn([], [geoTool(name, args)]);
   if (question.includes("slow") && !get("search_knowledge")) await new Promise<void>((resolve, reject) => {
@@ -38,9 +46,12 @@ export const scriptedGeoTurn: NonNullable<AiProvider["agentTurn"]> = async input
     const tool = cancel ? "cancel_guidance" : "get_task_progress";
     const task = get(tool);
     if (!task) return calls(tool);
-    if (cancel) return geoTurn([limitation("Choose Cancel walkthrough to end the active walkthrough.")]);
-    if (task.evidence) return geoTurn([fact(task.instruction && /what.s next|continue/i.test(question) ? task.instruction
-      : `You’re on step ${task.step}${task.total ? ` of ${task.total}` : ""} in the walkthrough.`, task.evidence, "live")]);
+    if (task.evidence) {
+      const progress = fact(task.instruction && /what.s next|continue/i.test(question) ? task.instruction
+        : `You’re on step ${task.step}${task.total ? ` of ${task.total}` : ""} in the walkthrough.`, task.evidence, "live");
+      return geoTurn(cancel ? [progress, { kind: "transition", text: "Choose Cancel walkthrough to end the active walkthrough." }]
+        : [progress], [], { kind: "continuation" });
+    }
   }
   if (/filter open|dialog.*open/i.test(question)) {
     const result = get("get_screen_context");
@@ -49,27 +60,27 @@ export const scriptedGeoTurn: NonNullable<AiProvider["agentTurn"]> = async input
     return geoTurn(current ? [fact("“Project filter” appears open.", current.evidence, "live")]
       : [limitation("I can’t verify its current state.")]);
   }
-  if (/locate Project filter|where.*project filter|show me where create project/i.test(question)) {
-    const target = /create project/i.test(question) ? "Create project" : "Project filter";
-    const result = get("list_highlightable_elements");
-    if (!result) return calls("list_highlightable_elements");
-    const item = result.items?.find(item => item.label === target);
-    if (!item) return geoTurn([limitation("I couldn’t verify that specific control in the approved interface for this page.")]);
-    const issued = get("highlight_element");
-    if (screen.consent && has("highlight_element") && !issued) return calls("highlight_element", { element: item.ref });
-    return geoTurn([fact(target === "Project filter" ? "Look for Project filter on Projects." : "Look for Create project on Dashboard.", item.evidence)], [], issued?.proposal);
+  if (/locate Project filter|where.*project filter|show me where create project|where.*assign variant/i.test(question)) {
+    const label = /assign variant/i.test(question) ? "Assign variant" : /create project/i.test(question) ? "Create project" : "Project filter";
+    const matches = (item: Item) => item.label === label && (label !== "Assign variant" || item.parent === "Smart onboarding");
+    const seeded = currentPage?.controls.find(matches);
+    const result = get("search_interface");
+    if (!seeded && !result) return calls("search_interface", { query: label, kind: "element" });
+    const item = seeded ?? result?.items?.find(matches);
+    if (!item?.highlightable) return geoTurn([limitation("I couldn’t verify that specific control in the approved interface for this page.")]);
+    const text = item.parent ? `Look for “${label}” under “${item.parent}”.` : `Look for ${label} on ${currentPage?.name}.`;
+    return geoTurn([fact(text, item.evidence)], [], interactive("highlight_element", item.ref));
   }
-  const route = /go to (Billing|Settings)|guide me to (Two-factor authentication)/i.exec(question);
+  const route = /go to (Billing|Settings)|guide me to (Two-factor authentication)|where can i manage my subscription/i.exec(question);
   if (route) {
     const found = get("search_interface");
-    if (!found) return calls("search_interface", { query: route[1] ?? route[2], kind: "page" });
+    if (!found) return calls("search_interface", { query: route[1] ?? route[2] ?? "Billing", kind: "page" });
     const destination = found.items?.[0]?.page?.ref;
     const planned = get("plan_navigation");
     if (!planned && destination) return calls("plan_navigation", { destination });
     if (planned?.evidence && planned.steps?.length) {
-      const issued = get("start_task");
-      if (planned.verifiedPlan && !issued) return calls("start_task", { plan: planned.verifiedPlan });
-      return geoTurn(planned.steps.map(step => fact(step.instruction, planned.evidence!)), [], issued?.proposal);
+      return geoTurn(planned.steps.map(step => fact(step.instruction, planned.evidence!)), [],
+        planned.verifiedPlan ? interactive("start_task", planned.verifiedPlan) : undefined);
     }
     return geoTurn([limitation("I couldn’t verify a route from here.")]);
   }
@@ -87,16 +98,17 @@ export const scriptedGeoTurn: NonNullable<AiProvider["agentTurn"]> = async input
     ? [geoTool("search_skills", { query: search })] : [])]);
   const doc = knowledge.items?.[0];
   const guidancePlan = get("create_guidance_plan");
-  const task = get("start_task");
   if (doc) {
     if (asksProcedure && !textOnly && !guidancePlan) return calls("create_guidance_plan", { kind: "document", document: doc.ref });
-    if (guidancePlan?.ref && !task) return calls("start_task", { plan: guidancePlan.ref });
     const text = /receipts/i.test(search) ? "Check your billing history for receipts."
       : /two-factor/i.test(search) ? "Select Security."
       : /subscription/i.test(search) ? "Open Workspace settings."
       : /project/i.test(search) ? "Choose Create project to open the setup form."
       : doc.excerpt?.includes("Open Billing to view") ? "Open Billing to view your invoices." : "Open Billing and choose New invoice.";
-    return geoTurn([fact(text, doc.evidence)], [], task?.proposal);
+    return guidancePlan?.ref ? geoTurn([fact(guidancePlan.instruction ?? text, guidancePlan.evidence!),
+      ...(guidancePlan.instruction !== text ? [fact(text, doc.evidence)] : [])], [],
+      interactive("start_task", guidancePlan.ref)) : geoTurn([fact(text, doc.evidence)], [],
+      textOnly ? { kind: "text_only", reason: "visitor_requested" } : undefined);
   }
   if (choseDownload && !skills?.items?.some(item => item.name?.includes("Download")))
     return geoTurn([limitation("That guide is no longer available.")]);
@@ -106,9 +118,7 @@ export const scriptedGeoTurn: NonNullable<AiProvider["agentTurn"]> = async input
     if (skills.items.length > 1) return geoTurn([{ kind: "clarification", text: "Do you want to Create an invoice or Download an invoice?" }]);
   }
   if (selected?.description) {
-    const issued = get("start_guide");
-    if (!issued) return calls("start_guide", { guide: selected.ref });
-    return geoTurn([fact(selected.description, selected.evidence)], [], issued.proposal);
+    return geoTurn([fact(selected.description, selected.evidence)], [], interactive("start_guide", selected.ref));
   }
   return geoTurn([limitation("I couldn’t find an answer in the available help content.")]);
 };

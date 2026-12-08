@@ -9,10 +9,9 @@ import { retrieveGeoKnowledge, withinSignal } from "../adaptiveRetrieval.js";
 import { retrieveSkills } from "../../skills/retrieval.js";
 import { sameWithTypo } from "../../skills/ranking.js";
 import { clipEvidence, plainEvidence } from "../evidence.js";
-import { References } from "./grounding.js";
+import { agentRef as ref, References } from "./grounding.js";
 const resultSchema = z.record(z.string(), z.json());
 const empty = z.object({}).strict();
-const ref = z.string().regex(/^[a-f0-9]{32}$/);
 const query = z.string().trim().min(1).max(180);
 const offset = z.number().int().min(0).max(480).default(0);
 const limit = z.number().int().min(1).max(8).default(5);
@@ -39,6 +38,7 @@ export function agentTools(options, signal) {
     const embeds = requestEmbeddings(options.embedder, signal);
     const trace = [];
     const knowledge = new Map();
+    const actionEvidence = new Map();
     const cache = new Map();
     let skillMetrics;
     let graphPromise;
@@ -47,8 +47,8 @@ export function agentTools(options, signal) {
     const pickPage = (reference) => reference ? pages.get(reference) : page;
     const currentPage = (item) => item.id === page?.id && item.revision === page.revision;
     const pageData = (item) => ({ ref: pageRef(item), name: item.name, route: item.route });
-    const sameObservation = () => !!screen?.observedAt && Date.now() - screen.observedAt <= 30_000;
-    const liveAllowed = () => screen?.consent && sameObservation() ? screen.current() : Promise.resolve(false);
+    const sameObservation = () => !!screen?.consent && !!screen.observedAt && Date.now() - screen.observedAt <= 30_000;
+    const liveAllowed = () => screen && sameObservation() ? screen.current() : Promise.resolve(false);
     const observed = (target) => currentPage(target.page) && sameObservation()
         ? screen?.observation?.elements.find(item => item.id === target.element.id) : undefined;
     const eligibleHighlight = (target) => target.page.definition.liveEnabled && canHighlight(target.element) &&
@@ -57,24 +57,34 @@ export function agentTools(options, signal) {
             && (!target.element.selectors.length || other.selectors.some(selector => target.element.selectors.includes(selector)))).length === 1;
     const verifiedDestination = (target, navigation) => target.element.destination
         ? navigation?.routes.get(target.element.destination) ?? undefined : undefined;
-    const controlData = (target, navigation, live = false) => {
+    const mayOfferHighlight = () => !!screen?.available && access.canStart && !access.hasActiveGuidance;
+    const controlData = (target, navigation, live = false, initial = false) => {
         const { page, element } = target;
         const key = pageRef(page) + "/" + element.id;
         const destination = verifiedDestination(target, navigation);
         const label = element.label;
+        const description = initial ? excerpt(element.description ?? "", 160) : element.description;
         const text = [`${label} is an approved ${element.role} on ${page.name}.`,
             element.parentLabel && `It is under ${element.parentLabel}.`, element.region && `Its approved position is ${element.region}.`,
-            destination && `${label} opens ${destination.name}.`, element.description].filter(Boolean).join(" ");
+            destination && `${label} opens ${destination.name}.`, description].filter(Boolean).join(" ");
         const observation = live ? observed(target) : undefined;
         const liveText = observation && [`${label} is visible on the current screen.`,
             observation.position && `${label} is in the ${observation.position} position.`,
             observation.enabled !== undefined && `${label} is ${observation.enabled ? "enabled" : "disabled"}.`,
             observation.expanded !== undefined && `${label} is ${observation.expanded ? "open" : "closed"}.`,
             observation.required === true && `${label} is required.`].filter(Boolean).join(" ");
-        return { ref: elements.add(key, target), evidence: evidence.add(key + "/approved", { text }), label, role: element.role,
-            description: element.description, parent: element.parentLabel, region: element.region,
-            page: pageData(page), destination: destination ? { verified: true, ...pageData(destination) } : element.role === "link" ? { verified: false } : undefined,
-            highlightable: eligibleHighlight(target) && (!element.destination || !!destination) && observation?.enabled !== false,
+        const reference = elements.add(key, target);
+        const proof = evidence.add(key + (initial ? "/summary" : "/approved"), { text });
+        const highlightable = mayOfferHighlight() && currentPage(page) && eligibleHighlight(target) &&
+            (!element.destination || !!destination || initial) && observation?.enabled !== false;
+        if (currentPage(page))
+            actionEvidence.set(proof, { type: "highlight_element", target: reference });
+        const details = { ref: reference, evidence: proof, label, role: element.role,
+            description, parent: element.parentLabel, region: element.region, highlightable };
+        if (initial)
+            return { ...details, destinationNeedsVerification: !!element.destination || undefined };
+        return { ...details, page: pageData(page),
+            destination: destination ? { verified: true, ...pageData(destination) } : element.role === "link" ? { verified: false } : undefined,
             ...(observation && liveText && { live: { observed: true, position: observation.position, enabled: observation.enabled,
                     expanded: observation.expanded, required: observation.required,
                     evidence: evidence.add(key + "/observed", { text: liveText, live: true, current: liveAllowed }) } }),
@@ -182,8 +192,9 @@ export function agentTools(options, signal) {
         return { items: found.eligibleActions.slice(start, start + count).map(skill => {
                 const ref = skills.add(skill.id + "/" + skill.versionId, skill);
                 const { name, description, intentExamples } = skill.metadata;
-                return { ref, name, description, intentExamples: intentExamples.slice(0, 2), guideAvailable: true, score: skill.score,
-                    evidence: evidence.add(ref, { text: `${name}. ${description}`, current: async () => !!await resolveGuide(skill) }) };
+                const proof = evidence.add(ref, { text: `${name}. ${description}`, current: async () => !!await resolveGuide(skill) });
+                actionEvidence.set(proof, { type: "start_guide", target: ref });
+                return { ref, name, description, intentExamples: intentExamples.slice(0, 2), guideAvailable: true, score: skill.score, evidence: proof };
             }), nextOffset: start + count < found.eligibleCount ? start + count : null };
     }
     register("search_skills", "Search the eligible Geo skills and their associated published walkthroughs. Results are ranked suggestions.", z.object({ query, limit }).strict(), "guidance", "read", (input, work) => skillResults(input.query, 0, input.limit, work, false));
@@ -242,6 +253,8 @@ export function agentTools(options, signal) {
         const proof = evidence.add(reference, { text: instructions.join(" ") });
         const verifiedPlan = access.canStart ? plans.add(reference, { task: graphPlan(planned), evidence: proof,
             instruction: instructions[0], navigation: planned }) : undefined;
+        if (verifiedPlan)
+            actionEvidence.set(proof, { type: "start_task", target: verifiedPlan });
         return { reachable: true, ref: reference, verifiedPlan, destination: pageData(target), evidence: proof,
             steps: steps.map(({ from, to, control }, i) => ({ from: pageData(from), to: pageData(to),
                 control: elements.add(pageRef(from) + "/" + control.id, { page: from, element: control }), instruction: instructions[i] })) };
@@ -258,7 +271,9 @@ export function agentTools(options, signal) {
             const instructions = navigation.steps.map(({ from, to, control }) => `From ${from.name}, select “${control.label}” to open ${to.name}.`);
             const plan = { task: graphPlan(navigation), evidence: evidence.add(input.route, { text: instructions.join(" ") }), navigation,
                 instruction: instructions[0] };
-            return { ref: plans.add(input.route, plan), evidence: plan.evidence, instruction: plan.instruction };
+            const reference = plans.add(input.route, plan);
+            actionEvidence.set(plan.evidence, { type: "start_task", target: reference });
+            return { ref: reference, evidence: plan.evidence, instruction: plan.instruction };
         }
         const item = documents.get(input.document);
         if (!item)
@@ -270,8 +285,11 @@ export function agentTools(options, signal) {
         const proof = evidence.add(input.document, { text: `${item.title}. ${steps.map(step => step.text).join(" ")}`, citation,
             current: () => currentPublicChunk(db, { ...scope, sourceIds: config.sourceIds }, item.chunkId) });
         const plan = { task: { kind: "document", chunk: item.chunkId }, evidence: proof, instruction: steps[0].text };
-        return { ref: plans.add(input.document, plan), evidence: plan.evidence, instruction: plan.instruction };
+        const reference = plans.add(input.document, plan);
+        actionEvidence.set(plan.evidence, { type: "start_task", target: reference });
+        return { ref: reference, evidence: plan.evidence, instruction: plan.instruction };
     });
+    let progressEvidence;
     const progress = async () => {
         const walkthrough = options.productContext;
         const task = walkthrough ? { status: walkthrough.state, objective: walkthrough.workflow, step: walkthrough.step,
@@ -281,55 +299,86 @@ export function agentTools(options, signal) {
         const { status, objective, instruction, step, total, completed, remaining } = task;
         const text = [`The current guidance walkthrough is on step ${step}${total ? ` of ${total}` : ""}. Its status is ${status}.`,
             objective && `The objective is ${objective}.`, instruction].filter(Boolean).join(" ");
-        return { active: true, status, objective, instruction, step, total, completed, remaining,
-            evidence: evidence.add("progress", { text, live: true }) };
+        progressEvidence = evidence.add("progress", { text, live: true, current: options.currentProgress });
+        return { active: true, status, objective, instruction, step, total, completed, remaining, evidence: progressEvidence };
     };
     register("get_task_progress", "Read the active walkthrough or task and its verified next instruction.", empty, "public", "read", progress);
     register("continue_task", "Read the verified continuation and explain how to confirm it using the existing guidance controls. This does not advance a step.", empty, "public", "prepare", async () => ({ ...await progress(), requiresVisitorControl: true }));
     register("cancel_guidance", "Check the current guidance and return the existing visitor-controlled cancellation path.", empty, "public", "prepare", async () => ({ ...await progress(), requiresVisitorControl: true }));
-    register("highlight_element", "Prepare a Show me where offer for an authorized current-page control. Visitor acceptance is required.", z.object({ element: ref }).strict(), "screen", "prepare", async (input) => {
-        const target = elements.get(input.element);
-        const validate = async () => !!target && currentPage(target.page) && eligibleHighlight(target) && observed(target)?.enabled !== false
-            && (!target.element.destination || !!verifiedDestination(target, await graph())) && !!screen?.consent && await screen.current();
-        if (access.hasActiveGuidance || !target || !await validate())
-            return errors("highlight_unavailable");
-        const data = controlData(target, await graph());
-        return { proposal: proposals.add(input.element, { type: "highlight_element", name: target.element.label, evidence: data.evidence, target, validate }),
-            evidence: data.evidence, label: "Show me where", requiresAcceptance: true };
-    });
-    register("start_guide", "Prepare a Guide me offer using a returned guide or skill reference. Visitor acceptance is required.", z.object({ guide: ref }).strict(), "guidance", "prepare", async (input) => {
-        const skill = skills.get(input.guide);
-        const validate = async () => {
-            if (!skill || !access.canStart || !config.guidance?.enabled || !access.pageUrl)
-                return false;
-            const guide = await resolveGuide(skill);
-            return !!guide && !!entryDecision(guide.definition, new URL(access.pageUrl), guide.skill.entryPath, guide.guide.buildUrl);
-        };
-        if (!skill || !await validate())
-            return errors("guide_unavailable");
-        const proof = evidence.add(input.guide, { text: `${skill.name}. ${skill.metadata.description}` });
-        return { proposal: proposals.add(input.guide, { type: "start_guide", name: skill.name, evidence: proof, skill, validate }),
-            evidence: proof, label: "Guide me", requiresAcceptance: true };
-    });
-    register("start_task", "Prepare a Guide me through this offer using a validated guidance-plan reference. Visitor acceptance is required.", z.object({ plan: ref }).strict(), "interface", "prepare", async (input) => {
-        const plan = plans.get(input.plan);
-        const validate = async () => !!plan && access.canStart && (plan.task.kind === "route" ||
-            (await activeDocumentSteps(db, { ...scope, sourceIds: config.sourceIds }, plan.task.chunk)).length > 1);
-        if (!plan || !await validate())
-            return errors("task_unavailable");
-        return { proposal: proposals.add(input.plan, { type: "start_task", name: plan.navigation?.destination.name ?? "Documented procedure",
-                evidence: plan.evidence, plan, validate }), evidence: plan.evidence, label: "Guide me through this", requiresAcceptance: true };
-    });
+    async function resolveAction(action, work) {
+        if (!access.permitted || !access.canStart || access.hasActiveGuidance)
+            return;
+        const { target: reference } = action;
+        if (action.type === "prepared") {
+            const proposal = proposals.get(reference);
+            return proposal && await proposal.validate(work) ? proposal : undefined;
+        }
+        if (action.type === "highlight_element") {
+            const target = elements.get(reference);
+            if (!target)
+                return;
+            const validate = async () => mayOfferHighlight() && currentPage(target.page) && eligibleHighlight(target)
+                && (!target.element.destination || !!verifiedDestination(target, await graph()))
+                && !(await liveAllowed() && observed(target)?.enabled === false);
+            if (!await validate())
+                return;
+            const navigation = target.element.destination ? await graph() : undefined;
+            return { type: action.type, name: target.element.label, evidence: controlData(target, navigation).evidence, target, validate };
+        }
+        if (action.type === "start_guide") {
+            const skill = skills.get(reference);
+            if (!skill)
+                return;
+            const validate = async () => {
+                if (!config.guidance?.enabled || !access.pageUrl)
+                    return false;
+                const guide = await resolveGuide(skill);
+                return !!guide && !!entryDecision(guide.definition, new URL(access.pageUrl), guide.skill.entryPath, guide.guide.buildUrl);
+            };
+            if (!await validate())
+                return;
+            const proof = evidence.add(reference, { text: `${skill.name}. ${skill.metadata.description}` });
+            return { type: action.type, name: skill.name, evidence: proof, skill, validate };
+        }
+        const plan = plans.get(reference);
+        if (!plan)
+            return;
+        const validate = async () => plan.task.kind === "route" ||
+            (await activeDocumentSteps(db, { ...scope, sourceIds: config.sourceIds }, plan.task.chunk)).length > 1;
+        if (!await validate())
+            return;
+        return { type: action.type, name: plan.navigation?.destination.name ?? "Documented procedure", evidence: plan.evidence, plan, validate };
+    }
+    function hasActionReference(action) {
+        switch (action.type) {
+            case "prepared": return !!proposals.get(action.target);
+            case "highlight_element": return !!elements.get(action.target);
+            case "start_guide": return !!skills.get(action.target);
+            case "start_task": return !!plans.get(action.target);
+        }
+    }
+    async function prepare(action, work, error, label) {
+        const resolved = await resolveAction(action, work);
+        return resolved ? { proposal: proposals.add(action.type + "/" + action.target, resolved),
+            evidence: resolved.evidence, label, requiresAcceptance: true } : errors(error);
+    }
+    register("highlight_element", "Check whether an approved current-page control can be offered. For a known target use the direct final action. Execution requires visitor acceptance and screen access.", z.object({ element: ref }).strict(), "interface", "prepare", (input, work) => prepare({ type: "highlight_element", target: input.element }, work, "highlight_unavailable", "Show me where"));
+    register("start_guide", "Check an eligible published guide and its entry. Prefer passing a known guide reference to the final decision.", z.object({ guide: ref }).strict(), "guidance", "prepare", (input, work) => prepare({ type: "start_guide", target: input.guide }, work, "guide_unavailable", "Guide me"));
+    register("start_task", "Check a verified plan. Prefer passing the plan reference to the final decision.", z.object({ plan: ref }).strict(), "interface", "prepare", (input, work) => prepare({ type: "start_task", target: input.plan }, work, "task_unavailable", "Guide me through this"));
     function allowed(permission) {
-        if (!access.permitted)
-            return false;
-        if (permission === "screen")
-            return !!page && !!screen?.consent;
-        if (permission === "interface")
-            return true;
-        if (permission === "guidance")
-            return !!config.guidance?.enabled;
-        return true;
+        return access.permitted && (permission !== "guidance" || !!config.guidance?.enabled);
+    }
+    function initialPage() {
+        if (!access.permitted || !page)
+            return;
+        const terms = tokens(options.question);
+        const elements = page.definition.elements.filter(item => item.readable && item.category !== "Content")
+            .map(element => ({ element, score: rank(terms, element.label) * 3 + rank(terms, [element.description, element.parentLabel, element.role].filter(Boolean).join(" ")) }))
+            .sort((a, b) => b.score - a.score);
+        const controls = elements.slice(0, 8).map(({ element }) => controlData({ page, element }, undefined, false, true));
+        while (Buffer.byteLength(JSON.stringify(controls)) > 2_800)
+            controls.pop();
+        return { name: page.name, route: page.route, controls, moreControls: elements.length > controls.length };
     }
     function bounded(result, size, start) {
         // Omit undefined optional properties before checking the JSON result boundary.
@@ -379,7 +428,15 @@ export function agentTools(options, signal) {
         return result;
     }
     return { definitions: [...tools.values()].filter(tool => allowed(tool.permission)).map(tool => tool.definition),
-        evidence, proposals, execute, isRead: (name) => tools.get(name)?.effect !== "prepare",
+        evidence, initialPage, resolveAction, hasActionReference, execute,
+        isProgressEvidence: (approved) => !!progressEvidence && approved.has(progressEvidence),
+        supportsAction: (proposal, approved) => approved.has(proposal.evidence) ||
+            proposal.type === "highlight_element" && [...approved].some(proof => {
+                const reference = actionEvidence.get(proof);
+                return reference?.type === "highlight_element" && elements.get(reference.target) === proposal.target;
+            }),
+        referencedActions: (approved) => [...approved].flatMap(proof => actionEvidence.get(proof) ?? []),
+        isRead: (name) => tools.get(name)?.effect !== "prepare",
         embeds, trace, knowledge, get skills() { return skillMetrics; } };
 }
 //# sourceMappingURL=tools.js.map

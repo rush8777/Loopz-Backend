@@ -7,7 +7,7 @@ import { agentSkills, experiences, geoAgentConversations, geoAgentGuidance, geoA
 import { safeEntryPath } from "../src/lib/geoAgent/guidance.js";
 import { processKnowledgeJob } from "../src/lib/knowledge/jobs.js";
 import { processSkillIndex } from "../src/lib/skills/registry.js";
-import { fact, geoTool, geoTranscript, geoTurn, scriptedGeoTurn } from "./fixtures/geo-model.js";
+import { fact, interactive, geoTool, geoTranscript, geoTurn, scriptedGeoTurn } from "./fixtures/geo-model.js";
 import { createTestApp, signup } from "./helpers.js";
 
 const origin = "https://example.test";
@@ -270,7 +270,7 @@ describe("interactive Geo guidance", () => {
       if (!skill) return scripted;
       return geoTurn([fact(metadata.description, skill.evidence),
         fact("The workflow deletes every other invoice.", skill.evidence),
-        fact("A fabricated source can verify this.", "f".repeat(32))], [], get("start_guide")?.proposal);
+        fact("A fabricated source can verify this.", "f".repeat(32))], [], interactive("start_guide", skill.ref));
     });
     const answer = await ask(chat);
     expect(answer.message).toBe(metadata.description);
@@ -283,7 +283,7 @@ describe("interactive Geo guidance", () => {
       config: fixture.definition.geoAgent, question: "Create an invoice",
     });
     expect(preview.statusCode, preview.body).toBe(200);
-    expect(preview.json().reasoning).toMatchObject({ flags: expect.arrayContaining(["unsupported_claim"]), providerCalls: 3 });
+    expect(preview.json().reasoning).toMatchObject({ flags: expect.arrayContaining(["unsupported_claim"]), providerCalls: 2 });
     expect(preview.json().message).toBe(metadata.description);
 
     model.mockRejectedValueOnce(new Error("credential-internal-exception"));
