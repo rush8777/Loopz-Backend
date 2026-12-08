@@ -1,21 +1,27 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
+import type { AiGenerateInput } from "../src/lib/ai/providers/types.js";
 import { describe, expect, it, vi } from "vitest";
 import { scriptedGeoTurn } from "./fixtures/geo-model.js";
 import { createTestApp, signup } from "./helpers.js";
 import { env } from "../src/config.js";
-import { knowledgeSources, pageDefinitions, sessionEvents, sites } from "../src/db/schema.js";
+import { interfaceEmbeddings, knowledgeSources, pageDefinitions, sessionEvents, sites } from "../src/db/schema.js";
 import { matchInterfaceRoute, observationInput } from "../src/lib/interfaceKnowledge/contracts.js";
 import { currentInterfacePage } from "../src/lib/interfaceKnowledge/registry.js";
 import { processKnowledgeJob } from "../src/lib/knowledge/jobs.js";
+import type { KnowledgeEmbedder } from "../src/lib/knowledge/embeddings.js";
+import { agentTools } from "../src/lib/geoAgent/agent/tools.js";
+import { answerFromKnowledge } from "../src/lib/geoAgent/answer.js";
+import { geoAgentConfig } from "../src/lib/geoAgent/config.js";
+import { geoTool, fact, geoTranscript, geoTurn, interactive } from "./fixtures/geo-model.js";
 
 const origin = "https://example.test";
 const button = { role: "button", category: "Controls", label: "Create project", description: "Opens the project creation form.", selectors: [] };
 
-async function setup() {
-  const generate = vi.fn(async () => ({ text: JSON.stringify({ suggestions: [] }), provider: "mock" as const, model: "fixture",
+async function setup(embedder: KnowledgeEmbedder | null = null) {
+  const generate = vi.fn(async (_input: AiGenerateInput) => ({ text: JSON.stringify({ suggestions: [] }), provider: "mock" as const, model: "fixture",
     usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 } }));
-  const ctx = await createTestApp({ aiProvider: { name: "mock", model: "fixture", generate, agentTurn: scriptedGeoTurn }, knowledgeEmbedder: null });
+  const ctx = await createTestApp({ aiProvider: { name: "mock", model: "fixture", generate, agentTurn: scriptedGeoTurn }, knowledgeEmbedder: embedder });
   const owner = await signup(ctx.app);
   const headers = { authorization: `Bearer ${owner.accessToken}` };
   const site = (await ctx.app.inject({ url: "/auth/onboarding", headers })).json().site;
@@ -122,7 +128,7 @@ describe("approved interface registry", () => {
       expect(approved.statusCode, approved.body).toBe(200);
       const current = await currentInterfacePage(ctx.db, ctx.scope, new URL(origin + "/projects/customer-id"), false);
       expect(current?.active.elements[0]).toMatchObject({ id, readable: true });
-      const rescanned = await save(4, [{ ...button, description: "" }]);
+      const rescanned = await save(4, [{ ...button, description: "Scanner copy replaced with a conflicting description." }]);
       expect(rescanned.json().differences).toMatchObject({ unchanged: 1, added: 0, missing: 0, changed: 0 });
       expect((await load()).draft.elements[0]).toMatchObject({ id, description: button.description, readable: true });
       const { draft } = await load();
@@ -133,6 +139,123 @@ describe("approved interface registry", () => {
       const other = await signup(ctx.app);
       const otherHeaders = { authorization: `Bearer ${other.accessToken}` };
       expect((await ctx.app.inject({ url, headers: otherHeaders })).statusCode).toBe(404);
+    } finally { await ctx.app.close(); ctx.cleanup(); }
+  });
+
+  it("enriches a reviewed batch from public evidence, keeps manual copy and indexes only supported draft changes", async () => {
+    const embedding = vi.fn(async (texts: string[]) => ({
+      vectors: texts.map(text => /invite|colleague|colaborador/i.test(text) ? [1, 0, 0] : [0, 1, 0]), tokens: texts.length * 10,
+    }));
+    const embedder = { key: "test:interface", dimensions: 3, embed: embedding };
+    const ctx = await setup(embedder);
+    try {
+      const invite = { ...button, id: randomUUID(), readable: true, label: "Invite member", description: "Button labeled Invite member." };
+      const manual = { ...button, id: randomUUID(), readable: true };
+      const unknown = { ...button, id: randomUUID(), readable: true, label: "Manage access", description: "" };
+      const hidden = { ...button, id: randomUUID(), readable: false, label: "Private command", description: "" };
+      const route = "/team";
+      const request = (method: "GET" | "POST" | "PATCH", url: string, payload?: object) =>
+        ctx.app.inject({ method, url, headers: ctx.headers, payload });
+      const created = (await request("POST", ctx.base, { name: "Team management", url: origin + route, route })).json().page;
+      const url = ctx.base + "/" + created.id;
+      const detail = (await request("GET", url)).json().page;
+      const sourceUrl = ctx.base.replace(/interface\/pages$/, "sources");
+      const description = "Invite member opens the workspace invitation form.";
+      for (const source of [
+        { name: "Invite member documentation", visibility: "public", content: description },
+        { name: "Manage access notes", visibility: "private", content: "Manage access secretly deletes the entire workspace." },
+      ]) {
+        const createdSource = await request("POST", sourceUrl, { type: "manual", visibility: source.visibility,
+          name: source.name, config: { title: source.name, content: source.content } });
+        expect(createdSource.statusCode, createdSource.body).toBe(201);
+        expect(await processKnowledgeJob(ctx.db, embedder, AbortSignal.timeout(4_000))).toBe(true);
+      }
+      expect((await request("PATCH", url, { version: 1, draft: { ...detail.draft, liveEnabled: true, elements: [invite, manual, unknown, hidden] } })).statusCode).toBe(200);
+      expect((await request("POST", url + "/approve", { version: 2 })).statusCode).toBe(200);
+      const activeBefore = (await request("GET", url)).json().page.active;
+      ctx.generate.mockImplementation(async input => {
+        const batch = JSON.parse(input.prompt);
+        expect(batch.controls.map((control: { label: string }) => control.label)).toEqual(["Invite member", "Manage access"]);
+        expect(input.prompt).not.toMatch(/secretly deletes|Private command/);
+        const proof = batch.evidence.find((row: { text: string }) => row.text === description);
+        expect(proof).toBeDefined();
+        return { text: JSON.stringify({ suggestions: [
+          { control: 1, evidence: proof.n, description, goals: ["Collaborate with a teammate", "Invite a colleague"] },
+          { control: 2, evidence: proof.n, description: "Manage access destroys the workspace." },
+          { control: 2, evidence: proof.n, description },
+        ] }), provider: "mock", model: "fixture", usage: { promptTokens: 240, completionTokens: 70, totalTokens: 310 } };
+      });
+      embedding.mockClear();
+      const response = await request("POST", url + "/enrich", { version: 3, ids: [invite.id, manual.id, unknown.id, hidden.id] });
+      expect(response.statusCode, response.body).toBe(200);
+      const result = response.json();
+      expect(result.suggestions).toEqual([expect.objectContaining({ id: invite.id, description,
+        semantic: expect.objectContaining({ evidence: expect.objectContaining({ kind: "documentation" }) }) })]);
+      expect(result.uncertain).toEqual([unknown.id]);
+      expect(ctx.generate).toHaveBeenCalledTimes(1);
+      expect(embedding).toHaveBeenCalledTimes(2); // one batch retrieval and one batch indexing call
+      expect(await ctx.db.select().from(interfaceEmbeddings)).toHaveLength(1);
+      const unsaved = (await request("GET", url)).json().page;
+      expect(unsaved.active).toEqual(activeBefore);
+      expect(unsaved.draft.elements[0].description).toBe(invite.description);
+      const repeated = await request("POST", url + "/enrich", { version: 3, ids: [invite.id, unknown.id] });
+      expect(repeated.statusCode, repeated.body).toBe(200);
+      expect(embedding).toHaveBeenCalledTimes(3); // unchanged semantic text reused the stored vector
+      const saved = await request("PATCH", url, { version: 3, draft: { ...unsaved.draft, elements: [
+        { ...invite, ...result.suggestions[0] }, manual, unknown, hidden,
+      ] } });
+      expect(saved.statusCode, saved.body).toBe(200);
+      const draftOnly = (await request("GET", url)).json().page;
+      expect(draftOnly.active).toEqual(activeBefore);
+      expect(draftOnly.enrichmentCandidates).toEqual([unknown.id]);
+      expect((await request("POST", url + "/approve", { version: 4 })).statusCode).toBe(200);
+      const approved = await currentInterfacePage(ctx.db, ctx.scope, new URL(origin + route), false);
+      expect(approved?.active.elements[0]).toMatchObject({ description });
+      expect(approved?.active.elements[1].description).toBe(manual.description);
+      if (!approved) throw new Error("Expected an approved interface");
+
+      const signal = AbortSignal.timeout(5_000);
+      const model = vi.fn(async (input: Parameters<NonNullable<import("../src/lib/ai/providers/types.js").AiProvider["agentTurn"]>>[0]) => {
+        const first = geoTranscript(input).currentPage?.controls[0];
+        expect(first?.label).toBe("Invite member");
+        return geoTurn([fact(description, first!.evidence)], [], interactive("highlight_element", first!.ref));
+      });
+      const base = { page: { ...approved, definition: approved.active }, db: ctx.db, scope: ctx.scope,
+        config: geoAgentConfig.parse({ schemaVersion: 1, appearance: {} }), history: [],
+        access: { permitted: true, canStart: true }, screen: { consent: false, available: true, current: async () => false },
+        signal, onDelta() {}, provider: { name: "mock" as const, model: "fixture", generate: ctx.generate, agentTurn: model } };
+      const ask = (question: string, vectors: KnowledgeEmbedder | null) => answerFromKnowledge({ ...base, question, embedder: vectors });
+      const direct = await ask("Where is Invite member?", embedder);
+      expect(direct.reasoning).toMatchObject({ providerCalls: 1, embeddingCalls: 0 });
+      const translated = await ask("Quiero añadir un colaborador", embedder);
+      expect(translated.reasoning).toMatchObject({ providerCalls: 1, embeddingCalls: 1 });
+      const indirect = await ask("Help me collaborate with a teammate", null);
+      expect(indirect.reasoning).toMatchObject({ providerCalls: 1, embeddingCalls: 0 });
+      expect([direct.highlight, translated.highlight, indirect.highlight]).toEqual([invite.id, invite.id, invite.id]);
+
+      const tools = agentTools({ ...base, embedder, question: "Quiero añadir un colaborador" }, signal);
+      const resultFromTool = await tools.execute(geoTool("search_interface", { kind: "element", query: "Quiero añadir un colaborador" }));
+      expect(resultFromTool).toMatchObject({ items: [expect.objectContaining({ label: "Invite member" })] });
+      expect((await request("POST", url + "/enrich", { version: 3, ids: [invite.id] })).statusCode).toBe(409);
+      const scan = await request("POST", url + "/scan");
+      expect(scan.statusCode, scan.body).toBe(201);
+      const token = new URL(scan.json().launchUrl).searchParams.get("movcues_editor_token");
+      const exchange = await ctx.app.inject({ method: "POST", url: "/public/interface-editor/exchange",
+        headers: { origin }, payload: { token } });
+      const rescanned = await ctx.app.inject({ method: "POST", url: "/public/interface-editor/draft",
+        headers: { origin, authorization: `Bearer ${exchange.json().token}` },
+        payload: { version: 5, elements: [{ ...button, label: invite.label, parentLabel: "People" }] } });
+      expect(rescanned.statusCode, rescanned.body).toBe(200);
+      expect(rescanned.json().differences.changed).toBe(1);
+      const stale = (await request("GET", url)).json().page;
+      expect(stale.draft.elements[0]).toMatchObject({ description, readable: false });
+      expect(stale.active.elements[0]).toMatchObject({ description, readable: true });
+      const reviewed = await request("PATCH", url, { version: 6, draft: {
+        ...stale.draft, elements: stale.draft.elements.map((element: { id: string }) =>
+          element.id === invite.id ? { ...element, readable: true } : element),
+      } });
+      expect(reviewed.statusCode, reviewed.body).toBe(200);
+      expect(reviewed.json().page.enrichmentCandidates).toContain(invite.id);
     } finally { await ctx.app.close(); ctx.cleanup(); }
   });
 

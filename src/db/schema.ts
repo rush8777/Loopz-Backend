@@ -1445,6 +1445,13 @@ export const interfaceScanSessions = sqliteTable("interface_scan_sessions", {
   exchanged: integer("exchanged", { mode: "boolean" }).notNull().default(false),
 });
 
+export const interfaceEmbeddings = sqliteTable("interface_embeddings", {
+  fingerprint: text("fingerprint").primaryKey(),
+  pageId: text("page_id").notNull().references(() => interfacePages.id, { onDelete: "cascade" }),
+  vector: text("vector", { mode: "json" }).notNull().$type<number[]>(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+}, table => [index("interface_embeddings_page_idx").on(table.pageId, table.createdAt)]);
+
 export const geoAgentConversations = sqliteTable("geo_agent_conversations", {
   id: text("id").primaryKey().$defaultFn(() => cuid("gac")),
   siteId: text("site_id").notNull().references(() => sites.id, { onDelete: "cascade" }),

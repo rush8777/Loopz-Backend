@@ -7,7 +7,7 @@ import { activeDocumentSteps, documentedSteps, graphPlan } from "../task.js";
 import { requestEmbeddings } from "../queryEmbeddings.js";
 import { retrieveGeoKnowledge, withinSignal } from "../adaptiveRetrieval.js";
 import { retrieveSkills } from "../../skills/retrieval.js";
-import { sameWithTypo } from "../../skills/ranking.js";
+import { elementRank, evidenceDescription, interfaceSemanticSearch, interfaceTerms, lexicalInterfaceRank, strongInterfaceMatch } from "../../interfaceKnowledge/semantics.js";
 import { clipEvidence, plainEvidence } from "../evidence.js";
 import { agentRef as ref, References } from "./grounding.js";
 const resultSchema = z.record(z.string(), z.json());
@@ -18,12 +18,6 @@ const limit = z.number().int().min(1).max(8).default(5);
 const pageInput = z.object({ page: ref.optional(), offset, limit }).strict();
 const errors = (error) => ({ error });
 const excerpt = (text, size = 480) => plainEvidence(text).slice(0, size);
-const tokens = (text) => [...new Set(text.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])].slice(0, 100);
-function rank(terms, text) {
-    const available = tokens(text);
-    return terms.reduce((score, word) => score + (available.includes(word) ? 3
-        : word.length > 3 && available.some(candidate => sameWithTypo(word, candidate)) ? 1 : 0), 0);
-}
 export function agentTools(options, signal) {
     const { access, db, scope, config, page, screen } = options;
     const evidence = new References();
@@ -36,6 +30,7 @@ export function agentTools(options, signal) {
     const proposals = new References();
     const tools = new Map();
     const embeds = requestEmbeddings(options.embedder, signal);
+    const searchSemantics = interfaceSemanticSearch(db, embeds.embedder);
     const trace = [];
     const knowledge = new Map();
     const actionEvidence = new Map();
@@ -63,7 +58,8 @@ export function agentTools(options, signal) {
         const key = pageRef(page) + "/" + element.id;
         const destination = verifiedDestination(target, navigation);
         const label = element.label;
-        const description = initial ? excerpt(element.description ?? "", 160) : element.description;
+        const approvedDescription = element.semantic?.evidence.kind === "destination" && !destination ? "" : evidenceDescription(element);
+        const description = initial ? excerpt(approvedDescription, 160) : approvedDescription;
         const text = [`${label} is an approved ${element.role} on ${page.name}.`,
             element.parentLabel && `It is under ${element.parentLabel}.`, element.region && `Its approved position is ${element.region}.`,
             destination && `${label} opens ${destination.name}.`, description].filter(Boolean).join(" ");
@@ -132,25 +128,35 @@ export function agentTools(options, signal) {
             items: approved.slice(input.offset, input.offset + input.limit).map(element => controlData({ page: selected, element }, undefined)),
             nextOffset: input.offset + input.limit < approved.length ? input.offset + input.limit : null };
     });
-    register("search_interface", "Rank approved pages or controls by search terms. Query labels, role, sections, descriptions and navigation destinations.", z.object({
+    register("search_interface", "Search approved pages and controls by purpose, label, section or verified destination.", z.object({
         query, page: ref.optional(), role: z.string().max(32).optional(), kind: z.enum(["page", "element"]).optional(), limit,
-    }).strict(), "interface", "read", async (input) => {
+    }).strict(), "interface", "read", async (input, work) => {
         const navigation = await graph();
         const selected = input.page ? pickPage(input.page) : undefined;
         if (input.page && !selected)
             return errors("page_unavailable");
         const available = selected ? [selected] : navigation?.approvedPages ?? (page ? [page] : []);
-        const terms = tokens(input.query);
-        const matches = available.flatMap(item => [
-            ...(input.kind !== "element" && !input.role ? [{ score: rank(terms, item.name) * 3 + rank(terms, item.route + " " + item.definition.description),
-                    data: () => ({ kind: "page", page: pageData(item), description: item.definition.description, evidence: evidence.add(pageRef(item) + "/content", { text: `${item.name}. ${item.definition.description}` }) }) }] : []),
-            ...(input.kind === "page" ? [] : item.definition.elements.filter(element => element.readable && (!input.role || input.role === element.role)).map(element => ({
-                score: rank(terms, element.label) * 3 + rank(terms, [item.name, element.description, element.role, element.parentLabel,
-                    verifiedDestination({ page: item, element }, navigation)?.name].filter(Boolean).join(" ")),
-                data: () => ({ kind: "element", ...controlData({ page: item, element }, navigation) }),
-            }))),
-        ]).filter(item => item.score > 0).sort((a, b) => b.score - a.score);
-        return { items: matches.slice(0, input.limit).map(item => ({ ...item.data(), score: item.score })) };
+        const terms = interfaceTerms(input.query);
+        const matches = input.kind === "element" || input.role ? [] :
+            available.map(item => ({
+                score: lexicalInterfaceRank(terms, item.name) * 3 + lexicalInterfaceRank(terms, item.route + " " + item.definition.description),
+                data: () => ({ kind: "page", page: pageData(item), description: item.definition.description,
+                    evidence: evidence.add(pageRef(item) + "/content", { text: `${item.name}. ${item.definition.description}` }) }),
+            }));
+        if (input.kind !== "page") {
+            const controls = available.flatMap(item => item.definition.elements
+                .filter(element => element.readable && (!input.role || input.role === element.role))
+                .map(element => ({ page: item, pageId: item.id, element, lexical: elementRank(terms, element, [item.name, verifiedDestination({ page: item, element }, navigation)?.name].filter(Boolean).join(" ")) })));
+            controls.sort((a, b) => b.lexical - a.lexical);
+            const semantic = controls.some(({ element }) => strongInterfaceMatch(terms, element)) ? undefined
+                : await searchSemantics(input.query, controls, work);
+            matches.push(...controls.map(target => ({
+                score: target.lexical + (semantic?.get(target.element) ?? 0),
+                data: () => ({ kind: "element", ...controlData(target, navigation) }),
+            })));
+        }
+        return { items: matches.filter(item => item.score > 0).sort((a, b) => b.score - a.score)
+                .slice(0, input.limit).map(item => ({ ...item.data(), score: item.score })) };
     });
     register("list_highlightable_elements", "List approved highlightable controls on an eligible page. Live state is available only with fresh consent.", pageInput, "interface", "read", async (input) => {
         const selected = pickPage(input.page);
@@ -368,17 +374,19 @@ export function agentTools(options, signal) {
     function allowed(permission) {
         return access.permitted && (permission !== "guidance" || !!config.guidance?.enabled);
     }
-    function initialPage() {
+    async function initialPage() {
         if (!access.permitted || !page)
             return;
-        const terms = tokens(options.question);
-        const elements = page.definition.elements.filter(item => item.readable && item.category !== "Content")
-            .map(element => ({ element, score: rank(terms, element.label) * 3 + rank(terms, [element.description, element.parentLabel, element.role].filter(Boolean).join(" ")) }))
-            .sort((a, b) => b.score - a.score);
-        const controls = elements.slice(0, 8).map(({ element }) => controlData({ page, element }, undefined, false, true));
+        const terms = interfaceTerms(options.question);
+        const candidates = page.definition.elements.filter(item => item.readable && item.category !== "Content")
+            .map(element => ({ pageId: page.id, element, lexical: elementRank(terms, element) }));
+        const semantic = candidates.some(({ element }) => strongInterfaceMatch(terms, element)) ? undefined
+            : await searchSemantics(options.question, candidates, signal);
+        candidates.sort((a, b) => (b.lexical + (semantic?.get(b.element) ?? 0)) - (a.lexical + (semantic?.get(a.element) ?? 0)));
+        const controls = candidates.slice(0, 8).map(({ element }) => controlData({ page, element }, undefined, false, true));
         while (Buffer.byteLength(JSON.stringify(controls)) > 2_800)
             controls.pop();
-        return { name: page.name, route: page.route, controls, moreControls: elements.length > controls.length };
+        return { name: page.name, route: page.route, controls, moreControls: candidates.length > controls.length };
     }
     function bounded(result, size, start) {
         // Omit undefined optional properties before checking the JSON result boundary.

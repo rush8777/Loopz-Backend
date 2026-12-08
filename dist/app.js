@@ -89,7 +89,7 @@ export async function buildApp(db, options = {}) {
     let stopKnowledgeWorker;
     const knowledgeEmbedder = options.knowledgeEmbedder === undefined ? createKnowledgeEmbedder() : options.knowledgeEmbedder;
     registerKnowledgeRoutes(app, db, knowledgeEmbedder);
-    registerInterfaceKnowledge(app, db, aiProvider);
+    registerInterfaceKnowledge(app, db, aiProvider, knowledgeEmbedder);
     registerGeoAgentRoutes(app, db, aiProvider, knowledgeEmbedder);
     if (env.KNOWLEDGE_WORKER_ENABLED) {
         app.addHook("onReady", async () => {

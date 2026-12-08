@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { interfacePages as pages } from "../../db/schema.js";
 import { interfaceDefinition, MAX_ELEMENTS, matchInterfaceRoute } from "./contracts.js";
+import { genericDescription } from "./semantics.js";
 import { isInterfaceDevUrl, isLoopback, sameInterfaceEnvironment } from "./pageUrl.js";
 export const pageScope = (scope) => and(eq(pages.orgId, scope.orgId), eq(pages.siteId, scope.siteId));
 export async function currentInterfacePage(db, scope, url, verified) {
@@ -39,7 +40,11 @@ export function restrictActive(active, draft) {
         const updated = next.get(element.id);
         if (element.readable && !updated?.readable)
             return { ...element, readable: false };
-        return element.destination && element.destination !== updated?.destination ? { ...element, destination: undefined } : element;
+        if (element.destination && element.destination !== updated?.destination) {
+            return { ...element, destination: undefined, ...(element.semantic?.evidence.kind === "destination"
+                    ? { description: "", semantic: undefined } : {}) };
+        }
+        return element;
     });
     return { ...active, elements, liveEnabled: active.liveEnabled && draft.liveEnabled,
         audience: draft.audience === "verified" ? "verified" : active.audience };
@@ -69,8 +74,9 @@ export function rescan(page, input, now) {
                 || previous.parentLabel !== candidate.parentLabel || previous.destination !== candidate.destination
                 || JSON.stringify(previous.selectors) !== JSON.stringify(candidate.selectors);
             const index = elements.indexOf(previous);
-            elements[index] = { ...previous, region: undefined, parentLabel: undefined, destination: undefined, ...candidate, description: previous.description && candidate.description === `${candidate.role[0].toUpperCase()}${candidate.role.slice(1)} labeled ${candidate.label}.`
-                    ? previous.description : candidate.description || previous.description,
+            const keepDescription = !!previous.semantic || !genericDescription(previous);
+            elements[index] = { ...previous, region: undefined, parentLabel: undefined, destination: undefined, ...candidate,
+                description: keepDescription ? previous.description : candidate.description || previous.description,
                 readable: !changed && previous.readable, lastObservedAt: now.toISOString() };
             differences[changed ? "changed" : "unchanged"]++;
         }

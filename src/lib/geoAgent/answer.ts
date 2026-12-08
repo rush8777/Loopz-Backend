@@ -102,23 +102,23 @@ export async function answerFromKnowledge(options: AgentOptions) {
   let firstActionMs: number | null = null;
   let fallback = config.fallback;
   const seenCallIds = new Set<string>();
-  const initial = JSON.stringify({
-    site: access.siteName?.slice(0, 100) ?? config.appearance.name,
-    preferences: access.permitted ? config.instructions.slice(0, 1000) : "",
-    currentPage: tools.initialPage(),
-    capabilities: { offerHighlight: access.permitted && access.canStart && !!options.screen?.available,
-      verifiedNavigation: access.permitted && access.canStart && !!options.navigation,
-      publishedGuides: access.permitted && access.canStart && !!config.guidance?.enabled && !!config.skillIds?.length },
-    screen: { available: options.screen?.available ?? false, consent: options.screen?.consent ?? false },
-    guidance: options.productContext ? { active: true, step: options.productContext.step, total: options.productContext.total }
-      : { active: !!access.hasActiveGuidance },
-    history: options.history.slice(-4).map(({ question, message }) => ({ question: question.slice(0, 350), message: message.slice(0, 480) })),
-    question: options.question,
-  });
-  const messages: AiAgentMessage[] = [{ role: "user", text: initial }];
   try {
     if (!provider) throw new AiAgentProviderError("configuration");
     if (!provider.agentTurn) throw new AiAgentProviderError("unsupported_tools");
+    const initial = JSON.stringify({
+      site: access.siteName?.slice(0, 100) ?? config.appearance.name,
+      preferences: access.permitted ? config.instructions.slice(0, 1000) : "",
+      currentPage: await tools.initialPage(),
+      capabilities: { offerHighlight: access.permitted && access.canStart && !!options.screen?.available,
+        verifiedNavigation: access.permitted && access.canStart && !!options.navigation,
+        publishedGuides: access.permitted && access.canStart && !!config.guidance?.enabled && !!config.skillIds?.length },
+      screen: { available: options.screen?.available ?? false, consent: options.screen?.consent ?? false },
+      guidance: options.productContext ? { active: true, step: options.productContext.step, total: options.productContext.total }
+        : { active: !!access.hasActiveGuidance },
+      history: options.history.slice(-4).map(({ question, message }) => ({ question: question.slice(0, 350), message: message.slice(0, 480) })),
+      question: options.question,
+    });
+    const messages: AiAgentMessage[] = [{ role: "user", text: initial }];
     let contextBytes = Buffer.byteLength(initial);
     for (let round = 0; round < env.GEO_AGENT_MODEL_ROUNDS; round++) {
       work.throwIfAborted();

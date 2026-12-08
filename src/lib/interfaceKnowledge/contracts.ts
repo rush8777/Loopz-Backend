@@ -48,6 +48,14 @@ export const staticLocator = z.string().max(58)
   .refine(value => /^\[data-(?:qa|testid|movcues-target)="[a-z][a-z-]{0,29}"\]$/i.test(value) && !deniedText.test(value.replace(/\[.*?="/, "").replace(/"\]$/, "")));
 const recordId = z.string().min(1).max(80).regex(/^[\w-]+$/);
 export const interfacePosition = z.enum(["top-left", "top-center", "top-right", "sidebar", "footer", "dialog", "center"]);
+export const interfaceSemantics = z.object({
+  basis: z.string().regex(/^[a-f0-9]{32}$/),
+  goals: z.array(approvedText(64)).max(3),
+  evidence: z.object({
+    kind: z.enum(["documentation", "interface", "destination", "walkthrough"]),
+    id: recordId,
+  }).strict(),
+}).strict();
 export const interfaceElement = z.object({
   id: z.uuid(), role: interfaceRole, category: z.enum(categories), label: approvedText(100),
   description: approvedText(360, 0), readable: z.boolean(), selectors: z.array(staticLocator).max(3).default([]),
@@ -56,6 +64,7 @@ export const interfaceElement = z.object({
   parentLabel: approvedText(100).optional(),
   destination: interfaceRoute.refine(path => !path.includes(":")).optional(),
   lastObservedAt: z.iso.datetime().optional(),
+  semantic: interfaceSemantics.optional(),
 }).strict();
 export const interfaceDefinition = z.object({
   schemaVersion: z.literal(1), description: approvedText(360, 0), mode: z.enum(["curated", "live"]),
@@ -77,7 +86,7 @@ export type InterfaceElement = z.infer<typeof interfaceElement>;
 
 export const scanElements = z.object({
   version: z.number().int().positive(),
-  elements: z.array(interfaceElement.omit({ id: true, readable: true, lastObservedAt: true })).max(MAX_ELEMENTS),
+  elements: z.array(interfaceElement.omit({ id: true, readable: true, lastObservedAt: true, semantic: true })).max(MAX_ELEMENTS),
 }).strict();
 
 export const approvedStructure = z.enum(["navigation", "dialog", "menu", "form", "table"]);
