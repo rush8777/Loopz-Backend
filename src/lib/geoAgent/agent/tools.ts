@@ -282,26 +282,26 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
     });
 
   register("create_guidance_plan", "Validate an existing verified route or numbered approved procedure. Arbitrary ordered controls are unsupported by the widget runtime.",
-    z.discriminatedUnion("kind", [z.object({ kind: z.literal("route"), route: ref }).strict(),
-      z.object({ kind: z.literal("document"), document: ref }).strict()]), "interface", "prepare", async input => {
+    z.object({ kind: z.enum(["route", "document"]), route: ref.optional(), document: ref.optional() }).strict(), "interface", "prepare", async input => {
+      if (input.kind === "route" ? !input.route || !!input.document : !input.document || !!input.route) return errors("invalid_arguments");
       if (!access.canStart) return errors("active_guidance");
       if (input.kind === "route") {
-        const navigation = routes.get(input.route);
+        const navigation = routes.get(input.route!);
         if (!navigation) return errors("invalid_reference");
         const instructions = navigation.steps.map(({ from, to, control }) => `From ${from.name}, select “${control.label}” to open ${to.name}.`);
-        const plan = { task: graphPlan(navigation), evidence: evidence.add(input.route, { text: instructions.join(" ") }), navigation,
+        const plan = { task: graphPlan(navigation), evidence: evidence.add(input.route!, { text: instructions.join(" ") }), navigation,
           instruction: instructions[0] };
-        return { ref: plans.add(input.route, plan), evidence: plan.evidence, instruction: plan.instruction };
+        return { ref: plans.add(input.route!, plan), evidence: plan.evidence, instruction: plan.instruction };
       }
-      const item = documents.get(input.document);
+      const item = documents.get(input.document!);
       if (!item) return errors("invalid_reference");
       const steps = await activeDocumentSteps(db, { ...scope, sourceIds: config.sourceIds }, item.chunkId);
       if (steps.length < 2) return errors("procedure_unavailable");
       const citation = { documentId: item.documentId, title: item.title, url: item.url };
-      const proof = evidence.add(input.document, { text: `${item.title}. ${steps.map(step => step.text).join(" ")}`, citation,
+      const proof = evidence.add(input.document!, { text: `${item.title}. ${steps.map(step => step.text).join(" ")}`, citation,
         current: () => currentPublicChunk(db, { ...scope, sourceIds: config.sourceIds }, item.chunkId) });
       const plan: Plan = { task: { kind: "document", chunk: item.chunkId }, evidence: proof, instruction: steps[0].text };
-      return { ref: plans.add(input.document, plan), evidence: plan.evidence, instruction: plan.instruction };
+      return { ref: plans.add(input.document!, plan), evidence: plan.evidence, instruction: plan.instruction };
     });
 
   const progress = async () => {

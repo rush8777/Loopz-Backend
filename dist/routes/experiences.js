@@ -24,8 +24,9 @@ import { getExperienceAnalytics, listExperienceAnalytics, listSurveyResponses } 
 import { runEntitlementTransaction } from "../db/transaction.js";
 import { assertSubscriptionActive, createEntitlementService } from "../lib/entitlements/service.js";
 import { sendEntitlementError } from "../lib/entitlements/http.js";
-import { applyOnsiteDocument, createBlock, createOnsiteChecklistDocument, createOnsiteDocument, duplicateDocument, emptyCell, inheritThemeDefaults, onsiteDocumentFromBuilder, remapWidgetStyle } from "../lib/experiences/onsiteDocument.js";
+import { applyOnsiteDocument, createBlock, createOnsiteChecklistDocument, createOnsiteDocument, duplicateDocument, emptyCell, inheritThemeDefaults, listBlocks, onsiteDocumentFromBuilder, remapWidgetStyle } from "../lib/experiences/onsiteDocument.js";
 import { glacierWelcomeArt } from "../lib/experiences/glacierWelcomeArt.js";
+import { glacierCursorFollower } from "../lib/experiences/glacierCursorFollower.js";
 import { isSourceAuthored } from "../lib/experiences/sourceMarkup.js";
 import { onsiteId } from "../lib/experiences/onsiteDocument.js";
 import { EXPERIENCE_TEMPLATES, SAVED_LAYOUT_ID, resolveTemplate, templatesFor } from "../lib/experiences/templateRegistry.js";
@@ -88,7 +89,7 @@ function targeting(pageRules) {
 function escapeBuilderText(value) {
     return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\"/g, "&quot;");
 }
-function onsiteBuilder(content, widgetType, template) {
+function onsiteBuilder(content, widgetType, template, omitAction = false) {
     const document = createOnsiteDocument(content.primaryAction?.type === "next_step");
     const [headingCell, bodyCell, buttonCell] = document.root.children;
     const heading = headingCell.block;
@@ -153,6 +154,8 @@ function onsiteBuilder(content, widgetType, template) {
             document.root.children = [{ ...emptyCell(), gap: 1, children: [headingCell, bodyCell] }, { ...buttonCell, sizing: { mode: "hug" } }];
         }
     }
+    if (omitAction)
+        document.root.children = document.root.children?.filter(cell => cell !== buttonCell && (widgetType !== "cursor_follow" || cell !== headingCell));
     const builder = { version: 1, projectData: {}, html: "", css: "" };
     applyOnsiteDocument(builder, inheritThemeDefaults(document), widgetType);
     builder.projectData.defaultThemeLayout = defaultThemeLayoutKey(builder.html, builder.css);
@@ -207,9 +210,9 @@ function initialDefinition(kind, widgetType, pageRules, siteTheme, builderMode =
     if (kind === "checklist")
         return initialChecklistDefinition("default", siteTheme);
     const content = {
-        heading: kind === "guide" ? "Welcome" : "A helpful message",
+        heading: widgetType === "cursor_follow" && builderMode === "onsite" ? "" : kind === "guide" ? "Welcome" : "A helpful message",
         body: "Add a concise message for your visitors.",
-        ...(builderMode === "onsite" ? { primaryAction: { label: kind === "guide" ? "Next" : "Got it", type: kind === "guide" ? "next_step" : "dismiss" } } : {}),
+        ...(builderMode === "onsite" && widgetType !== "cursor_follow" ? { primaryAction: { label: kind === "guide" ? "Next" : "Got it", type: kind === "guide" ? "next_step" : "dismiss" } } : {}),
     };
     if (kind === "guide") {
         const behavior = guidePattern === "modal"
@@ -222,7 +225,7 @@ function initialDefinition(kind, widgetType, pageRules, siteTheme, builderMode =
         design: { ...themedDesign(siteTheme), size: defaultWidgetSize(widgetType) },
         behavior: {
             dismissible: true,
-            showCloseButton: true,
+            showCloseButton: widgetType !== "cursor_follow",
             layer: { mode: widgetType === "modal" ? "always_on_top" : "auto" },
             ...(widgetType === "toast" ? { toastPosition: "bottom-right", autoDismissMs: null } : {}),
             ...(widgetType === "cursor_follow" ? { cursorOffset: { x: 16, y: 16 } } : {}),
@@ -234,7 +237,7 @@ function initialDefinition(kind, widgetType, pageRules, siteTheme, builderMode =
             ...(widgetType === "hotspot" ? { hotspotStyle: "pulse", hotspotColor: siteTheme?.colors.primary ?? DEFAULT_DESIGN.theme.primary } : {}),
         },
         targeting: targeting(pageRules),
-        ...(builderMode === "onsite" && widgetType !== "survey" ? { builder: onsiteBuilder(content, widgetType) } : {}),
+        ...(builderMode === "onsite" && widgetType !== "survey" ? { builder: onsiteBuilder(content, widgetType, undefined, widgetType === "cursor_follow") } : {}),
     };
     if (widgetType === "survey" && "content" in definition) {
         const firstId = `survey_step_${crypto.randomBytes(6).toString("hex")}`;
@@ -286,6 +289,17 @@ function applyDesign(definition, design, state, templateId) {
     definition.visualTheme = state;
     if (templateId)
         definition.template = { id: templateId, version: 1 };
+}
+function preserveCursorFollowerLayout(definition) {
+    if (!("content" in definition) || !definition.builder || definition.builder.html !== glacierCursorFollower.builder.html)
+        return;
+    const theme = definition.design.theme.siteTheme;
+    if (theme?.presentations?.cursor_follow) {
+        const copy = structuredClone(theme);
+        if (copy.presentations?.cursor_follow)
+            delete copy.presentations.cursor_follow.html;
+        definition.design.theme.siteTheme = copy;
+    }
 }
 function widgetTemplateCopy(id) {
     const copy = {
@@ -389,14 +403,22 @@ function instantiateTemplate(definition, kind, widgetType, templateId, theme) {
         const upgrade = templateId === "widget-upgrade-slideout";
         const welcome = templateId === "widget-welcome-modal";
         definition.content = {
-            heading: copy.heading,
-            body: copy.body,
-            primaryAction: upgrade ? { label: copy.action, type: "open_url", url: "https://example.com/plans" } : { label: copy.action, type: "dismiss" },
+            heading: widgetType === "cursor_follow" ? "" : copy.heading,
+            body: widgetType === "cursor_follow" ? "Add supporting text for your visitors." : copy.body,
+            ...(widgetType !== "cursor_follow" ? { primaryAction: upgrade ? { label: copy.action, type: "open_url", url: "https://example.com/plans" } : { label: copy.action, type: "dismiss" } } : {}),
             ...(welcome || upgrade ? { secondaryAction: { label: "Maybe later", type: "dismiss" } } : {}),
         };
         if (widgetType === "banner")
             definition.behavior.showCloseButton = false;
-        definition.builder = onsiteBuilder(definition.content, widgetType ?? "modal", { artwork: welcome && theme.surfaceFinish === "glass" });
+        definition.builder = onsiteBuilder(definition.content, widgetType ?? "modal", { artwork: welcome && theme.surfaceFinish === "glass" }, widgetType === "cursor_follow");
+        if (widgetType === "cursor_follow") {
+            definition.builder = structuredClone(glacierCursorFollower.builder);
+            const document = onsiteDocumentFromBuilder(definition.builder);
+            for (const block of listBlocks(document.root))
+                if (block.type === "text")
+                    block.inheritTypography = true;
+            definition.content = applyOnsiteDocument(definition.builder, document, widgetType).content;
+        }
     }
     return definition;
 }
@@ -507,6 +529,8 @@ function themePreview(component, theme, saved) {
     const selected = applyReusableVisual(saved?.layout, visualTheme(template ?? null, component, { source: "site" }, tokens));
     const size = saved?.layout.visual?.size ?? (widgetType ? defaultWidgetSize(widgetType) : undefined);
     applyDesign(definition, { ...themedDesign(selected.tokens), ...(size && { size }) }, selected.state, template?.id);
+    if (widgetType === "cursor_follow")
+        preserveCursorFollowerLayout(definition);
     return { id: component, versionId: "theme-preview", kind, widgetType, definition, stepId: sample.stepId,
         templateName: template?.name, customDefault: Boolean(saved) };
 }
@@ -797,6 +821,8 @@ export function registerExperienceRoutes(app, db, aiProvider) {
             const size = layout?.visual?.size ?? (parsed.data.kind === "widget" ? defaultWidgetSize(visualType) : undefined);
             const design = { ...themedDesign(selectedTheme.tokens), ...(size && { size }) };
             applyDesign(definition, design, selectedTheme.state, selectedTemplate?.id);
+            if (visualType === "cursor_follow")
+                preserveCursorFollowerLayout(definition);
             if (parsed.data.kind === "checklist" && isChecklistDefinition(definition) && (parsed.data.template === "blank" || isLegacyChecklistPreset))
                 applyOnsiteDocument(definition.builder, createOnsiteChecklistDocument(definition), "checklist", undefined, definition);
         }

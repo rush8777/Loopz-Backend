@@ -56,6 +56,7 @@ export class OpenAiProvider {
         const parsed = agentReply.safeParse(await agentHttp(this.fetcher, "https://api.openai.com/v1/chat/completions", { authorization: `Bearer ${this.apiKey}` }, {
             model: this.model, messages: [...messages, ...transcript],
             ...(/^(?:gpt-5|o[134])/.test(this.model) && { reasoning_effort: this.requestReasoningEffort }),
+            ...(/^gpt-6(?:\.|-)/.test(this.model) && { reasoning_effort: "none" }),
             max_completion_tokens: input.maxOutputTokens,
             ...(input.tools.length && { tools: input.tools.map(tool => ({ type: "function", function: tool })),
                 tool_choice: input.finalOnly ? "none" : "auto" }),

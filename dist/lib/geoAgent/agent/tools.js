@@ -246,8 +246,9 @@ export function agentTools(options, signal) {
             steps: steps.map(({ from, to, control }, i) => ({ from: pageData(from), to: pageData(to),
                 control: elements.add(pageRef(from) + "/" + control.id, { page: from, element: control }), instruction: instructions[i] })) };
     });
-    register("create_guidance_plan", "Validate an existing verified route or numbered approved procedure. Arbitrary ordered controls are unsupported by the widget runtime.", z.discriminatedUnion("kind", [z.object({ kind: z.literal("route"), route: ref }).strict(),
-        z.object({ kind: z.literal("document"), document: ref }).strict()]), "interface", "prepare", async (input) => {
+    register("create_guidance_plan", "Validate an existing verified route or numbered approved procedure. Arbitrary ordered controls are unsupported by the widget runtime.", z.object({ kind: z.enum(["route", "document"]), route: ref.optional(), document: ref.optional() }).strict(), "interface", "prepare", async (input) => {
+        if (input.kind === "route" ? !input.route || !!input.document : !input.document || !!input.route)
+            return errors("invalid_arguments");
         if (!access.canStart)
             return errors("active_guidance");
         if (input.kind === "route") {
