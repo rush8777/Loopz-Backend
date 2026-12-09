@@ -65,6 +65,7 @@ export const interfaceElement = z.object({
   destination: interfaceRoute.refine(path => !path.includes(":")).optional(),
   lastObservedAt: z.iso.datetime().optional(),
   semantic: interfaceSemantics.optional(),
+  descriptionEdited: z.literal(true).optional(),
 }).strict();
 export const interfaceElementKey = ({ role, label, selectors }: Pick<InterfaceElement, "role" | "label" | "selectors">) =>
   [role, label.toLowerCase(), ...selectors].join("\n");
@@ -88,7 +89,7 @@ export type InterfaceElement = z.infer<typeof interfaceElement>;
 
 export const scanElements = z.object({
   version: z.number().int().positive(),
-  elements: z.array(interfaceElement.omit({ id: true, readable: true, lastObservedAt: true, semantic: true })).max(MAX_ELEMENTS),
+  elements: z.array(interfaceElement.omit({ id: true, readable: true, lastObservedAt: true, semantic: true, descriptionEdited: true })).max(MAX_ELEMENTS),
 }).strict();
 
 export const approvedStructure = z.enum(["navigation", "dialog", "menu", "form", "table"]);

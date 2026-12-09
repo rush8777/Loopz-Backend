@@ -17,8 +17,11 @@ export function genericDescription({ label, role, description }) {
     const text = description.trim().replace(/\.$/, "").toLowerCase();
     return !text || text === `${role} labeled ${label}`.toLowerCase();
 }
+export function needsDescription(element) {
+    return !element.descriptionEdited && (genericDescription(element) || !!element.semantic && !currentSemantics(element));
+}
 export function canEnrich(element) {
-    return element.readable && (genericDescription(element) || !!element.semantic && !currentSemantics(element));
+    return element.readable && needsDescription(element);
 }
 export function evidenceDescription(element) {
     return genericDescription(element) || element.semantic && !currentSemantics(element) ? "" : element.description;

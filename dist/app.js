@@ -59,6 +59,7 @@ export async function buildApp(db, options = {}) {
                 origin: isPublicRoute ? true : [...dashboardOrigins],
                 methods: ["GET", "HEAD", "PUT", "PATCH", "POST", "DELETE"],
                 allowedHeaders: ["Content-Type", "Authorization"],
+                exposedHeaders: request.url.startsWith("/public/interface-editor/") ? ["Retry-After"] : undefined,
                 credentials: !isPublicRoute,
             });
         },

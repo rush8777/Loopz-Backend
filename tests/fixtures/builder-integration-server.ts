@@ -37,7 +37,20 @@ const guideCaptureProvider: AiProvider = {
 };
 const geoProvider: AiProvider = {
   name: "mock", model: "geo-agent-integration",
-  async generate() { throw new Error("Expected the native Geo tool protocol"); },
+  async generate({ prompt }) {
+    const { controls, evidence } = JSON.parse(prompt) as {
+      controls: { n: number; label: string }[];
+      evidence: { n: number; controls: number[]; text: string }[];
+    };
+    if (!Array.isArray(controls) || !Array.isArray(evidence)) throw new Error("Expected an interface enrichment batch");
+    const suggestions = controls.flatMap(control => {
+      const proof = evidence.find(row => row.controls.includes(control.n));
+      return proof ? [{ control: control.n, evidence: proof.n, description: proof.text,
+        goals: control.label.includes("Invite member") ? ["Collaborate with a colleague", "Give teammates access"] : [] }] : [];
+    });
+    return { text: JSON.stringify({ suggestions }), provider: "mock", model: this.model,
+      usage: { promptTokens: 200, completionTokens: 45, totalTokens: 245 } };
+  },
   agentTurn: scriptedGeoTurn,
 };
 const flowProvider: AiProvider = {

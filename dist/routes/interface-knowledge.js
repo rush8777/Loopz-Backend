@@ -1,13 +1,13 @@
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { and, eq, gt, inArray, lt, lte, sql } from "drizzle-orm";
 import { z } from "zod";
 import { agentSkills, geoAgentUsage, interfacePages as pages, interfaceScanSessions as sessions, memberships, pageDefinitions, sites } from "../db/schema.js";
 import { runEntitlementTransaction } from "../db/transaction.js";
 import { authenticate } from "../middleware/authenticate.js";
 import { requireOrgRole } from "../middleware/requireOrgRole.js";
-import { approvedText, interfaceDefinition, routeOverlaps, scanElements } from "../lib/interfaceKnowledge/contracts.js";
+import { approvedText, interfaceDefinition, interfaceSemantics, routeOverlaps, scanElements } from "../lib/interfaceKnowledge/contracts.js";
 import { enrichInterfaceDescriptions, ENRICHMENT_RESERVATION } from "../lib/interfaceKnowledge/enrichment.js";
-import { canEnrich, currentSemantics } from "../lib/interfaceKnowledge/semantics.js";
+import { canEnrich, currentSemantics, genericDescription, needsDescription } from "../lib/interfaceKnowledge/semantics.js";
 import { interfaceSiteOrigin, isInterfaceDevUrl, isLoopback, sameInterfaceEnvironment, taggedPageSample, validInterfaceSample } from "../lib/interfaceKnowledge/pageUrl.js";
 import { pageScope, rescan, restrictActive, summarizePage } from "../lib/interfaceKnowledge/registry.js";
 import { loadPagePathStats } from "../lib/pages/pageAggregation.js";
@@ -24,11 +24,63 @@ const createInput = z.object({
 }).strict();
 const editInput = z.object({ version, draft: interfaceDefinition.optional(), name: approvedText(100).optional(),
     enabled: z.boolean().optional(), archived: z.boolean().optional() }).strict();
+const batchIds = z.array(z.uuid()).min(1).max(8);
+const enrichRate = { config: { rateLimit: { max: 3, timeWindow: "1 minute" } } };
+const scannerChange = z.object({
+    id: z.uuid(),
+    description: approvedText(360, 0),
+    ai: z.object({ semantic: interfaceSemantics, proof: z.string().regex(/^[a-f0-9]{64}$/) }).strict().optional(),
+}).strict();
+function scannerDescription(element) {
+    const { id, label, role, container, selectors, description } = element;
+    const semantic = currentSemantics(element);
+    return { id, label, role, container, selectors, description, goals: semantic?.goals,
+        needsDescription: needsDescription(element), manuallyEdited: !!element.descriptionEdited || (!element.semantic && !genericDescription(element)) };
+}
+function scannerProof(sessionHash, page, id, description, semantic) {
+    return createHmac("sha256", env.JWT_SECRET)
+        .update(JSON.stringify(["interface-description-v1", sessionHash, page.id, page.version, id, description, interfaceSemantics.parse(semantic)]))
+        .digest();
+}
 export function registerInterfaceKnowledge(app, db, provider, embedder) {
     const errors = (error, _request, reply) => {
         const status = error instanceof z.ZodError ? 400 : error.statusCode ?? 500;
         return reply.code(status).send({ error: status < 500 ? "invalid_interface_request" : "interface_request_failed" });
     };
+    async function enrich(reply, page, elements, finish) {
+        if (!provider)
+            return reply.code(503).send({ error: "interface_provider_unavailable" });
+        if (!elements.length)
+            return finish({ suggestions: [], uncertain: [], version: page.version, tokens: 0 });
+        const day = new Date().toISOString().slice(0, 10);
+        const reserved = ENRICHMENT_RESERVATION;
+        if (env.GEO_AGENT_DAILY_TOKEN_LIMIT < reserved)
+            return reply.code(429).send({ error: "geo_agent_daily_limit" });
+        const [usage] = await db.insert(geoAgentUsage).values({ siteId: page.siteId, day, tokens: reserved }).onConflictDoUpdate({
+            target: [geoAgentUsage.siteId, geoAgentUsage.day], set: { tokens: sql `${geoAgentUsage.tokens} + ${reserved}` },
+            setWhere: lte(geoAgentUsage.tokens, env.GEO_AGENT_DAILY_TOKEN_LIMIT - reserved),
+        }).returning();
+        if (!usage)
+            return reply.code(429).send({ error: "geo_agent_daily_limit" });
+        let tokens = reserved;
+        const cancelled = new AbortController();
+        const disconnect = () => cancelled.abort();
+        reply.raw.once("close", disconnect);
+        if (reply.raw.destroyed)
+            disconnect();
+        try {
+            const result = await enrichInterfaceDescriptions(db, provider, embedder, page, elements, AbortSignal.any([cancelled.signal, AbortSignal.timeout(16_000)]), used => { tokens = used; });
+            return await finish({ ...result, tokens });
+        }
+        catch {
+            return reply.code(503).send({ error: "interface_enrichment_unavailable" });
+        }
+        finally {
+            reply.raw.removeListener("close", disconnect);
+            await db.update(geoAgentUsage).set({ tokens: sql `max(0, ${geoAgentUsage.tokens} - ${reserved} + ${tokens})` })
+                .where(and(eq(geoAgentUsage.siteId, page.siteId), eq(geoAgentUsage.day, day)));
+        }
+    }
     app.register(async (routes) => {
         routes.addHook("preHandler", authenticate);
         routes.addHook("preHandler", requireOrgRole(db, "ADMIN"));
@@ -107,6 +159,9 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
                         const previous = prior.get(element.id);
                         // Editing generated copy makes it manual. A rescan can keep its previous
                         // proof attached to unchanged copy so changed controls remain reviewable.
+                        if (previous && previous.description !== element.description && !currentSemantics(element)) {
+                            return { ...element, semantic: undefined, descriptionEdited: true };
+                        }
                         const unchangedProvenance = previous?.description === element.description &&
                             JSON.stringify(previous.semantic) === JSON.stringify(element.semantic);
                         return element.semantic && !currentSemantics(element) && !unchangedProvenance
@@ -168,46 +223,22 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
             url.searchParams.set("movcues_editor_token", token);
             return reply.code(201).send({ launchUrl: url.toString() });
         });
-        routes.post(pagePath + "/enrich", { config: { rateLimit: { max: 3, timeWindow: "1 minute" } } }, async (request, reply) => {
+        routes.post(pagePath + "/enrich", enrichRate, async (request, reply) => {
             const params = request.params;
             const page = await load(params);
-            const input = z.object({ ids: z.array(z.uuid()).min(1).max(8), version: version.optional() }).strict().parse(request.body);
+            const input = z.object({ ids: batchIds, version: version.optional() }).strict().parse(request.body);
             if (!page || page.archived)
                 return reply.code(404).send({ error: "interface_page_not_found" });
             if (input.version !== undefined && page.version !== input.version)
                 return reply.code(409).send({ error: "interface_conflict" });
-            if (!provider)
-                return reply.code(503).send({ error: "interface_provider_unavailable" });
             const ids = new Set(input.ids);
-            const elements = page.draft.elements.filter(element => ids.has(element.id) && canEnrich(element));
-            if (!elements.length)
-                return { suggestions: [], uncertain: [], version: page.version };
-            const day = new Date().toISOString().slice(0, 10);
-            const reserved = ENRICHMENT_RESERVATION;
-            if (env.GEO_AGENT_DAILY_TOKEN_LIMIT < reserved)
-                return reply.code(429).send({ error: "geo_agent_daily_limit" });
-            const [usage] = await db.insert(geoAgentUsage).values({ siteId: page.siteId, day, tokens: reserved }).onConflictDoUpdate({
-                target: [geoAgentUsage.siteId, geoAgentUsage.day], set: { tokens: sql `${geoAgentUsage.tokens} + ${reserved}` },
-                setWhere: lte(geoAgentUsage.tokens, env.GEO_AGENT_DAILY_TOKEN_LIMIT - reserved),
-            }).returning();
-            if (!usage)
-                return reply.code(429).send({ error: "geo_agent_daily_limit" });
-            let tokens = reserved;
-            try {
-                const result = await enrichInterfaceDescriptions(db, provider, embedder, page, elements, AbortSignal.timeout(16_000), used => { tokens = used; });
+            return enrich(reply, page, page.draft.elements.filter(element => ids.has(element.id) && canEnrich(element)), async (result) => {
                 const [current] = await db.select({ version: pages.version }).from(pages)
                     .where(and(pageScope(params), eq(pages.id, page.id), eq(pages.archived, false)));
                 if (current?.version !== page.version)
                     return reply.code(409).send({ error: "interface_conflict" });
                 return result;
-            }
-            catch {
-                return reply.code(503).send({ error: "interface_enrichment_unavailable" });
-            }
-            finally {
-                await db.update(geoAgentUsage).set({ tokens: sql `max(0, ${geoAgentUsage.tokens} - ${reserved} + ${tokens})` })
-                    .where(and(eq(geoAgentUsage.siteId, page.siteId), eq(geoAgentUsage.day, day)));
-            }
+            });
         });
     }, { prefix: adminPrefix });
     app.register(async (routes) => {
@@ -236,23 +267,76 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
                 .where(and(eq(sessions.tokenHash, record.session.tokenHash), eq(sessions.exchanged, false))).returning();
             if (!changed)
                 return reply.code(404).send({ error: "interface_scan_unavailable" });
-            return { token: access, route: record.page.route, version: record.page.version, expiresAt: changed.expiresAt.toISOString() };
+            return { token: access, route: record.page.route, version: record.page.version, expiresAt: changed.expiresAt.toISOString(),
+                elements: record.page.draft.elements.map(scannerDescription) };
+        });
+        async function editorAccess(request) {
+            const token = tokenSchema.safeParse(request.headers.authorization?.replace(/^Bearer /, ""));
+            return token.success ? authorized(token.data, request.headers.origin, true) : null;
+        }
+        routes.post("/enrich", enrichRate, async (request, reply) => {
+            const record = await editorAccess(request);
+            if (!record)
+                return reply.code(404).send({ error: "interface_scan_unavailable" });
+            const input = z.object({ version, ids: batchIds, regenerate: z.literal(true).optional() }).strict().parse(request.body);
+            if (input.version !== record.page.version)
+                return reply.code(409).send({ error: "interface_conflict" });
+            if (input.regenerate && input.ids.length !== 1)
+                return reply.code(400).send({ error: "invalid_interface_request" });
+            const ids = new Set(input.ids);
+            const elements = record.page.draft.elements.filter(element => ids.has(element.id) && (input.regenerate || needsDescription(element)));
+            return enrich(reply, record.page, elements, async (result) => {
+                const current = await editorAccess(request);
+                if (!current)
+                    return reply.code(404).send({ error: "interface_scan_unavailable" });
+                if (current.page.version !== input.version)
+                    return reply.code(409).send({ error: "interface_conflict" });
+                return { ...result, suggestions: result.suggestions.map(suggestion => ({ ...suggestion,
+                        proof: scannerProof(record.session.tokenHash, record.page, suggestion.id, suggestion.description, suggestion.semantic).toString("hex"),
+                    })) };
+            });
+        });
+        routes.post("/descriptions", async (request, reply) => {
+            const record = await editorAccess(request);
+            if (!record)
+                return reply.code(404).send({ error: "interface_scan_unavailable" });
+            const input = z.object({ version, changes: z.array(scannerChange).min(1).max(8) }).strict().parse(request.body);
+            if (input.version !== record.page.version)
+                return reply.code(409).send({ error: "interface_conflict" });
+            const byId = new Map(record.page.draft.elements.map(element => [element.id, element]));
+            const changes = new Map();
+            for (const { id, description, ai } of input.changes) {
+                const prior = byId.get(id);
+                if (!prior || changes.has(id))
+                    return reply.code(400).send({ error: "invalid_interface_request" });
+                const next = { ...prior, description, semantic: ai?.semantic, descriptionEdited: ai ? undefined : true };
+                if (ai && (!currentSemantics(next) || !timingSafeEqual(Buffer.from(ai.proof, "hex"), scannerProof(record.session.tokenHash, record.page, id, description, ai.semantic)))) {
+                    return reply.code(400).send({ error: "invalid_interface_suggestion" });
+                }
+                changes.set(id, next);
+            }
+            const draft = { ...record.page.draft, elements: record.page.draft.elements.map(element => changes.get(element.id) ?? element) };
+            const [updated] = await db.update(pages).set({ draft, version: input.version + 1, updatedAt: new Date() })
+                .where(and(eq(pages.id, record.page.id), eq(pages.version, input.version))).returning({ version: pages.version });
+            if (!updated)
+                return reply.code(409).send({ error: "interface_conflict" });
+            return { version: updated.version, elements: [...changes.values()].map(scannerDescription) };
         });
         routes.post("/draft", { bodyLimit: 65_536 }, async (request, reply) => {
-            const token = tokenSchema.safeParse(request.headers.authorization?.replace(/^Bearer /, ""));
-            const record = token.success && await authorized(token.data, request.headers.origin, true);
+            const record = await editorAccess(request);
             if (!record)
                 return reply.code(404).send({ error: "interface_scan_unavailable" });
             const input = scanElements.parse(request.body);
             if (input.version !== record.page.version)
                 return reply.code(409).send({ error: "interface_conflict" });
             const now = new Date();
-            const { draft, differences } = rescan(record.page, input, now);
+            const { draft, differences, matched } = rescan(record.page, input, now);
             const [updated] = await db.update(pages).set({ draft, version: input.version + 1, lastScannedAt: now, updatedAt: now })
                 .where(and(eq(pages.id, record.page.id), eq(pages.version, input.version))).returning();
             if (!updated)
                 return reply.code(409).send({ error: "interface_conflict" });
-            return { version: updated.version, differences };
+            const byId = new Map(draft.elements.map(element => [element.id, element]));
+            return { version: updated.version, differences, matches: matched.map(({ index, id }) => ({ index, element: scannerDescription(byId.get(id)) })) };
         });
     }, { prefix: editorPrefix });
 }

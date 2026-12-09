@@ -23,9 +23,10 @@ const item = z.object({
     description: approvedText(240), goals: z.array(approvedText(64)).max(3).default([]),
 }).strict();
 const normalized = (text) => text.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
+const labelTerms = (text) => normalized(text).replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 const labelIn = (text, label) => {
-    const haystack = normalized(text).replace(/[^\p{L}\p{N}]+/gu, " ");
-    const needle = normalized(label).replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    const haystack = labelTerms(text);
+    const needle = labelTerms(label);
     return !!needle && ` ${haystack} `.includes(` ${needle} `);
 };
 export async function enrichInterfaceDescriptions(db, provider, embedder, page, targets, signal, onUsage) {
@@ -51,8 +52,8 @@ export async function enrichInterfaceDescriptions(db, provider, embedder, page, 
         signal.throwIfAborted();
         const proofs = [];
         const peers = new Map();
-        for (const element of page.draft.elements.filter(element => element.readable)) {
-            const key = normalized(element.label);
+        for (const element of page.draft.elements) {
+            const key = labelTerms(element.label);
             const sameLabel = peers.get(key) ?? [];
             sameLabel.push(element);
             peers.set(key, sameLabel);
@@ -78,7 +79,7 @@ export async function enrichInterfaceDescriptions(db, provider, embedder, page, 
                 const matches = targets.flatMap((target, index) => {
                     if (!labelIn(sentence, target.label))
                         return [];
-                    const sameLabel = peers.get(normalized(target.label)) ?? [];
+                    const sameLabel = peers.get(labelTerms(target.label)) ?? [];
                     if (sameLabel.length === 1)
                         return [index + 1];
                     const described = sameLabel.filter(control => control.parentLabel && labelIn(sentence, control.parentLabel));

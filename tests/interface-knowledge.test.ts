@@ -155,6 +155,68 @@ describe("approved interface registry", () => {
     } finally { await ctx.app.close(); ctx.cleanup(); }
   });
 
+  it("binds scanner suggestions to the session and version and preserves cleared manual copy", async () => {
+    const ctx = await setup();
+    try {
+      const route = "/team";
+      const description = "Invite member opens the teammate invitation form.";
+      const admin = (method: "GET" | "POST" | "PATCH", url: string, payload?: object) =>
+        ctx.app.inject({ method, url, headers: ctx.headers, payload });
+      const create = await admin("POST", ctx.base, { name: "Team", url: origin + route, route });
+      const url = ctx.base + "/" + create.json().page.id;
+      const source = await admin("POST", ctx.base.replace(/interface\/pages$/, "sources"), {
+        type: "manual", visibility: "public", name: "Team invitations", config: { title: "Invitations", content: description },
+      });
+      expect(source.statusCode, source.body).toBe(201);
+      expect(await processKnowledgeJob(ctx.db, null, AbortSignal.timeout(4000))).toBe(true);
+      ctx.generate.mockImplementation(async ({ prompt }) => {
+        const { evidence } = JSON.parse(prompt);
+        const proof = evidence.find((row: { text: string }) => row.text === description);
+        return { text: JSON.stringify({ suggestions: [{ control: 1, evidence: proof.n, description, goals: ["Collaborate with teammates"] }] }),
+          model: "fixture", provider: "mock", usage: { promptTokens: 240, completionTokens: 70, totalTokens: 310 } };
+      });
+      async function exchange() {
+        const launch = await admin("POST", url + "/scan");
+        return (await ctx.app.inject({ method: "POST", url: "/public/interface-editor/exchange", headers: { origin },
+          payload: { token: new URL(launch.json().launchUrl).searchParams.get("movcues_editor_token") } })).json();
+      }
+      const session = await exchange();
+      const editor = (endpoint: string, payload: object, token = session.token, host = origin) =>
+        ctx.app.inject({ method: "POST", url: "/public/interface-editor/" + endpoint,
+          headers: { origin: host, authorization: "Bearer " + token }, payload });
+      const invite = { ...button, label: "🧑🏽‍💻 Invite member", description: "Button labeled 🧑🏽‍💻 Invite member.",
+        selectors: ['[data-testid="invite-member"]'] };
+      const staged = await editor("draft", { version: 1, elements: [invite] });
+      expect(staged.statusCode, staged.body).toBe(200);
+      const [{ element }] = staged.json().matches;
+      const { id } = element;
+      const batch = { version: 2, ids: [id] };
+      expect((await editor("enrich", batch, "bad")).statusCode).toBe(404);
+      expect((await editor("enrich", batch, session.token, "https://other.test")).statusCode).toBe(404);
+      expect(ctx.generate).not.toHaveBeenCalled();
+      // The endpoint retains its three requests per minute limit even for invalid requests.
+      const enriched = await editor("enrich", batch);
+      expect(enriched.statusCode, enriched.body).toBe(200);
+      expect(enriched.json().tokens).toBe(310);
+      const [{ semantic, proof }] = enriched.json().suggestions;
+      const change = { id, description, ai: { semantic, proof } };
+      const other = await exchange();
+      expect((await editor("descriptions", { version: 2, changes: [change] }, other.token)).statusCode).toBe(400);
+      expect((await editor("descriptions", { version: 2, changes: [{ ...change, description: "Deletes all workspace members." }] })).statusCode).toBe(400);
+      expect((await editor("descriptions", { version: 2, changes: [change] })).statusCode).toBe(200);
+      expect((await editor("descriptions", { version: 2, changes: [change] })).statusCode).toBe(409);
+      const afterAi = (await admin("GET", url)).json().page;
+      expect(afterAi.active).toBeNull();
+      expect(afterAi.draft.elements[0]).toMatchObject({ description, semantic, readable: false });
+      expect((await editor("descriptions", { version: 3, changes: [{ id, description: "" }] })).statusCode).toBe(200);
+      const rescan = await editor("draft", { version: 4, elements: [invite] });
+      expect(rescan.json().matches[0].element).toMatchObject({ id, description: "", manuallyEdited: true, needsDescription: false });
+      const manual = (await admin("GET", url)).json().page.draft.elements[0];
+      expect(manual.semantic).toBeUndefined();
+      expect(manual.descriptionEdited).toBe(true);
+    } finally { await ctx.app.close(); ctx.cleanup(); }
+  });
+
   it("enriches a reviewed batch from public evidence, keeps manual copy and indexes only supported draft changes", async () => {
     const embedding = vi.fn(async (texts: string[]) => ({
       vectors: texts.map(text => /invite|colleague|colaborador/i.test(text) ? [1, 0, 0] : [0, 1, 0]), tokens: texts.length * 10,

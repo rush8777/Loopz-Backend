@@ -24,8 +24,12 @@ export function genericDescription({ label, role, description }: InterfaceElemen
   return !text || text === `${role} labeled ${label}`.toLowerCase();
 }
 
+export function needsDescription(element: InterfaceElement) {
+  return !element.descriptionEdited && (genericDescription(element) || !!element.semantic && !currentSemantics(element));
+}
+
 export function canEnrich(element: InterfaceElement) {
-  return element.readable && (genericDescription(element) || !!element.semantic && !currentSemantics(element));
+  return element.readable && needsDescription(element);
 }
 
 export function evidenceDescription(element: InterfaceElement) {

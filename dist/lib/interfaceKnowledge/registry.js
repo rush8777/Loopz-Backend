@@ -53,6 +53,7 @@ export function rescan(page, input, now) {
     const elements = [...page.draft.elements];
     const differences = { unchanged: 0, added: 0, missing: 0, changed: 0, ambiguous: 0, overflow: 0 };
     const seen = new Set();
+    const matched = [];
     const counts = new Map();
     const names = new Map();
     const nameKey = (candidate) => interfaceElementKey({ ...candidate, selectors: [] });
@@ -62,7 +63,7 @@ export function rescan(page, input, now) {
         counts.set(key, (counts.get(key) ?? 0) + 1);
         names.set(name, (names.get(name) ?? 0) + 1);
     }
-    for (const candidate of input.elements) {
+    for (const [inputIndex, candidate] of input.elements.entries()) {
         const key = interfaceElementKey(candidate);
         if ((counts.get(key) ?? 0) > 1 || !candidate.selectors.length && (names.get(nameKey(candidate)) ?? 0) > 1) {
             differences.ambiguous++;
@@ -92,16 +93,18 @@ export function rescan(page, input, now) {
                 || previous.parentLabel !== candidate.parentLabel || previous.destination !== candidate.destination
                 || JSON.stringify(previous.selectors) !== JSON.stringify(candidate.selectors);
             const index = elements.indexOf(previous);
-            const keepDescription = !!previous.semantic || !genericDescription(previous);
+            const keepDescription = previous.descriptionEdited || !!previous.semantic || !genericDescription(previous);
             elements[index] = { ...previous, region: undefined, parentLabel: undefined, destination: undefined, ...candidate,
                 description: keepDescription ? previous.description : candidate.description || previous.description,
                 readable: !changed && previous.readable, lastObservedAt: now.toISOString() };
+            matched.push({ index: inputIndex, id: previous.id });
             differences[changed ? "changed" : "unchanged"]++;
         }
         else if (elements.length < MAX_ELEMENTS) {
             const id = randomUUID();
             seen.add(id);
             elements.push({ ...candidate, id, readable: false, lastObservedAt: now.toISOString() });
+            matched.push({ index: inputIndex, id });
             differences.added++;
         }
         else
@@ -109,6 +112,6 @@ export function rescan(page, input, now) {
     }
     // Missing elements stay available in the previous revision until curated.
     differences.missing = page.draft.elements.filter(element => !seen.has(element.id)).length;
-    return { draft: interfaceDefinition.parse({ ...page.draft, elements }), differences };
+    return { draft: interfaceDefinition.parse({ ...page.draft, elements }), differences, matched };
 }
 //# sourceMappingURL=registry.js.map

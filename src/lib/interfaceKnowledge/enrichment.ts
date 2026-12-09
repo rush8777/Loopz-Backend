@@ -31,9 +31,10 @@ const item = z.object({
 }).strict();
 
 const normalized = (text: string) => text.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
+const labelTerms = (text: string) => normalized(text).replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 const labelIn = (text: string, label: string) => {
-  const haystack = normalized(text).replace(/[^\p{L}\p{N}]+/gu, " ");
-  const needle = normalized(label).replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const haystack = labelTerms(text);
+  const needle = labelTerms(label);
   return !!needle && ` ${haystack} `.includes(` ${needle} `);
 };
 
@@ -65,8 +66,8 @@ export async function enrichInterfaceDescriptions(db: Db, provider: AiProvider, 
 
     const proofs: Proof[] = [];
     const peers = new Map<string, InterfaceElement[]>();
-    for (const element of page.draft.elements.filter(element => element.readable)) {
-      const key = normalized(element.label);
+    for (const element of page.draft.elements) {
+      const key = labelTerms(element.label);
       const sameLabel = peers.get(key) ?? [];
       sameLabel.push(element);
       peers.set(key, sameLabel);
@@ -87,7 +88,7 @@ export async function enrichInterfaceDescriptions(db: Db, provider: AiProvider, 
       for (const sentence of sentences) {
         const matches = targets.flatMap((target, index) => {
           if (!labelIn(sentence, target.label)) return [];
-          const sameLabel = peers.get(normalized(target.label)) ?? [];
+          const sameLabel = peers.get(labelTerms(target.label)) ?? [];
           if (sameLabel.length === 1) return [index + 1];
           const described = sameLabel.filter(control => control.parentLabel && labelIn(sentence, control.parentLabel));
           return described.length === 1 && described[0].id === target.id ? [index + 1] : [];
