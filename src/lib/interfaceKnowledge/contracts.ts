@@ -21,11 +21,14 @@ const segments = (path: string) => path === "/" ? [] : path.slice(1).split("/");
 const staticOrParameterRoute = (path: string) => path.startsWith("/") && segments(path).every(segment =>
   (staticSegment.test(segment) || parameterSegment.test(segment)) && !sensitiveSegment.test(segment.replace(/^:/, "")));
 export const interfaceRoute = z.string().max(180).refine(staticOrParameterRoute);
-// Only opt-in loopback callers may use this schema. Validate the filename stem
-// with the existing segment rules while keeping the extension in the saved route.
+// Only opt-in loopback callers may use local directory names and HTML files.
 export const devInterfaceRoute = z.string().max(180).refine(path => {
-  const file = /\/([a-z][a-z-]{0,29})\.html?$/i.exec(path);
-  return staticOrParameterRoute(file ? path.slice(0, file.index + 1) + file[1] : path);
+  if (!path.startsWith("/")) return false;
+  return segments(path).every((segment, index, all) => {
+    const stem = index === all.length - 1 ? segment.replace(/\.html?$/i, "") : segment;
+    return (parameterSegment.test(stem) || /^[a-z][a-z0-9_-]{0,29}$/i.test(stem))
+      && !sensitiveSegment.test(stem.replace(/^:/, "").replace(/_/g, "-"));
+  });
 });
 
 export function matchInterfaceRoute(pattern: string, pathname: string) {

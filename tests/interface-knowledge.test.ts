@@ -30,6 +30,44 @@ async function setup(embedder: KnowledgeEmbedder | null = null) {
 }
 
 describe("approved interface registry", () => {
+  it("accepts local HTML paths with digits and underscores on the configured site origin", async () => {
+    const ctx = await setup();
+    const localOrigin = "http://localhost:8000";
+    const config = { NODE_ENV: env.NODE_ENV, INTERFACE_DEV_ORIGIN: env.INTERFACE_DEV_ORIGIN };
+    try {
+      env.NODE_ENV = "development";
+      env.INTERFACE_DEV_ORIGIN = localOrigin;
+      await ctx.db.update(sites).set({ domain: localOrigin }).where(eq(sites.id, ctx.site.id));
+      const created = await ctx.app.inject({ method: "POST", url: ctx.base, headers: ctx.headers,
+        payload: { name: "Orbit", url: localOrigin + "/orbit_03_folder/index.html" } });
+      expect(created.statusCode, created.body).toBe(201);
+      expect(created.json().page.route).toBe("/orbit_03_folder/index.html");
+      const scan = await ctx.app.inject({ method: "POST", url: `${ctx.base}/${created.json().page.id}/scan`, headers: ctx.headers });
+      expect(scan.statusCode, scan.body).toBe(201);
+      expect(new URL(scan.json().launchUrl).pathname).toBe("/orbit_03_folder/index.html");
+    } finally {
+      Object.assign(env, config);
+      await ctx.app.close();
+      ctx.cleanup();
+    }
+  });
+  it("defaults a missing or blank route to the exact URL path and still detects overlaps", async () => {
+    const ctx = await setup();
+    try {
+      const create = (payload: object) => ctx.app.inject({ method: "POST", url: ctx.base, headers: ctx.headers, payload });
+      const created = await create({ name: "Project", url: origin + "/projects/example" });
+      expect(created.statusCode, created.body).toBe(201);
+      expect(created.json().page.route).toBe("/projects/example");
+      expect((await create({ name: "Duplicate", url: origin + "/projects/example", route: "" })).statusCode).toBe(409);
+      const blank = await create({ name: "Other", url: origin + "/projects/other", route: " " });
+      expect(blank.statusCode, blank.body).toBe(201);
+      expect(blank.json().page.route).toBe("/projects/other");
+      expect((await create({ name: "Invalid", url: origin + "/projects/new", route: "/other" })).statusCode).toBe(400);
+    } finally {
+      await ctx.app.close();
+      ctx.cleanup();
+    }
+  });
   it("fills a tagged HTML page and enables its scan only on the configured development origin", async () => {
     const ctx = await setup();
     const localOrigin = "http://127.0.0.1:8080";
@@ -76,6 +114,7 @@ describe("approved interface registry", () => {
       ctx.cleanup();
     }
   });
+
 
   it("scopes scanner exchange, curates a draft and atomically withdraws approval", async () => {
     const ctx = await setup();
