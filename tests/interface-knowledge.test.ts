@@ -467,6 +467,32 @@ describe("visitor screen access", () => {
       expect(await ask(staleRequest, { ...snapshot, ticket: stale.ticket, capturedAt: Date.now() - 60_000, elements: [{ id: stale.policy.elements[0].id, expanded: true }] })).toContain("can’t verify");
       expect((await call("DELETE", cap, { consent }, origin + "/projects/item")).statusCode).toBe(204);
       expect((await getTicket(consent, randomUUID())).statusCode).toBe(403);
+      const second = await ctx.app.inject({ method: "POST", url: ctx.base, headers: ctx.headers,
+        payload: { name: "Second page", url: origin + "/other", route: "/other" } });
+      expect(second.statusCode, second.body).toBe(201);
+      const secondUrl = `${ctx.base}/${second.json().page.id}`;
+      const secondDraft = (await ctx.app.inject({ url: secondUrl, headers: ctx.headers })).json().page.draft;
+      expect((await ctx.app.inject({ method: "PATCH", url: secondUrl, headers: ctx.headers,
+        payload: { version: 1, draft: { ...secondDraft, liveEnabled: true, elements: [] } } })).statusCode).toBe(200);
+      const secondPublished = await ctx.app.inject({ method: "POST", url: secondUrl + "/approve", headers: ctx.headers, payload: { version: 2 } });
+      expect(secondPublished.statusCode, secondPublished.body).toBe(200);
+      const otherRevision = secondPublished.json().page.revision;
+      const legacy = (await call("POST", cap, { revision })).json().consent;
+      expect((await call("POST", cap + "/ticket", { consent: legacy, requestId: randomUUID() }, origin + "/other")).statusCode).toBe(403);
+      expect((await call("GET", path, undefined, origin + "/other")).json().screenConsent).toBeNull();
+      const siteGrant = (await call("POST", cap, { revision, scope: "site" })).json();
+      const siteRequest = randomUUID();
+      const siteTicket = (await getTicket(siteGrant.consent, siteRequest)).json();
+      expect(await ask(siteRequest, { ...snapshot, ticket: siteTicket.ticket, elements: [{ id: siteTicket.policy.elements[0].id, expanded: true }] })).toBe("“Project filter” appears open.");
+      const restored = await call("GET", path, undefined, origin + "/other");
+      expect(restored.json()).toMatchObject({ screen: { page: "/other", revision: otherRevision }, screenConsent: siteGrant });
+      const otherTicket = await call("POST", cap + "/ticket", { consent: siteGrant.consent, requestId: randomUUID() }, origin + "/other");
+      expect(otherTicket.statusCode, otherTicket.body).toBe(200);
+      expect(otherTicket.json().policy).toMatchObject({ page: "/other", revision: otherRevision });
+      expect((await call("POST", cap + "/ticket", { consent: siteGrant.consent, requestId: randomUUID() }, origin + "/unregistered")).statusCode).toBe(403);
+      expect((await call("DELETE", cap, { consent: siteGrant.consent }, origin + "/other")).statusCode).toBe(204);
+      expect((await getTicket(siteGrant.consent, randomUUID())).statusCode).toBe(403);
+      expect((await call("GET", path, undefined, origin + "/other")).json().screenConsent).toBeNull();
       const beforeWithdrawal = (await call("POST", cap, { revision }, origin + "/projects/item")).json().consent;
       const withdrawnRequest = randomUUID();
       const withdrawnTicket = (await getTicket(beforeWithdrawal, withdrawnRequest)).json();
@@ -579,6 +605,8 @@ describe("adaptive guidance", () => {
       expect(samePage.json()).toMatchObject({ status: "guiding", revision: 2, step: 1 });
       const replanned = await routeEvent("arrive", "/workspace-tools", 2);
       expect(replanned.json()).toMatchObject({ status: "guiding", revision: 3, reason: "Route updated for your current page." });
+      const staleArrival = await routeEvent("arrive", "/security", 2);
+      expect(staleArrival.json()).toMatchObject({ status: "guiding", revision: 3, refreshRequired: true });
       const completed = await routeEvent("arrive", "/security", 3);
       expect(completed.json()).toMatchObject({ status: "completed", instruction: "You reached the requested page." });
       expect(ctx.generate).not.toHaveBeenCalled();

@@ -1461,7 +1461,7 @@ export const geoAgentConversations = sqliteTable("geo_agent_conversations", {
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
   screenAccess: text("screen_access", { mode: "json" }).$type<{
-    pageId: string; revision: string; expiresAt: number; consent: string; ticket?: string; ticketExpiresAt?: number; requestId?: string;
+    pageId: string; revision: string; expiresAt: number; consent: string; scope?: "site"; ticket?: string; ticketExpiresAt?: number; requestId?: string;
   }>(),
   guidanceRevokedAt: integer("guidance_revoked_at", { mode: "timestamp_ms" }),
   adaptiveTask: text("adaptive_task", { mode: "json" }).$type<import("../lib/geoAgent/task.js").AdaptiveTask>(),

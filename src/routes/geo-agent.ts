@@ -64,10 +64,18 @@ async function loadConversation(db: DbExecutor, runtime: Runtime, id: string) {
   return conversation;
 }
 
-function hasScreenAccess(access: { pageId: string; revision: string; expiresAt: number } | null | undefined,
+// Site consent is conversation-scoped; every read/highlight still resolves an eligible
+// approved page. Observation tickets remain bound to a single page, revision and turn.
+function hasScreenAccess(access: { pageId: string; revision: string; expiresAt: number; scope?: "site" } | null | undefined,
   page: Awaited<ReturnType<typeof currentInterfacePage>>) {
-  return !!page && !!access && page.active.liveEnabled && access.pageId === page.id &&
-    access.revision === page.revision && access.expiresAt > Date.now();
+  return !!page && !!access && page.active.liveEnabled && access.expiresAt > Date.now() &&
+    (access.scope === "site" || access.pageId === page.id && access.revision === page.revision);
+}
+
+function siteScreenConsent(access: { consent: string; expiresAt: number; scope?: "site" } | null | undefined,
+  revoked: unknown) {
+  return !revoked && access?.scope === "site" && access.expiresAt > Date.now()
+    ? { consent: access.consent, expiresAt: access.expiresAt } : null;
 }
 
 function streamItem(stream: PassThrough, data: object) {
@@ -109,7 +117,7 @@ export function registerGeoAgentRoutes(
     routes.post(screenPath, { config: { rateLimit: { max: 15, timeWindow: "1 minute" } } }, async request => {
       const { conversationId } = request.params as PublicParams;
       const { url } = z.object({ url: pageSchema }).parse(request.query);
-      const input = z.object({ revision: z.uuid() }).strict().parse(request.body);
+      const input = z.object({ revision: z.uuid(), scope: z.literal("site").optional() }).strict().parse(request.body);
       return runEntitlementTransaction(db, async tx => {
         const runtime = await authorize(request, false, tx);
         const conversation = await loadConversation(tx, runtime, conversationId!);
@@ -117,7 +125,7 @@ export function registerGeoAgentRoutes(
         if (!page || !page.active.liveEnabled || page.revision !== input.revision) throw new GeoError(403, "screen_unavailable");
         const consent = randomUUID();
         const expiresAt = Math.min(Date.now() + SCREEN_CONSENT_MS, runtime.claims.exp * 1000, conversation.expiresAt.getTime());
-        await tx.update(conversations).set({ screenAccess: { consent, pageId: page.id, revision: page.revision, expiresAt } })
+        await tx.update(conversations).set({ screenAccess: { consent, pageId: page.id, revision: page.revision, expiresAt, ...(input.scope && { scope: input.scope }) } })
           .where(eq(conversations.id, conversation.id));
         return { consent, expiresAt };
       });
@@ -140,10 +148,12 @@ export function registerGeoAgentRoutes(
         const conversation = await loadConversation(tx, runtime, conversationId!);
         const page = !conversation.guidanceRevokedAt && await approvedPage(tx, runtime, url);
         const access = conversation.screenAccess;
-        if (!page || !page.active.liveEnabled || !access || access.consent !== input.consent || access.expiresAt <= Date.now()
-          || access.pageId !== page.id || access.revision !== page.revision) throw new GeoError(403, "screen_unavailable");
+        if (!page || !access || access.consent !== input.consent || !hasScreenAccess(access, page)) {
+          throw new GeoError(403, "screen_unavailable");
+        }
         const ticket = randomUUID();
-        await tx.update(conversations).set({ screenAccess: { ...access, ticket, requestId: input.requestId, ticketExpiresAt: Date.now() + SCREEN_TICKET_MS } })
+        await tx.update(conversations).set({ screenAccess: { ...access, pageId: page.id, revision: page.revision,
+          ticket, requestId: input.requestId, ticketExpiresAt: Date.now() + SCREEN_TICKET_MS } })
           .where(eq(conversations.id, conversation.id));
         return { ticket, policy: readPolicy(page, ticket) };
       });
@@ -223,6 +233,7 @@ export function registerGeoAgentRoutes(
         if (input.event !== "accept" && task.status === "ready") {
           throw new GeoError(409, "task_conflict");
         }
+        if (stale) return { id: task.id, revision: task.revision, status, instruction: "", expiresAt: task.expiresAt, refreshRequired: true };
         const routeStart = input.event === "accept" && status === "ready" && task.plan.kind === "route" ? task.plan.steps[0] : undefined;
         if (input.event === "cancel") task.status = "cancelled";
         else if (input.event === "pause") task.status = "paused";
@@ -244,7 +255,8 @@ export function registerGeoAgentRoutes(
           }
           const plan = task.plan;
           if (plan.kind === "document") {
-            if (!stale && task.status === "guiding" && (input.event === "continue" || input.event === "arrive" && page && task.expectedPage === page.id)) task.step++;
+            if (task.status === "guiding" && (input.event === "continue" && !task.expectedPage ||
+              (input.event === "arrive" || input.event === "continue") && page && task.expectedPage === page.id)) task.step++;
           } else if (!stale && page?.id === plan.destination) {
             task.status = "completed";
             instruction = "You reached the requested page.";
@@ -288,7 +300,8 @@ export function registerGeoAgentRoutes(
           if (!updated) throw new GeoError(409, "task_revision_changed");
         }
         return { id: task.id, revision: task.revision, status: task.status, instruction, reason, step: task.step + 1, expiresAt: task.expiresAt,
-          canConfirm: task.plan.kind === "document",
+          canConfirm: task.plan.kind === "document" && !task.expectedPage,
+          screenConsent: siteScreenConsent(conversation.screenAccess, conversation.guidanceRevokedAt),
           highlight: !stale && page?.active.liveEnabled && element ? taskHighlight(runtime, task, page, element) : undefined,
           screen: page?.active.liveEnabled ? { page: page.route, revision: page.revision } : undefined };
       });
@@ -399,11 +412,12 @@ export function registerGeoAgentRoutes(
       if (conversation.guidanceRevokedAt && runtime.claims.identity) throw new GeoError(404, "conversation_not_found");
       const { url, screenOnly } = request.query as { url: string; screenOnly?: string };
       const screen = !conversation.guidanceRevokedAt ? await availableScreen(runtime, url) : undefined;
-      if (screenOnly === "1") return { conversationId: conversation.id, screen };
+      const screenConsent = siteScreenConsent(conversation.screenAccess, conversation.guidanceRevokedAt);
+      if (screenOnly === "1") return { conversationId: conversation.id, screen, screenConsent };
       const messages = await db.select({ messageId: turns.id, question: turns.question, answer: turns.answer, feedback: turns.feedback })
         .from(turns).where(and(eq(turns.conversationId, conversation.id), eq(turns.status, "completed"))).orderBy(turns.createdAt).limit(MAX_TURNS);
       const guidance = runtime.agent.definition.geoAgent.guidance?.enabled ? await latestGuidance(db, runtime, conversation.id) : null;
-      return { conversationId: conversation.id, messages, screen, ...(guidance ? { guidance: guidanceStatus(guidance) } : {}) };
+      return { conversationId: conversation.id, messages, screen, screenConsent, ...(guidance ? { guidance: guidanceStatus(guidance) } : {}) };
     });
 
     routes.delete("/conversations/:conversationId", async (request, reply) => {
@@ -650,6 +664,7 @@ export function registerGeoAgentRoutes(
                   loadConversation(db, runtime, turn.conversationId), approvedPage(db, runtime, browserUrl),
                 ]);
                 return !conversation.guidanceRevokedAt && conversation.screenAccess?.consent === screenAccess?.consent
+                  && freshPage?.id === interfacePage?.id && freshPage?.revision === interfacePage?.revision
                   && hasScreenAccess(conversation.screenAccess, freshPage);
               },
             },

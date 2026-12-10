@@ -312,7 +312,7 @@ describe("Geo Agent lifecycle", () => {
     expect(history.json().messages).toEqual([expect.objectContaining({ answer, feedback: "helpful" })]);
     const screenOnly = await ctx.app.inject({ url: chat + query + "&screenOnly=1", headers: session });
     expect(screenOnly.statusCode).toBe(200);
-    expect(screenOnly.json()).toEqual({ conversationId: answer.conversationId });
+    expect(screenOnly.json()).toEqual({ conversationId: answer.conversationId, screenConsent: null });
     expect((await ctx.app.inject({ url: chat + query + "&screenOnly=1", headers: otherSession })).statusCode).toBe(404);
     const followUp = await message(chat, session, randomUUID(), "Where is it?");
     expect(frames(followUp.body).at(-1).result.citations).toHaveLength(1);
