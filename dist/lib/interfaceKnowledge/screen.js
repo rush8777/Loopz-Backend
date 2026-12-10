@@ -43,6 +43,7 @@ export async function consumeScreen(db, conversation, raw, page, requestId, now)
         return undefined;
     const [updated] = await db.update(conversations).set({ screenAccess: {
             consent: access.consent, pageId: access.pageId, revision: access.revision, expiresAt: access.expiresAt,
+            ...(access.scope && { scope: access.scope }),
         } }).where(and(eq(conversations.id, conversation.id), sql `json_extract(${conversations.screenAccess}, '$.ticket') = ${access.ticket}`))
         .returning({ id: conversations.id });
     return updated ? { elements, structure: data.structure ?? [] } : undefined;

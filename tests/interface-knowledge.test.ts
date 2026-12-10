@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { scriptedGeoTurn } from "./fixtures/geo-model.js";
 import { createTestApp, signup } from "./helpers.js";
 import { env } from "../src/config.js";
-import { interfaceEmbeddings, knowledgeSources, pageDefinitions, sessionEvents, sites } from "../src/db/schema.js";
+import { geoAgentConversations, interfaceEmbeddings, knowledgeSources, pageDefinitions, sessionEvents, sites } from "../src/db/schema.js";
 import { matchInterfaceRoute, observationInput } from "../src/lib/interfaceKnowledge/contracts.js";
 import { currentInterfacePage } from "../src/lib/interfaceKnowledge/registry.js";
 import { processKnowledgeJob } from "../src/lib/knowledge/jobs.js";
@@ -490,8 +490,20 @@ describe("visitor screen access", () => {
       expect(otherTicket.statusCode, otherTicket.body).toBe(200);
       expect(otherTicket.json().policy).toMatchObject({ page: "/other", revision: otherRevision });
       expect((await call("POST", cap + "/ticket", { consent: siteGrant.consent, requestId: randomUUID() }, origin + "/unregistered")).statusCode).toBe(403);
+      const otherVisitor = await ctx.app.inject({ method: "POST", url: publicApi + "/session", headers: { origin }, payload: { url: dynamic } });
+      expect(otherVisitor.statusCode).toBe(200);
+      expect((await ctx.app.inject({ method: "POST", url: publicApi + cap + "/ticket" + query(origin + "/other"),
+        headers: { origin, authorization: `Bearer ${otherVisitor.json().token}` },
+        payload: { consent: siteGrant.consent, requestId: randomUUID() } })).statusCode).toBe(404);
       expect((await call("DELETE", cap, { consent: siteGrant.consent }, origin + "/other")).statusCode).toBe(204);
       expect((await getTicket(siteGrant.consent, randomUUID())).statusCode).toBe(403);
+      expect((await call("GET", path, undefined, origin + "/other")).json().screenConsent).toBeNull();
+      const expiring = (await call("POST", cap, { revision, scope: "site" })).json();
+      const conversationRow = await ctx.db.query.geoAgentConversations.findFirst({ where: eq(geoAgentConversations.id, conversation) });
+      expect(conversationRow?.screenAccess?.consent).toBe(expiring.consent);
+      await ctx.db.update(geoAgentConversations).set({ screenAccess: { ...conversationRow!.screenAccess!, expiresAt: Date.now() - 1 } })
+        .where(eq(geoAgentConversations.id, conversation));
+      expect((await getTicket(expiring.consent, randomUUID())).statusCode).toBe(403);
       expect((await call("GET", path, undefined, origin + "/other")).json().screenConsent).toBeNull();
       const beforeWithdrawal = (await call("POST", cap, { revision }, origin + "/projects/item")).json().consent;
       const withdrawnRequest = randomUUID();

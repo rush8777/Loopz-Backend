@@ -19,7 +19,7 @@ const tokenSchema = z.string().regex(/^(?:isc_)?[a-zA-Z0-9_-]{43}$/);
 const digest = (value) => createHash("sha256").update(value).digest("hex");
 const version = z.number().int().positive();
 const createInput = z.object({
-    name: approvedText(100), url: z.url().max(500), route: z.string().max(180),
+    name: approvedText(100), url: z.url().max(500), route: z.string().max(180).optional(),
     description: approvedText(360, 0).default(""), mode: z.enum(["curated", "live"]).default("curated"),
 }).strict();
 const editInput = z.object({ version, draft: interfaceDefinition.optional(), name: approvedText(100).optional(),
@@ -123,17 +123,18 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
             const params = request.params;
             const input = createInput.parse(request.body);
             const site = await db.query.sites.findFirst({ where: and(eq(sites.id, params.siteId), eq(sites.orgId, params.orgId)) });
-            const sample = validInterfaceSample(input.url, interfaceSiteOrigin(site?.domain ?? null), input.route);
+            const sample = validInterfaceSample(input.url, interfaceSiteOrigin(site?.domain ?? null), input.route?.trim() || undefined);
             if (!sample) {
                 return reply.code(400).send({ error: "invalid_interface_page_url" });
             }
             const target = new URL(sample.url);
+            const route = input.route?.trim() || sample.route;
             const created = await runEntitlementTransaction(db, async (tx) => {
                 const rows = await tx.select({ route: pages.route, launchUrl: pages.launchUrl }).from(pages).where(pageScope(params)).limit(100);
-                if (rows.length >= 100 || rows.some(page => sameInterfaceEnvironment(page.launchUrl, target) && routeOverlaps(page.route, input.route)))
+                if (rows.length >= 100 || rows.some(page => sameInterfaceEnvironment(page.launchUrl, target) && routeOverlaps(page.route, route)))
                     return null;
                 const [page] = await tx.insert(pages).values({
-                    id: randomUUID(), orgId: params.orgId, siteId: params.siteId, name: input.name, route: input.route,
+                    id: randomUUID(), orgId: params.orgId, siteId: params.siteId, name: input.name, route,
                     launchUrl: sample.url, updatedAt: new Date(),
                     draft: { schemaVersion: 1, description: input.description, mode: input.mode, audience: "all", liveEnabled: false, staleDays: 30, skillIds: [], elements: [] },
                 }).returning();

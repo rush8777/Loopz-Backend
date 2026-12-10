@@ -35,6 +35,7 @@ const guideCaptureProvider: AiProvider = {
     };
   },
 };
+let geoModelCalls = 0;
 const geoProvider: AiProvider = {
   name: "mock", model: "geo-agent-integration",
   async generate({ prompt }) {
@@ -51,7 +52,7 @@ const geoProvider: AiProvider = {
     return { text: JSON.stringify({ suggestions }), provider: "mock", model: this.model,
       usage: { promptTokens: 200, completionTokens: 45, totalTokens: 245 } };
   },
-  agentTurn: scriptedGeoTurn,
+  agentTurn(input) { geoModelCalls++; return scriptedGeoTurn(input); },
 };
 const flowProvider: AiProvider = {
   name: "mock", model: "flow-composition-integration",
@@ -101,6 +102,7 @@ const flowProvider: AiProvider = {
 const app = await buildApp(db, env.GUIDE_CAPTURE_ENABLED ? { aiProvider: guideCaptureProvider }
   : process.env.GEO_AGENT_INTEGRATION === "true" ? { aiProvider: geoProvider, knowledgeEmbedder: null }
   : process.env.FLOW_AI_INTEGRATION === "true" ? { aiProvider: flowProvider } : {});
+app.get('/__test__/geo-model-calls', async () => ({ calls: geoModelCalls }));
 app.get('/__test__/ready', async () => ({ isolated: true }));
 app.get('/__test__/analytics/:experienceId', async request => {
   const { experienceId } = request.params as { experienceId: string };
