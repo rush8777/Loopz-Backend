@@ -182,7 +182,9 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 const linkedPage = destination && (!rules.length || matchesRules(destination, rules))
                     ? await approvedPage(tx, runtime, new URL(destination, runtime.agent.origin).href) : null;
                 const expected = linkedPage && linkedPage.id !== page?.id && linkedPage.route === destination ? linkedPage.id : undefined;
-                return { valid: true, done: false, instruction: instruction.text, expected,
+                const canFollowClick = !destination && candidate?.role === "link" && task.step + 1 < steps.length &&
+                    /^(?:open|select|choose|click|go to)\b/i.test(instruction.text);
+                return { valid: true, done: false, instruction: instruction.text, expected, canFollowClick,
                     target: !destination || expected ? candidate?.id : undefined };
             }
             const step = task.plan.steps[task.step];
@@ -242,7 +244,17 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                     }
                     const plan = task.plan;
                     if (plan.kind === "document") {
-                        if (task.status === "guiding" && (input.event === "continue" && !task.expectedPage ||
+                        let followedLink = false;
+                        if (task.status === "guiding" && !task.expectedPage && input.event === "arrive" && input.activation && page &&
+                            hasScreenAccess(conversation.screenAccess, page) && new URL(input.activation.source).origin === runtime.agent.origin) {
+                            const source = await approvedPage(tx, runtime, input.activation.source);
+                            if (source && source.id !== page.id && hasScreenAccess(conversation.screenAccess, source)) {
+                                const prior = await taskInstruction(tx, runtime, task, source);
+                                followedLink = !!prior.canFollowClick && !!prior.target &&
+                                    taskHighlight(runtime, task, source, prior.target).actionId === input.activation.actionId;
+                            }
+                        }
+                        if (task.status === "guiding" && (followedLink || input.event === "continue" && !task.expectedPage ||
                             (input.event === "arrive" || input.event === "continue") && page && task.expectedPage === page.id))
                             task.step++;
                     }
@@ -317,10 +329,12 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 const task = conversation.adaptiveTask;
                 let target;
                 let expiresAt = 0;
+                let canFollowClick = false;
                 if (task && taskStatus(task) === "guiding") {
                     const next = await taskInstruction(tx, runtime, task, page);
                     if (next.target && taskHighlight(runtime, task, page, next.target).actionId === input.actionId) {
                         expiresAt = task.expiresAt;
+                        canFollowClick = !!next.canFollowClick;
                         target = page.active.elements.find(element => element.id === next.target && canHighlight(element));
                     }
                 }
@@ -349,7 +363,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                     instruction = `Select “${target.label}” to open ${destination.name}.`;
                 }
                 const { label, role, container, selectors, parentLabel, destination } = target;
-                return { page: page.route, revision: page.revision, target: { label, role, container, selectors, parentLabel, destination }, instruction,
+                return { page: page.route, revision: page.revision, target: { label, role, container, selectors, parentLabel, destination }, instruction, canFollowClick,
                     expiresAt: Math.min(expiresAt, access.expiresAt, Date.now() + 20_000) };
             });
         });

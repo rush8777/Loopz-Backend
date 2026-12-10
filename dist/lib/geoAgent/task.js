@@ -7,7 +7,11 @@ export const taskOffer = z.object({
 }).strict();
 export const taskEvent = z.discriminatedUnion("event", [
     z.object({ event: z.literal("accept"), taskId: z.uuid(), identityToken: z.string().max(5000).optional() }).strict(),
-    z.object({ event: z.enum(["arrive", "continue", "pause", "resume", "cancel"]), taskId: z.uuid(),
+    z.object({ event: z.literal("arrive"), taskId: z.uuid(), revision: z.number().int().min(1),
+        identityToken: z.string().max(5000).optional(),
+        activation: z.object({ actionId: z.uuid(), source: z.url().max(2000) }).strict().optional(),
+    }).strict(),
+    z.object({ event: z.enum(["continue", "pause", "resume", "cancel"]), taskId: z.uuid(),
         revision: z.number().int().min(1), identityToken: z.string().max(5000).optional() }).strict(),
 ]);
 export function graphPlan(plan) {
