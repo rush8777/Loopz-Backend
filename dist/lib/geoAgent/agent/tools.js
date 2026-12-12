@@ -293,6 +293,44 @@ export function agentTools(options, signal) {
         actionEvidence.set(plan.evidence, { type: "start_task", target: reference });
         return { ref: reference, evidence: plan.evidence, instruction: plan.instruction };
     });
+    register("plan_workflow", "Build a bounded workflow from approved control references in order. Set reveal only when the next control is an approved dependent control or is explicitly named in the current control description. Unknown outcomes require manual confirmation.", z.object({ steps: z.array(z.object({ element: ref, reveal: ref.optional() }).strict()).min(2).max(6) }).strict(), "interface", "prepare", async (input) => {
+        if (!access.canStart || !page)
+            return errors("workflow_unavailable");
+        const selected = input.steps.map(step => elements.get(step.element));
+        if (selected.some(target => !target || !eligibleHighlight(target)) || !currentPage(selected[0].page))
+            return errors("invalid_reference");
+        const navigation = selected.some(target => target?.element.destination) ? await graph() : undefined;
+        const steps = [];
+        for (let i = 0; i < selected.length; i++) {
+            const target = selected[i];
+            const next = selected[i + 1];
+            const destination = verifiedDestination(target, navigation);
+            const reveal = input.steps[i].reveal;
+            let completion = { type: "manual" };
+            if (target.element.destination) {
+                if (!destination || next?.page.id !== destination.id)
+                    return errors("unverified_transition");
+                completion = { type: "route", destination: destination.id };
+            }
+            else if (next && next.page.id !== target.page.id)
+                return errors("unverified_transition");
+            else if (reveal) {
+                if (!next || elements.get(reveal) !== next || next.element.id === target.element.id ||
+                    !["button", "menuitem", "tab", "combobox", "link"].includes(target.element.role) ||
+                    !(next.element.parentLabel === target.element.label || evidenceDescription(target.element).toLowerCase().includes(next.element.label.toLowerCase()))) {
+                    return errors("unverified_transition");
+                }
+                completion = { type: "visible", target: next.element.id };
+            }
+            steps.push({ page: target.page.id, revision: target.page.revision, control: target.element.id,
+                instruction: `Use “${target.element.label}” on ${target.page.name}.`, completion });
+        }
+        const key = JSON.stringify(input.steps);
+        const proof = evidence.add(key, { text: steps.map(step => step.instruction).join(" ") });
+        const reference = plans.add(key, { task: { kind: "workflow", steps }, evidence: proof, instruction: steps[0].instruction });
+        actionEvidence.set(proof, { type: "start_task", target: reference });
+        return { verifiedPlan: reference, evidence: proof, instructions: steps.map(step => step.instruction) };
+    });
     let progressEvidence;
     const readProgress = async () => {
         const walkthrough = options.productContext;
@@ -349,7 +387,7 @@ export function agentTools(options, signal) {
         const plan = plans.get(reference);
         if (!plan)
             return;
-        const validate = async () => plan.task.kind === "route" ||
+        const validate = async () => plan.task.kind !== "document" ||
             (await activeDocumentSteps(db, { ...scope, sourceIds: config.sourceIds }, plan.task.chunk)).length > 1;
         if (!await validate())
             return;

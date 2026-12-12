@@ -7,6 +7,9 @@ export const taskOffer = z.object({
 }).strict();
 export const taskEvent = z.discriminatedUnion("event", [
     z.object({ event: z.literal("accept"), taskId: z.uuid(), identityToken: z.string().max(5000).optional() }).strict(),
+    z.object({ event: z.literal("observe"), taskId: z.uuid(), revision: z.number().int().min(1),
+        identityToken: z.string().max(5000).optional(), actionId: z.uuid(), requestId: z.uuid(), screen: z.unknown(),
+    }).strict(),
     z.object({ event: z.literal("arrive"), taskId: z.uuid(), revision: z.number().int().min(1),
         identityToken: z.string().max(5000).optional(),
         activation: z.object({ actionId: z.uuid(), source: z.url().max(2000) }).strict().optional(),

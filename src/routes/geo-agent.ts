@@ -207,6 +207,21 @@ export function registerGeoAgentRoutes(
         return { valid: true, done: false, instruction: instruction.text, expected, canFollowClick,
           target: !destination || expected ? candidate?.id : undefined };
       }
+      if (task.plan.kind === "workflow") {
+        const step = task.plan.steps[task.step];
+        if (!step) return { valid: true, done: true, instruction: "" };
+        if (!page || step.page !== page.id || step.revision !== page.revision || !page.active.liveEnabled ||
+          !page.active.elements.some(control => control.id === step.control && canHighlight(control))) return { valid: false, done: false, instruction: "" };
+        if (step.completion.type === "route") {
+          const destination = page.active.elements.find(control => control.id === step.control)?.destination;
+          const graph = destination && buildNavigationGraph(await taskPages(tx, runtime, page.route, [page.id, step.completion.destination]));
+          if (!graph || !graph.edges.get(page.id)?.some(edge => edge.control.id === step.control && edge.to.id === (step.completion as { destination: string }).destination)) {
+            return { valid: false, done: false, instruction: "" };
+          }
+          return { valid: true, done: false, instruction: step.instruction, target: step.control, expected: step.completion.destination };
+        }
+        return { valid: true, done: false, instruction: step.instruction, target: step.control };
+      }
       const step = task.plan.steps[task.step];
       if (!page || !step || step.page !== page.id || step.revision !== page.revision) return { valid: false, done: false, instruction: "" };
       const graph = buildNavigationGraph(await taskPages(tx, runtime, page.route, [page.id, step.destination]));
@@ -236,7 +251,7 @@ export function registerGeoAgentRoutes(
           throw new GeoError(409, "task_conflict");
         }
         if (stale) return { id: task.id, revision: task.revision, status, instruction: "", expiresAt: task.expiresAt, refreshRequired: true };
-        const routeStart = input.event === "accept" && status === "ready" && task.plan.kind === "route" ? task.plan.steps[0] : undefined;
+        const routeStart = input.event === "accept" && status === "ready" && task.plan.kind !== "document" ? task.plan.steps[0] : undefined;
         if (input.event === "cancel") task.status = "cancelled";
         else if (input.event === "pause") task.status = "paused";
         else if (input.event === "accept" && task.status === "ready" || input.event === "resume") task.status = "guiding";
@@ -269,6 +284,19 @@ export function registerGeoAgentRoutes(
             }
             if (task.status === "guiding" && (followedLink || input.event === "continue" && !task.expectedPage ||
               (input.event === "arrive" || input.event === "continue") && page && task.expectedPage === page.id)) task.step++;
+          } else if (plan.kind === "workflow") {
+            const step = plan.steps[task.step];
+            if (task.status === "guiding" && step) {
+              const current = await taskInstruction(tx, runtime, task, page);
+              if (step.completion.type === "route" && input.event === "arrive" && page?.id === task.expectedPage) task.step++;
+              else if (current.valid && step.completion.type !== "route" && input.event === "continue") task.step++;
+              else if (current.valid && page && step.completion.type === "visible" && input.event === "observe" &&
+                input.actionId === taskHighlight(runtime, task, page, step.control).actionId && hasScreenAccess(conversation.screenAccess, page)) {
+                const observed = await consumeScreen(tx, conversation, input.screen, page, input.requestId, Date.now());
+                const target = step.completion.target;
+                if (observed?.elements.some(item => item.id === target && item.enabled !== false)) task.step++;
+              }
+            }
           } else if (!stale && page?.id === plan.destination) {
             task.status = "completed";
             instruction = "You reached the requested page.";
@@ -295,7 +323,7 @@ export function registerGeoAgentRoutes(
                 : "This page has no verified next step toward your goal.";
             } else if (next.done) {
               task.status = "completed";
-              instruction = "You confirmed the documented steps.";
+              instruction = plan.kind === "workflow" ? "The planned guidance steps have ended." : "You confirmed the documented steps.";
             } else {
               task.status = "guiding";
               instruction = next.instruction;
@@ -312,7 +340,8 @@ export function registerGeoAgentRoutes(
           if (!updated) throw new GeoError(409, "task_revision_changed");
         }
         return { id: task.id, revision: task.revision, status: task.status, instruction, reason, step: task.step + 1, expiresAt: task.expiresAt,
-          canConfirm: task.plan.kind === "document" && !task.expectedPage,
+          canConfirm: task.plan.kind === "document" && !task.expectedPage ||
+            task.plan.kind === "workflow" && task.plan.steps[task.step]?.completion.type !== "route",
           screenConsent: siteScreenConsent(conversation.screenAccess, conversation.guidanceRevokedAt),
           highlight: !stale && page?.active.liveEnabled && element ? taskHighlight(runtime, task, page, element) : undefined,
           screen: page?.active.liveEnabled ? { page: page.route, revision: page.revision } : undefined };
@@ -338,11 +367,13 @@ export function registerGeoAgentRoutes(
         let target: (typeof page.active.elements)[number] | undefined;
         let expiresAt = 0;
         let canFollowClick = false;
+        let observeAfterClick = false;
         if (task && taskStatus(task) === "guiding") {
           const next = await taskInstruction(tx, runtime, task, page);
           if (next.target && taskHighlight(runtime, task, page, next.target).actionId === input.actionId) {
             expiresAt = task.expiresAt;
             canFollowClick = !!next.canFollowClick;
+            observeAfterClick = task.plan.kind === "workflow" && task.plan.steps[task.step]?.completion.type === "visible";
             target = page.active.elements.find(element => element.id === next.target && canHighlight(element));
           }
         }
@@ -370,7 +401,7 @@ export function registerGeoAgentRoutes(
           instruction = `Select “${target.label}” to open ${destination.name}.`;
         }
         const { label, role, container, selectors, parentLabel, destination } = target;
-        return { page: page.route, revision: page.revision, target: { label, role, container, selectors, parentLabel, destination }, instruction, canFollowClick,
+        return { page: page.route, revision: page.revision, target: { label, role, container, selectors, parentLabel, destination }, instruction, canFollowClick, observeAfterClick,
           expiresAt: Math.min(expiresAt, access.expiresAt, Date.now() + 20_000) };
       });
     });
@@ -653,7 +684,7 @@ export function registerGeoAgentRoutes(
             navigation: current ? async () => buildNavigationGraph(await taskPages(db, runtime, current.route)) : undefined,
             task: !revoked && !workflow && taskActive && adaptiveTask ? async () => {
               const next = await taskInstruction(db, runtime, adaptiveTask, interfacePage);
-              const total = adaptiveTask.plan.kind === "route" ? adaptiveTask.plan.steps.length : undefined;
+              const total = adaptiveTask.plan.kind !== "document" ? adaptiveTask.plan.steps.length : undefined;
               return { status: taskStatus(adaptiveTask), objective: adaptiveTask.goal, step: adaptiveTask.step + 1,
                 total, completed: adaptiveTask.step, remaining: total === undefined ? undefined : Math.max(0, total - adaptiveTask.step),
                 instruction: next.valid ? next.instruction : undefined };
@@ -715,8 +746,8 @@ export function registerGeoAgentRoutes(
               const freshAgent = await loadPublishedAgent(tx, agent.site.publicId, agent.experience.id, browserUrl, request.headers.origin);
               const permitted = freshAgent?.version.id === agent.version.id && await visitorIsEligible(tx, freshAgent, runtime.claims.identity);
               const plan = result.taskPlan;
-              const freshPage = plan.kind === "route" ? await approvedPage(tx, runtime, browserUrl) : null;
-              const initial = plan.kind === "route" ? plan.steps[0] : undefined;
+              const freshPage = plan.kind !== "document" ? await approvedPage(tx, runtime, browserUrl) : null;
+              const initial = plan.kind !== "document" ? plan.steps[0] : undefined;
               const routeCurrent = initial && freshPage && initial.page === freshPage.id && initial.revision === freshPage.revision
                 && (await taskInstruction(tx, runtime, { plan, step: 0 } as AdaptiveTask, freshPage)).valid;
               const documentCurrent = plan.kind === "document" && (await activeDocumentSteps(tx, {

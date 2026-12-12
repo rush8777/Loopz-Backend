@@ -6,7 +6,9 @@ import type { NavigationPlan } from "../interfaceKnowledge/navigation.js";
 import { clipEvidence } from "./evidence.js";
 
 type LinkStep = { page: string; revision: string; control: string; destination: string };
-export type TaskPlan = { kind: "route"; destination: string; steps: LinkStep[] } | { kind: "document"; chunk: string };
+export type WorkflowStep = { page: string; revision: string; control: string; instruction: string;
+  completion: { type: "manual" } | { type: "visible"; target: string } | { type: "route"; destination: string } };
+export type TaskPlan = { kind: "workflow"; steps: WorkflowStep[] } | { kind: "route"; destination: string; steps: LinkStep[] } | { kind: "document"; chunk: string };
 export type AdaptiveTask = {
   schemaVersion: 1;
   id: string;
@@ -25,6 +27,9 @@ export type TaskOffer = z.infer<typeof taskOffer>;
 
 export const taskEvent = z.discriminatedUnion("event", [
   z.object({ event: z.literal("accept"), taskId: z.uuid(), identityToken: z.string().max(5000).optional() }).strict(),
+  z.object({ event: z.literal("observe"), taskId: z.uuid(), revision: z.number().int().min(1),
+    identityToken: z.string().max(5000).optional(), actionId: z.uuid(), requestId: z.uuid(), screen: z.unknown(),
+  }).strict(),
   z.object({ event: z.literal("arrive"), taskId: z.uuid(), revision: z.number().int().min(1),
     identityToken: z.string().max(5000).optional(),
     activation: z.object({ actionId: z.uuid(), source: z.url().max(2000) }).strict().optional(),

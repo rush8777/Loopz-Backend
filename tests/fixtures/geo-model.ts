@@ -53,6 +53,14 @@ export const scriptedGeoTurn: NonNullable<AiProvider["agentTurn"]> = async input
         : [progress], [], { kind: "continuation" });
     }
   }
+  if (question === "Guide me through the project filter and Archived option") {
+    const planned = get("plan_workflow");
+    if (planned?.verifiedPlan) return geoTurn([{ kind: "transition", text: "I can guide you through these controls." }], [], interactive("start_task", planned.verifiedPlan));
+    const controls = currentPage?.controls ?? [];
+    const first = controls.find(item => item.label === "Project filter");
+    const second = controls.find(item => item.label === "Archived");
+    if (first && second) return calls("plan_workflow", { steps: [{ element: first.ref, reveal: second.ref }, { element: second.ref }] });
+  }
   if (/filter open|dialog.*open/i.test(question)) {
     const result = get("get_screen_context");
     if (!result) return calls("get_screen_context");
