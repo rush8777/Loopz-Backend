@@ -453,6 +453,10 @@ describe("visitor screen access", () => {
       const target = await call("POST", path + "/highlight", { actionId: action.actionId, consent });
       expect(target.statusCode, target.body).toBe(200);
       expect(target.json().target).toMatchObject({ label: "Project filter", role: "combobox" });
+      const locationTask = target.json().locationTask;
+      expect(locationTask).toMatchObject({ id: expect.any(String), revision: 2 });
+      const located = await call("POST", path + "/task", { event: "located", taskId: locationTask.id, revision: locationTask.revision, actionId: action.actionId });
+      expect(located.json()).toMatchObject({ status: "completed", revision: 3 });
 
       const forgedRequest = randomUUID();
       const forged = (await getTicket(consent, forgedRequest)).json();
@@ -627,7 +631,9 @@ describe("adaptive guidance", () => {
 });
 
 describe("unified objective guidance", () => {
-  it.each([false, true])("selects the requested trigger using the same task (initially planned: %s)", async planned => {
+  it.each(["incremental", "planned", "repeat", "model_failure", "revoke"] as const)("preserves objective and verifies transitions: %s", async scenario => {
+    const planned = scenario === "planned";
+    let revokeAccess: (() => Promise<void>) | undefined;
     const question = "Help me select a trigger for task completion";
     const agentTurn = vi.fn<typeof scriptedGeoTurn>(async input => {
       const { currentPage, get } = geoTranscript(input);
@@ -641,6 +647,9 @@ describe("unified objective guidance", () => {
         expect(initial.continuation.attemptedSteps).toEqual([expect.stringContaining("Select a trigger")]);
         expect(initial.history).toEqual([]);
         expect(option?.live).toBeDefined();
+        if (scenario === "repeat") return offer(selector!.ref);
+        if (scenario === "model_failure") throw new Error("Fixture provider failure");
+        if (scenario === "revoke") await revokeAccess?.();
         return offer(option!.ref, "selected");
       }
       if (!planned) return offer(selector!.ref);
@@ -686,6 +695,10 @@ describe("unified objective guidance", () => {
       expect(initialCalls).toBe(planned ? 2 : 1);
       expect((await request(path + "/task", { event: "accept", taskId: offer.actionId })).statusCode).toBe(403);
       const { consent } = (await request(path + "/screen-access", { revision, scope: "site" })).json();
+      revokeAccess = async () => {
+        const response = await ctx.app.inject({ method: "DELETE", url: base + path + "/screen-access?url=" + encodeURIComponent(origin + route), headers, payload: { consent } });
+        expect(response.statusCode).toBe(204);
+      };
       const accepted = await request(path + "/task", { event: "accept", taskId: offer.actionId });
       expect(accepted.statusCode, accepted.body).toBe(200);
       const first = accepted.json();
@@ -704,6 +717,31 @@ describe("unified objective guidance", () => {
       const advanced = await observe(first, undefined);
       expect(advanced.statusCode, advanced.body).toBe(200);
       const second = advanced.json();
+      if (["repeat", "model_failure", "revoke"].includes(scenario)) {
+        expect(second).toMatchObject({ id: first.id, status: "blocked" });
+        expect(second).not.toHaveProperty("highlight");
+        expect(agentTurn.mock.calls.length).toBe(2);
+        const stored = await ctx.db.query.geoAgentConversations.findFirst({ where: eq(geoAgentConversations.id, conversationId) });
+        expect(stored?.adaptiveTask).toMatchObject({ id: first.id, goal: question, status: "blocked", extension: { attempts: 1 } });
+        expect(stored?.adaptiveTask?.extension?.pending).toBeUndefined();
+        if (scenario === "repeat") {
+          let state = second;
+          for (let attempt = 2; attempt <= 3; attempt++) {
+            const resumed = await request(path + "/task", { event: "resume", taskId: state.id, revision: state.revision });
+            expect(resumed.json()).toMatchObject({ needsObservation: true });
+            const requestId = randomUUID();
+            const { ticket, policy } = (await request(path + "/screen-access/ticket", { consent, requestId })).json();
+            const extension = await request(path + "/task", { event: "extend", taskId: state.id, revision: resumed.json().revision, requestId,
+              screen: { schemaVersion: 1, ticket, page: policy.page, revision, capturedAt: Date.now(), elements: policy.elements.map((item: { id: string }) => ({ id: item.id })) } });
+            expect(extension.json()).toMatchObject({ id: first.id, status: "blocked" });
+            state = extension.json();
+          }
+          const bounded = await request(path + "/task", { event: "resume", taskId: state.id, revision: state.revision });
+          expect(bounded.json()).toMatchObject({ status: "blocked", reason: "Geo reached the bounded workflow planning limit." });
+          expect(agentTurn.mock.calls.length).toBe(4);
+        }
+        return;
+      }
       expect(second).toMatchObject({ id: first.id, step: 2, status: "guiding", instruction: expect.stringContaining("Task completed") });
       expect(agentTurn.mock.calls.length).toBe(planned ? initialCalls : initialCalls + 1);
       const calls = agentTurn.mock.calls.length;

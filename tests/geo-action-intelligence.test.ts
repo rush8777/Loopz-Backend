@@ -179,6 +179,31 @@ describe("scoped Geo tools and evidence", () => {
       steps: [{ control: invoice.id }] });
   });
 
+  it("offers a verified single opening action without a planning round", async () => {
+    const fixture = setup("Open New invoice", async input => {
+      const [target] = geoTranscript(input).currentPage!.controls;
+      return geoTurn([{ kind: "transition", text: "I can guide you." }], [],
+        { kind: "interactive", intent: "guide_workflow", action: { type: "start_task", target: target.ref, completion: "expanded" } });
+    }, { page: billing, screen: { available: true, consent: false, current: async () => false } });
+    const result = await fixture.answer();
+    expect(result.reasoning).toMatchObject({ providerCalls: 1, toolCalls: 0 });
+    expect(result.taskPlan).toMatchObject({ kind: "workflow", steps: [{ control: invoice.id, completion: { type: "expanded" } }] });
+    expect(result.taskPlan).not.toHaveProperty("partial");
+  });
+
+  it("offers a verified destination directly without a planning round", async () => {
+    const fixture = setup("Go to Settings", async input => {
+      const target = geoTranscript(input).currentPage!.controls[0];
+      return geoTurn([{ kind: "transition", text: "I can guide you." }], [],
+        { kind: "interactive", intent: "guide_workflow", action: { type: "start_task", target: target.ref, completion: "destination" } });
+    }, { page: home, navigation: async () => buildNavigationGraph([home, settings, billing]),
+      screen: { available: true, consent: false, current: async () => false } });
+    const result = await fixture.answer();
+    expect(result.reasoning).toMatchObject({ providerCalls: 1, toolCalls: 0 });
+    expect(result.taskPlan).toMatchObject({ kind: "workflow", steps: [{ control: home.definition.elements[0].id, completion: { type: "route", destination: settings.id } }] });
+    expect(result.taskPlan).not.toHaveProperty("partial");
+  });
+
   it("keeps initial control context bounded and lets the model honor text-only preferences", async () => {
     const other = Array.from({ length: 24 }, (_, index) => control("Workspace " + index,
       { description: "Workspace settings. ".repeat(26), selectors: [] }));

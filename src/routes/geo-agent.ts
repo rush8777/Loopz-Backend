@@ -310,12 +310,13 @@ export function registerGeoAgentRoutes(
               const current = await taskInstruction(tx, runtime, task, page);
               if (step.completion.type === "route" && input.event === "arrive" && page?.id === task.expectedPage) task.step++;
               else if (current.valid && step.completion.type === "manual" && input.event === "continue") task.step++;
-              else if (current.valid && page && ["visible", "selected", "observe"].includes(step.completion.type) && input.event === "observe" &&
+              else if (current.valid && page && ["visible", "selected", "expanded", "observe"].includes(step.completion.type) && input.event === "observe" &&
                 input.actionId === taskHighlight(runtime, task, page, step.control).actionId && hasScreenAccess(conversation.screenAccess, page)) {
                 observed = await consumeScreen(tx, conversation, input.screen, page, input.requestId, Date.now());
                 if (observed && (step.completion.type === "observe" ||
                   step.completion.type === "visible" && observed.elements.some(item => item.id === (step.completion as { target: string }).target && item.enabled !== false) ||
-                  step.completion.type === "selected" && observed.elements.some(item => item.id === step.control && item.selected === true))) task.step++;
+                  step.completion.type === "selected" && observed.elements.some(item => item.id === step.control && item.selected === true) ||
+                  step.completion.type === "expanded" && observed.elements.some(item => item.id === step.control && item.expanded === true))) task.step++;
               }
             }
           } else if (!stale && page?.id === plan.destination) {
@@ -380,7 +381,7 @@ export function registerGeoAgentRoutes(
                 if (!claim && !needsObservation) instruction = reason ?? "No verified next step is available.";
               } else {
                 task.status = "completed";
-                instruction = plan.kind === "workflow" ? "The verified guidance steps have ended." : "You confirmed the documented steps.";
+                instruction = plan.kind === "workflow" ? (plan.steps.at(-1)?.completion.type === "route" ? "You reached the requested page." : "The verified guidance steps have ended.") : "You confirmed the documented steps.";
               }
             } else {
               task.status = "guiding";
@@ -437,8 +438,18 @@ export function registerGeoAgentRoutes(
         await tx.update(usage).set({ tokens: sql`max(0, ${usage.tokens} - ${RESERVATION} + ${result?.tokens ?? RESERVATION})` })
           .where(and(eq(usage.siteId, agent.site.id), eq(usage.day, usageDay)));
         const freshRuntime = await authorize(request, false, tx).catch(() => null);
-        if (!freshRuntime || !await stillCurrent(tx).catch(() => false) || (await activeVisitorGuide(tx, runtime)).length) {
-          return { ...view, status: "blocked", instruction: "Guidance changed or access ended.", highlight: undefined };
+        let identityCurrent = false;
+        if (freshRuntime) {
+          try { verifyFreshIdentity(freshRuntime, input.identityToken); identityCurrent = true; } catch { /* Identity expired during reasoning. */ }
+        }
+        if (!identityCurrent || !await stillCurrent(tx).catch(() => false) || (await activeVisitorGuide(tx, runtime)).length) {
+          task.extension = { attempts: task.extension!.attempts };
+          const revision = task.revision++;
+          await tx.update(conversations).set({ adaptiveTask: task }).where(and(conversationScope(runtime, conversationId!),
+            sql`json_extract(${conversations.adaptiveTask}, '$.id') = ${task.id}`, sql`json_extract(${conversations.adaptiveTask}, '$.revision') = ${revision}`,
+            sql`json_extract(${conversations.adaptiveTask}, '$.extension.pending') = ${marker}`));
+          return { ...view, revision: task.revision, status: "blocked", instruction: "Guidance changed or access ended.",
+            highlight: undefined, screen: undefined, screenConsent: undefined };
         }
         const planned = result?.taskPlan;
         let steps: WorkflowStep[] = planned?.kind === "workflow" && !planned.location ? planned.steps : [];
@@ -492,7 +503,7 @@ export function registerGeoAgentRoutes(
         let observeAfterClick = false;
         let locationTask: { id: string; revision: number } | undefined;
         let transitionCandidates: { label: string; role: string; selectors: string[]; parentLabel?: string; container?: string }[] | undefined;
-        let transition: { target: { label: string; role: string; selectors: string[]; parentLabel?: string; container?: string }; selected?: boolean } | undefined;
+        let transition: { target: { label: string; role: string; selectors: string[]; parentLabel?: string; container?: string }; selected?: boolean; expanded?: boolean } | undefined;
         const locationOnly = task?.plan.kind === "workflow" && task.plan.location === true;
         if (task && (taskStatus(task) === "guiding" || locationOnly && ["ready", "completed"].includes(task.status) && task.expiresAt > Date.now())) {
           const next = await taskInstruction(tx, runtime, task, page, access);
@@ -500,13 +511,13 @@ export function registerGeoAgentRoutes(
             expiresAt = task.expiresAt;
             canFollowClick = !!next.canFollowClick;
             const step = task.plan.kind === "workflow" && task.plan.steps[task.step];
-            observeAfterClick = !!step && ["visible", "selected", "observe"].includes(step.completion.type);
-            if (step && (step.completion.type === "visible" || step.completion.type === "selected")) {
+            observeAfterClick = !!step && ["visible", "selected", "expanded", "observe"].includes(step.completion.type);
+            if (step && (step.completion.type === "visible" || step.completion.type === "selected" || step.completion.type === "expanded")) {
               const ref = step.completion.type === "visible" ? step.completion.target : step.control;
               const expected = page.active.elements.find(element => element.id === ref && canHighlight(element));
               if (expected) {
                 const { label, role, selectors, parentLabel, container } = expected;
-                transition = { target: { label, role, selectors, parentLabel, container }, ...(step.completion.type === "selected" && { selected: true }) };
+                transition = { target: { label, role, selectors, parentLabel, container }, ...(step.completion.type === "selected" && { selected: true }), ...(step.completion.type === "expanded" && { expanded: true }) };
               }
             }
             target = [...page.active.elements, ...(locationOnly ? currentDiscovered(access ?? null, page) : [])].find(element => element.id === next.target && canHighlight(element));
@@ -550,6 +561,7 @@ export function registerGeoAgentRoutes(
           instruction = `Select “${target.label}” to open ${destination.name}.`;
         }
         const { label, role, container, selectors, parentLabel, destination } = target;
+        if (locationOnly) instruction = `Look for “${label}”.`;
         return { page: page.route, revision: page.revision, target: { label, role, container, selectors, parentLabel, destination,
             ...(!page.active.elements.some(element => element.id === target!.id) && { discovered: true }) }, instruction, canFollowClick, observeAfterClick, ...(transition && { transition }), ...(transitionCandidates?.length && { transitionCandidates }), ...(locationTask && { locationTask }),
           expiresAt: Math.min(expiresAt, access.expiresAt, Date.now() + 20_000) };

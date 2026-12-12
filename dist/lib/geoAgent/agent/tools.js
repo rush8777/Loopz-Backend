@@ -390,15 +390,17 @@ export function agentTools(options, signal) {
             const location = intent === "locate_element" || action.type === "highlight_element" && intent !== "guide_workflow";
             if (!location && target.page.discoveredIds?.has(target.element.id))
                 return;
-            const selected = action.type === "start_task" && action.completion === "selected";
-            if (selected && (location || !["option", "tab"].includes(target.element.role)))
+            const finish = action.type === "start_task" ? action.completion : undefined;
+            if (finish && (location || finish === "selected" && !["option", "tab"].includes(target.element.role) ||
+                finish === "expanded" && !["button", "combobox", "menuitem", "tab", "link"].includes(target.element.role) ||
+                finish === "destination" && !target.element.destination || finish !== "destination" && !!target.element.destination))
                 return;
             const proof = controlData(target, navigation).evidence;
             const destination = verifiedDestination(target, navigation);
             const instruction = location ? `Look for “${target.element.label}”.` : `Use “${target.element.label}” on ${target.page.name}.`;
-            const completion = location ? { type: "manual" } : selected ? { type: "selected" } : destination ? { type: "route", destination: destination.id }
+            const completion = location ? { type: "manual" } : destination ? { type: "route", destination: destination.id } : finish && finish !== "destination" ? { type: finish }
                 : ["button", "menuitem", "tab", "combobox", "link", "option", "checkbox", "radio", "switch"].includes(target.element.role) ? { type: "observe" } : { type: "manual" };
-            const plan = { evidence: proof, instruction, task: { kind: "workflow", ...(location ? { location: true } : selected ? {} : { partial: true }),
+            const plan = { evidence: proof, instruction, task: { kind: "workflow", ...(location ? { location: true } : finish ? {} : { partial: true }),
                     steps: [{ page: target.page.id, revision: target.page.revision, control: target.element.id, instruction, completion }] } };
             return { type: "start_task", name: target.element.label, evidence: proof, plan, target, validate };
         }

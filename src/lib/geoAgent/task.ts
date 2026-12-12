@@ -7,7 +7,7 @@ import { clipEvidence } from "./evidence.js";
 
 type LinkStep = { page: string; revision: string; control: string; destination: string };
 export type WorkflowStep = { page: string; revision: string; control: string; instruction: string;
-  completion: { type: "manual" | "observe" | "selected" } | { type: "visible"; target: string } | { type: "route"; destination: string } };
+  completion: { type: "manual" | "observe" | "selected" | "expanded" } | { type: "visible"; target: string } | { type: "route"; destination: string } };
 export type TaskPlan = { kind: "workflow"; steps: WorkflowStep[]; partial?: boolean; location?: boolean } | { kind: "route"; destination: string; steps: LinkStep[] } | { kind: "document"; chunk: string };
 export type AdaptiveTask = {
   schemaVersion: 1;

@@ -53,6 +53,20 @@ export const scriptedGeoTurn: NonNullable<AiProvider["agentTurn"]> = async input
         : [progress], [], { kind: "continuation" });
     }
   }
+  if (question === "Go to automation and select the task completion trigger") {
+    const plan = get("plan_workflow");
+    if (plan?.verifiedPlan) return geoTurn([{ kind: "transition", text: "I can guide you through these pages." }], [], interactive("start_task", plan.verifiedPlan));
+    const found = input.messages.flatMap(message => message.role === "tools" ? message.results : [])
+      .filter(({ call }) => call.name === "search_interface").flatMap(({ result }) => (result as Result).items ?? []);
+    const first = currentPage?.controls.find(item => item.label === "Workspace settings");
+    const second = found.find(item => item.label === "Automation");
+    const third = found.find(item => item.label === "Select a trigger");
+    const fourth = found.find(item => item.label === "Task completed");
+    if (!found.length) return geoTurn([], ["Automation", "Select a trigger", "Task completed"].map(query => geoTool("search_interface", { query, kind: "element" })));
+    if (first && second && third && fourth) return calls("plan_workflow", { steps: [{ element: first.ref }, { element: second.ref },
+      { element: third.ref, reveal: fourth.ref }, { element: fourth.ref, selected: true }] });
+    return geoTurn([limitation("I couldn’t verify the route and next controls.")]);
+  }
   if (question === "Where is the Export button?") {
     const target = currentPage?.controls.find(item => item.label === "Export report");
     if (target?.highlightable) return geoTurn([{ kind: "transition", text: "I can show you the control." }], [],
