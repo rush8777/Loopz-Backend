@@ -25,12 +25,12 @@ const actionable = z.enum(["locate_element", "guide_workflow"]);
 const actionReference = z.discriminatedUnion("type", [
   z.object({ type: z.literal("highlight_element"), target: agentRef }).strict(),
   z.object({ type: z.literal("start_guide"), target: agentRef }).strict(),
-  z.object({ type: z.literal("start_task"), target: agentRef }).strict(),
+  z.object({ type: z.literal("start_task"), target: agentRef, completion: z.literal("selected").optional() }).strict(),
   z.object({ type: z.literal("prepared"), target: agentRef }).strict(),
 ]);
 const unavailableReason = z.enum(["no_verified_match", "capability_unavailable", "active_guidance", "visitor_ineligible"]);
 const decision = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("interactive"), intent: actionable, action: actionReference }).strict(),
+  z.object({ kind: z.literal("interactive"), intent: actionable, action: actionReference, objective: z.string().trim().min(1).max(300).optional() }).strict(),
   z.object({ kind: z.literal("text_only"), reason: z.enum(["visitor_requested", "explanation", "conversation"]) }).strict(),
   z.object({ kind: z.literal("clarification") }).strict(),
   z.object({ kind: z.literal("continuation") }).strict(),

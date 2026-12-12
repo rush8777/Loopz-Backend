@@ -13,6 +13,7 @@ export type AdaptiveTask = {
   schemaVersion: 1;
   id: string;
   goal: string;
+  request?: string;
   plan: TaskPlan;
   revision: number;
   step: number;
@@ -31,6 +32,10 @@ export const taskEvent = z.discriminatedUnion("event", [
   z.object({ event: z.literal("observe"), taskId: z.uuid(), revision: z.number().int().min(1),
     identityToken: z.string().max(5000).optional(), actionId: z.uuid(), requestId: z.uuid(), screen: z.unknown(),
   }).strict(),
+  z.object({ event: z.literal("located"), taskId: z.uuid(), revision: z.number().int().min(1), actionId: z.uuid(),
+    identityToken: z.string().max(5000).optional() }).strict(),
+  z.object({ event: z.literal("extend"), taskId: z.uuid(), revision: z.number().int().min(1),
+    identityToken: z.string().max(5000).optional(), requestId: z.uuid(), screen: z.unknown() }).strict(),
   z.object({ event: z.literal("arrive"), taskId: z.uuid(), revision: z.number().int().min(1),
     identityToken: z.string().max(5000).optional(),
     activation: z.object({ actionId: z.uuid(), source: z.url().max(2000) }).strict().optional(),

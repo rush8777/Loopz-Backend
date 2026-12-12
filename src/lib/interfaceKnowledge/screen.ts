@@ -34,6 +34,7 @@ export async function consumeScreen(
   for (const element of data.elements) {
     const approved = permitted.get(element.id);
     if (!approved || seen.has(element.id) || data.complete === false && !approved.selectors.length) return undefined;
+    if (element.selected !== undefined && !["option", "tab"].includes(approved.role)) return undefined;
     if (element.required !== undefined && !["textbox", "combobox", "checkbox", "radio"].includes(approved.role)) return undefined;
     if (element.expanded !== undefined && !["menu", "menuitem", "button", "combobox", "textbox", "tab", "link"].includes(approved.role)) return undefined;
     if (element.enabled !== undefined && ["navigation", "heading", "table", "form", "note", "option", "menu", "dialog"].includes(approved.role)) return undefined;

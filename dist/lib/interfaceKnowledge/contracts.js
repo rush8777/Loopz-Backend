@@ -100,7 +100,7 @@ export const observationInput = z.object({
     complete: z.literal(false).optional(),
     structure: z.array(approvedStructure).max(5).optional(),
     elements: z.array(z.object({
-        id: z.string().regex(/^[a-f0-9]{32}$/), position: interfacePosition.optional(), enabled: z.boolean().optional(), expanded: z.boolean().optional(), required: z.boolean().optional(),
+        id: z.string().regex(/^[a-f0-9]{32}$/), position: interfacePosition.optional(), enabled: z.boolean().optional(), expanded: z.boolean().optional(), selected: z.boolean().optional(), required: z.boolean().optional(),
     }).strict()).max(MAX_OBSERVATIONS),
 }).strict();
 //# sourceMappingURL=contracts.js.map

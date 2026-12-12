@@ -53,6 +53,33 @@ export const scriptedGeoTurn: NonNullable<AiProvider["agentTurn"]> = async input
         : [progress], [], { kind: "continuation" });
     }
   }
+  if (question === "Where is the Export button?") {
+    const target = currentPage?.controls.find(item => item.label === "Export report");
+    if (target?.highlightable) return geoTurn([{ kind: "transition", text: "I can show you the control." }], [],
+      { kind: "interactive", intent: "locate_element", action: { type: "start_task", target: target.ref } });
+  }
+  if (["Help me select a trigger for task completion", "Help me select a trigger for task completion with a planned workflow", "Guide me through configuring the task completion email"].includes(question)) {
+    const initial = JSON.parse((input.messages[0] as { text: string }).text);
+    const controls = currentPage?.controls ?? [];
+    const selector = controls.find(item => item.label === "Select a trigger");
+    const option = controls.find(item => item.label === "Task completed");
+    const offer = (target: string, completion?: "selected") => geoTurn([{ kind: "transition", text: "I can guide you." }], [],
+      { kind: "interactive", intent: "guide_workflow", action: { type: "start_task", target, ...(completion && { completion }) } });
+    if (initial.continuation && option?.live) return offer(option.ref, "selected");
+    if (question === "Help me select a trigger for task completion" && selector) return offer(selector.ref);
+    const plan = get("plan_workflow");
+    if (plan?.verifiedPlan) return offer(plan.verifiedPlan);
+    if (selector && option) {
+      const email = controls.find(item => item.label === "Configure email");
+      const review = controls.find(item => item.label === "Review automation");
+      const ready = controls.find(item => item.label === "Review ready");
+      if (question.startsWith("Guide me through") && email && review && ready) return calls("plan_workflow", { steps: [
+        { element: selector.ref, reveal: option.ref }, { element: option.ref, reveal: email.ref }, { element: email.ref, reveal: review.ref }, { element: review.ref, reveal: ready.ref },
+      ] });
+      return calls("plan_workflow", { steps: [{ element: selector.ref, reveal: option.ref }, { element: option.ref, selected: true }] });
+    }
+    return geoTurn([limitation("I couldn’t verify the next step.")]);
+  }
   if (question === "Show me Export report") {
     const target = currentPage?.controls.find(item => item.label === "Export report");
     if (target?.highlightable) return geoTurn([{ kind: "transition", text: "I can show you the control." }], [], interactive("highlight_element", target.ref));

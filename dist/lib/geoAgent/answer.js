@@ -78,6 +78,7 @@ export async function answerFromKnowledge(options) {
     let proposal;
     let correction;
     let firstActionMs = null;
+    let initialContextMs = 0;
     let fallback = config.fallback;
     const seenCallIds = new Set();
     try {
@@ -85,6 +86,7 @@ export async function answerFromKnowledge(options) {
             throw new AiAgentProviderError("configuration");
         if (!provider.agentTurn)
             throw new AiAgentProviderError("unsupported_tools");
+        const contextStarted = performance.now();
         const initial = JSON.stringify({
             site: access.siteName?.slice(0, 100) ?? config.appearance.name,
             preferences: access.permitted ? config.instructions.slice(0, 1000) : "",
@@ -97,7 +99,9 @@ export async function answerFromKnowledge(options) {
                 : { active: !!access.hasActiveGuidance },
             history: options.history.slice(-4).map(({ question, message }) => ({ question: question.slice(0, 350), message: message.slice(0, 480) })),
             question: options.question,
+            continuation: options.continuation,
         });
+        initialContextMs = Math.round(performance.now() - contextStarted);
         const messages = [{ role: "user", text: initial }];
         let contextBytes = Buffer.byteLength(initial);
         for (let round = 0; round < env.GEO_AGENT_MODEL_ROUNDS; round++) {
@@ -210,7 +214,7 @@ export async function answerFromKnowledge(options) {
     const reasoning = { executionId, provider: provider?.name ?? null, model: provider?.model ?? null, flags: [...flags],
         providerCalls, toolCalls, tools: tools.trace, retrievalRounds: tools.trace.filter(tool => !tool.cached && /^(?:search_|list_)/.test(tool.name)).length,
         path: providerCalls > 1 ? "adaptive" : proposal?.type === "start_task" && proposal.target ? "fast" : "standard", fallbackReason, embeddingCalls: tools.embeds.usage.calls,
-        embeddingTokens: tools.embeds.usage.tokens, inputTokens: usage.promptTokens, outputTokens: usage.completionTokens,
+        initialContextMs, embeddingTokens: tools.embeds.usage.tokens, inputTokens: usage.promptTokens, outputTokens: usage.completionTokens,
         totalTokens: usage.totalTokens + tools.embeds.usage.tokens, firstDeltaMs, firstActionMs, totalMs: Math.round(performance.now() - started) };
     const diagnostics = { recommendation, retrievalMs: metrics?.retrievalMs ?? 0,
         eligibleCount: metrics?.eligibleCount ?? 0, embeddingTokens: tools.embeds.usage.tokens,
@@ -220,6 +224,7 @@ export async function answerFromKnowledge(options) {
         provider: provider?.name ?? null, model: provider?.model ?? null, reasoning, diagnostics, actionDecision,
         retrievedCount: tools.knowledge.size, retrievalMs, candidates: metrics?.candidates ?? [],
         documentation: access.preview ? [...tools.knowledge.values()].map(({ title, url, heading, score, content }) => ({ title, url, heading, score, excerpt: content.slice(0, 400) })) : [],
+        objective: decision?.kind === "interactive" && decision.intent === "guide_workflow" ? decision.objective : undefined,
         taskPlan: proposal?.type === "start_task" ? proposal.plan.task : undefined,
         taskInstruction: proposal?.type === "start_task" ? proposal.plan.instruction : undefined,
         navigation: proposal?.type === "start_task" && proposal.plan.navigation ? { kind: "planned", plan: proposal.plan.navigation,

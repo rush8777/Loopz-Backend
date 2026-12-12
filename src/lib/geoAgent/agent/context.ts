@@ -21,6 +21,7 @@ export type AgentOptions = {
   page?: AgentPage;
   navigation?: () => Promise<NavigationGraph>;
   task?: () => Promise<TaskProgress | undefined>;
+  continuation?: { attemptedSteps: string[]; remainingObjective: string };
   currentProgress?: () => Promise<boolean>;
   productContext?: WalkthroughContext;
   screen?: {

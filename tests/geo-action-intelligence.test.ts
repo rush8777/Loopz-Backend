@@ -253,7 +253,7 @@ describe("scoped Geo tools and evidence", () => {
     const planned = await tools.execute(geoTool("plan_workflow", { steps: [{ element: first.ref }], partial: true }));
     expect(planned).toHaveProperty("verifiedPlan");
     const proposal = await tools.resolveAction({ type: "start_task", target: (planned as { verifiedPlan: string }).verifiedPlan }, fixture.options.signal);
-    expect(proposal).toMatchObject({ plan: { task: { kind: "workflow", partial: true, steps: [{ control: invoice.id, completion: { type: "manual" } }] } } });
+    expect(proposal).toMatchObject({ plan: { task: { kind: "workflow", partial: true, steps: [{ control: invoice.id, completion: { type: "observe" } }] } } });
   });
 
   it("continues the verified active task without creating or advancing an action", async () => {

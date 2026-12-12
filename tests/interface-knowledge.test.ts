@@ -18,10 +18,10 @@ import { geoTool, fact, geoTranscript, geoTurn, interactive } from "./fixtures/g
 const origin = "https://example.test";
 const button = { role: "button", category: "Controls", label: "Create project", description: "Opens the project creation form.", selectors: [] };
 
-async function setup(embedder: KnowledgeEmbedder | null = null) {
+async function setup(embedder: KnowledgeEmbedder | null = null, agentTurn = scriptedGeoTurn) {
   const generate = vi.fn(async (_input: AiGenerateInput) => ({ text: JSON.stringify({ suggestions: [] }), provider: "mock" as const, model: "fixture",
     usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 } }));
-  const ctx = await createTestApp({ aiProvider: { name: "mock", model: "fixture", generate, agentTurn: scriptedGeoTurn }, knowledgeEmbedder: embedder });
+  const ctx = await createTestApp({ aiProvider: { name: "mock", model: "fixture", generate, agentTurn }, knowledgeEmbedder: embedder });
   const owner = await signup(ctx.app);
   const headers = { authorization: `Bearer ${owner.accessToken}` };
   const site = (await ctx.app.inject({ url: "/auth/onboarding", headers })).json().site;
@@ -622,6 +622,103 @@ describe("adaptive guidance", () => {
       const completed = await routeEvent("arrive", "/security", 3);
       expect(completed.json()).toMatchObject({ status: "completed", instruction: "You reached the requested page." });
       expect(ctx.generate).not.toHaveBeenCalled();
+    } finally { await ctx.app.close(); ctx.cleanup(); }
+  });
+});
+
+describe("unified objective guidance", () => {
+  it.each([false, true])("selects the requested trigger using the same task (initially planned: %s)", async planned => {
+    const question = "Help me select a trigger for task completion";
+    const agentTurn = vi.fn<typeof scriptedGeoTurn>(async input => {
+      const { currentPage, get } = geoTranscript(input);
+      const initial = JSON.parse((input.messages[0] as { text: string }).text);
+      const selector = currentPage?.controls.find(control => control.label === "Select a trigger");
+      const option = currentPage?.controls.find(control => control.label === "Task completed");
+      expect(initial.question).toBe(question);
+      const offer = (target: string, completion?: "selected") => geoTurn([{ kind: "transition", text: "I can guide you." }], [],
+        { kind: "interactive", intent: "guide_workflow", action: { type: "start_task", target, ...(completion && { completion }) } });
+      if (initial.continuation) {
+        expect(initial.continuation.attemptedSteps).toEqual([expect.stringContaining("Select a trigger")]);
+        expect(initial.history).toEqual([]);
+        expect(option?.live).toBeDefined();
+        return offer(option!.ref, "selected");
+      }
+      if (!planned) return offer(selector!.ref);
+      const plan = get("plan_workflow");
+      if (plan?.verifiedPlan) return offer(plan.verifiedPlan);
+      return geoTurn([], [geoTool("plan_workflow", { steps: [{ element: selector!.ref, reveal: option!.ref }, { element: option!.ref, selected: true }] })]);
+    });
+    const ctx = await setup(null, agentTurn);
+    try {
+      const route = "/automation";
+      const admin = `/orgs/${ctx.owner.org.id}/sites/${ctx.site.id}`;
+      const registered = await ctx.app.inject({ method: "POST", url: ctx.base, headers: ctx.headers, payload: { name: "Automation", route, url: origin + route } });
+      expect(registered.statusCode, registered.body).toBe(201);
+      const pageUrl = ctx.base + "/" + registered.json().page.id;
+      const page = (await ctx.app.inject({ url: pageUrl, headers: ctx.headers })).json().page;
+      const controls = [
+        { ...button, id: randomUUID(), label: "Select a trigger", role: "combobox", description: "Opens Task created and Task completed.", readable: true, selectors: ['[data-testid="trigger-selector"]'] },
+        { ...button, id: randomUUID(), label: "Task completed", role: "option", description: "Selects the task completion trigger.", readable: true, selectors: ['[data-testid="task-completed"]'] },
+        { ...button, id: randomUUID(), label: "Task created", role: "option", description: "Selects the task creation trigger.", readable: true, selectors: ['[data-testid="task-created"]'] },
+      ];
+      const edited = await ctx.app.inject({ method: "PATCH", url: pageUrl, headers: ctx.headers, payload: { version: 1, draft: { ...page.draft, liveEnabled: true, elements: controls } } });
+      expect(edited.statusCode, edited.body).toBe(200);
+      const approved = await ctx.app.inject({ method: "POST", url: pageUrl + "/approve", headers: ctx.headers, payload: { version: 2 } });
+      expect(approved.statusCode, approved.body).toBe(200);
+      const revision = approved.json().page.revision;
+      const created = await ctx.app.inject({ method: "POST", url: admin + "/experiences", headers: ctx.headers, payload: { kind: "widget", widgetType: "geo_agent", name: "Geo", builderMode: "geo_agent" } });
+      expect(created.statusCode, created.body).toBe(201);
+      const widget = created.json();
+      const published = await ctx.app.inject({ method: "POST", url: `${admin}/experiences/${widget.id}/publish`, headers: ctx.headers,
+        payload: { draftVersionId: widget.draftVersion.id, revision: widget.draftVersion.revision } });
+      expect(published.statusCode, published.body).toBe(200);
+      const base = `/public/sites/${ctx.site.siteId}/geo-agent/${widget.id}`;
+      const session = (await ctx.app.inject({ method: "POST", url: base + "/session", headers: { origin }, payload: { url: origin + route } })).json();
+      const headers = { origin, authorization: "Bearer " + session.token };
+      const request = (path: string, payload?: object) => ctx.app.inject({ method: "POST", url: base + path + "?url=" + encodeURIComponent(origin + route), headers, payload });
+      const { conversationId } = (await request("/conversations")).json();
+      const path = `/conversations/${conversationId}`;
+      const initial = await request(path + "/messages", { question, requestId: randomUUID() });
+      expect(initial.statusCode, initial.body).toBe(200);
+      const [offer] = JSON.parse(initial.body.trim().split("\n").at(-1)!).result.actions;
+      expect(offer).toMatchObject({ type: "start_task" });
+      const initialCalls = agentTurn.mock.calls.length;
+      expect(initialCalls).toBe(planned ? 2 : 1);
+      expect((await request(path + "/task", { event: "accept", taskId: offer.actionId })).statusCode).toBe(403);
+      const { consent } = (await request(path + "/screen-access", { revision, scope: "site" })).json();
+      const accepted = await request(path + "/task", { event: "accept", taskId: offer.actionId });
+      expect(accepted.statusCode, accepted.body).toBe(200);
+      const first = accepted.json();
+      const grant = await request(path + "/highlight", { actionId: first.highlight.actionId, consent });
+      expect(grant.json()).toMatchObject({ target: { label: "Select a trigger" }, observeAfterClick: true });
+      const observe = async (state: typeof first, selected: string | undefined) => {
+        const requestId = randomUUID();
+        const ticket = await request(path + "/screen-access/ticket", { consent, requestId });
+        expect(ticket.statusCode, ticket.body).toBe(200);
+        const { ticket: key, policy } = ticket.json();
+        return request(path + "/task", { event: "observe", taskId: state.id, revision: state.revision, actionId: state.highlight.actionId, requestId,
+          screen: { schemaVersion: 1, ticket: key, page: policy.page, revision, capturedAt: Date.now(), elements: policy.elements.map((item: { id: string; label: string }) => ({
+            id: item.id, ...(item.label !== "Select a trigger" && { selected: item.label === selected }),
+          })) } });
+      };
+      const advanced = await observe(first, undefined);
+      expect(advanced.statusCode, advanced.body).toBe(200);
+      const second = advanced.json();
+      expect(second).toMatchObject({ id: first.id, step: 2, status: "guiding", instruction: expect.stringContaining("Task completed") });
+      expect(agentTurn.mock.calls.length).toBe(planned ? initialCalls : initialCalls + 1);
+      const calls = agentTurn.mock.calls.length;
+      const secondGrant = await request(path + "/highlight", { actionId: second.highlight.actionId, consent });
+      expect(secondGrant.json()).toMatchObject({ target: { label: "Task completed" }, transition: { target: { label: "Task completed" }, selected: true } });
+      const wrong = await observe(second, "Task created");
+      expect(wrong.json()).toMatchObject({ status: "guiding", step: 2, revision: second.revision });
+      const manual = await request(path + "/task", { event: "continue", taskId: second.id, revision: second.revision });
+      expect(manual.json()).toMatchObject({ status: "guiding", step: 2, revision: second.revision });
+      const finished = await observe(second, "Task completed");
+      expect(finished.json()).toMatchObject({ id: first.id, status: "completed" });
+      expect(agentTurn.mock.calls.length).toBe(calls);
+      const stored = await ctx.db.query.geoAgentConversations.findFirst({ where: eq(geoAgentConversations.id, conversationId) });
+      expect(stored?.adaptiveTask).toMatchObject({ id: first.id, goal: question, status: "completed", plan: { steps: [{ control: controls[0].id }, { control: controls[1].id }] } });
+      expect(agentTurn.mock.calls.length).toBe(2);
     } finally { await ctx.app.close(); ctx.cleanup(); }
   });
 });
