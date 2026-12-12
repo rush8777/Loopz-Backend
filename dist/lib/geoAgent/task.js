@@ -26,7 +26,7 @@ export function taskStatus(task, now = Date.now()) {
     return task.expiresAt <= now && !["completed", "cancelled"].includes(task.status) ? "expired" : task.status;
 }
 export function acceptsNewTask(task) {
-    return !task || ["ready", "expired", "completed", "cancelled"].includes(taskStatus(task));
+    return !task || task.plan.kind === "workflow" && task.plan.location === true || ["ready", "expired", "completed", "cancelled"].includes(taskStatus(task));
 }
 export function documentedSteps(content) {
     const numberedContent = content.replace(/(?<=[.!?])[ 	]+(?=\d{1,2}[.)] )/g, "\n");

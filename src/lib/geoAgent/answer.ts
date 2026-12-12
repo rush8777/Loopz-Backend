@@ -40,9 +40,9 @@ async function validateDecision(result: CheckedResponse, tools: AgentTools, acce
   const { decision, kinds, approved } = result;
   if (!result.message) return { error: "Use at least one grounded fact or a suitable neutral line." };
   if (decision.kind === "interactive") {
-    const proposal = await tools.resolveAction(decision.action, signal);
+    const proposal = await tools.resolveAction(decision.action, signal, decision.intent);
     if (!proposal) return { error: "The action reference is unknown or ineligible. Use a verified action or explain why guidance is unavailable." };
-    if ((decision.intent === "locate_element") !== (proposal.type === "highlight_element")) {
+    if ((decision.intent === "locate_element") !== (proposal.type === "start_task" && proposal.plan.task.kind === "workflow" && !!proposal.plan.task.location)) {
       return { error: "Use locate_element for a highlight and guide_workflow for a route or walkthrough." };
     }
     if (kinds.has("clarification") || kinds.has("limitation") ||
@@ -70,13 +70,12 @@ async function validateDecision(result: CheckedResponse, tools: AgentTools, acce
     reason === "active_guidance" ? !!access.hasActiveGuidance :
     reason === "capability_unavailable" ? !!target || decision.intent === "locate_element" && !screenAvailable :
     !target);
-  if (!validReason || target && (!tools.hasActionReference(target) || await tools.resolveAction(target, signal))) {
+  if (!validReason || target && (!tools.hasActionReference(target) || await tools.resolveAction(target, signal, decision.intent === "explain" ? undefined : decision.intent))) {
     return { error: "Give a supported action or an applicable reason with a brief limitation. Never cite an unknown reference as the reason." };
   }
   if (reason === "no_verified_match" && decision.intent !== "explain") {
     for (const action of tools.referencedActions(approved)) {
-      if ((decision.intent === "locate_element") === (action.type === "highlight_element") &&
-        await tools.resolveAction(action, signal)) {
+      if (await tools.resolveAction(action, signal, decision.intent)) {
         return { error: "The reply cites an eligible action. Offer it, or use text_only when the visitor requested text only." };
       }
     }
@@ -219,7 +218,7 @@ export async function answerFromKnowledge(options: AgentOptions) {
   const retrievalMs = tools.trace.reduce((sum, tool) => sum + (tool.cached ? 0 : tool.durationMs), 0);
   const reasoning = { executionId, provider: provider?.name ?? null, model: provider?.model ?? null, flags: [...flags],
     providerCalls, toolCalls, tools: tools.trace, retrievalRounds: tools.trace.filter(tool => !tool.cached && /^(?:search_|list_)/.test(tool.name)).length,
-    path: providerCalls > 1 ? "adaptive" : proposal?.type === "highlight_element" ? "fast" : "standard", fallbackReason, embeddingCalls: tools.embeds.usage.calls,
+    path: providerCalls > 1 ? "adaptive" : proposal?.type === "start_task" && proposal.target ? "fast" : "standard", fallbackReason, embeddingCalls: tools.embeds.usage.calls,
     embeddingTokens: tools.embeds.usage.tokens, inputTokens: usage.promptTokens, outputTokens: usage.completionTokens,
     totalTokens: usage.totalTokens + tools.embeds.usage.tokens, firstDeltaMs, firstActionMs, totalMs: Math.round(performance.now() - started) };
   const diagnostics: SkillDiagnostics = { recommendation, retrievalMs: metrics?.retrievalMs ?? 0,
@@ -235,6 +234,6 @@ export async function answerFromKnowledge(options: AgentOptions) {
     taskInstruction: proposal?.type === "start_task" ? proposal.plan.instruction : undefined,
     navigation: proposal?.type === "start_task" && proposal.plan.navigation ? { kind: "planned" as const, plan: proposal.plan.navigation,
       message: proposal.plan.instruction } : undefined,
-    highlight: proposal?.type === "highlight_element" ? proposal.target.element.id : undefined,
+    highlight: proposal?.type === "start_task" && proposal.plan.task.kind === "workflow" && proposal.plan.task.location ? proposal.target?.element.id : undefined,
   };
 }

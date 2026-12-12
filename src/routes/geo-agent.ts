@@ -176,7 +176,7 @@ export function registerGeoAgentRoutes(
 
     function taskHighlight(runtime: Runtime, task: AdaptiveTask, page: { id: string; revision: string }, element: string) {
       return { type: "highlight_element" as const, label: "Show me where" as const, expiresAt: task.expiresAt,
-        actionId: highlightId({ turn: task.id + ":" + task.revision, owner: runtime.claims.sub, widgetVersion: runtime.agent.version.id,
+        actionId: highlightId({ turn: task.id + ":" + (task.plan.kind === "workflow" && task.plan.location ? 1 : task.revision), owner: runtime.claims.sub, widgetVersion: runtime.agent.version.id,
           page: page.id, revision: page.revision, element, expiresAt: task.expiresAt }) };
     }
 
@@ -187,7 +187,7 @@ export function registerGeoAgentRoutes(
       )).limit(1);
     }
 
-    async function taskInstruction(tx: DbExecutor, runtime: Runtime, task: AdaptiveTask, page: Awaited<ReturnType<typeof approvedPage>>) {
+    async function taskInstruction(tx: DbExecutor, runtime: Runtime, task: AdaptiveTask, page: Awaited<ReturnType<typeof approvedPage>>, access?: (typeof conversations.$inferSelect)["screenAccess"]) {
       if (task.plan.kind === "document") {
         const steps = await activeDocumentSteps(tx, {
           orgId: runtime.agent.site.orgId, siteId: runtime.agent.site.id, sourceIds: runtime.agent.definition.geoAgent.sourceIds,
@@ -211,7 +211,8 @@ export function registerGeoAgentRoutes(
         const step = task.plan.steps[task.step];
         if (!step) return { valid: true, done: true, instruction: "" };
         if (!page || step.page !== page.id || step.revision !== page.revision || !page.active.liveEnabled ||
-          !page.active.elements.some(control => control.id === step.control && canHighlight(control))) return { valid: false, done: false, instruction: "" };
+          ![...page.active.elements, ...(task.plan.location ? currentDiscovered(access ?? null, page) : [])].some(control => control.id === step.control && canHighlight(control))) return { valid: false, done: false, instruction: "" };
+        if (task.plan.location) return { valid: true, done: false, instruction: step.instruction, target: step.control };
         if (step.completion.type === "route") {
           const destination = page.active.elements.find(control => control.id === step.control)?.destination;
           const graph = destination && buildNavigationGraph(await taskPages(tx, runtime, page.route, [page.id, step.completion.destination]));
@@ -239,7 +240,7 @@ export function registerGeoAgentRoutes(
         const conversation = await loadConversation(tx, runtime, conversationId!);
         verifyFreshIdentity(runtime, input.identityToken);
         const previous = conversation.adaptiveTask;
-        if (conversation.guidanceRevokedAt || !previous || previous.id !== input.taskId) throw new GeoError(404, "task_not_found");
+        if (conversation.guidanceRevokedAt || !previous || previous.id !== input.taskId || previous.plan.kind === "workflow" && previous.plan.location) throw new GeoError(404, "task_not_found");
         const task = structuredClone(previous);
         const status = taskStatus(task);
         if (status === "expired" || status === "completed" || status === "cancelled") {
@@ -381,13 +382,17 @@ export function registerGeoAgentRoutes(
         let expiresAt = 0;
         let canFollowClick = false;
         let observeAfterClick = false;
-        if (task && taskStatus(task) === "guiding") {
-          const next = await taskInstruction(tx, runtime, task, page);
+        const locationOnly = task?.plan.kind === "workflow" && task.plan.location === true;
+        if (task && (taskStatus(task) === "guiding" || locationOnly && ["ready", "completed"].includes(task.status) && task.expiresAt > Date.now())) {
+          const next = await taskInstruction(tx, runtime, task, page, access);
           if (next.target && taskHighlight(runtime, task, page, next.target).actionId === input.actionId) {
             expiresAt = task.expiresAt;
             canFollowClick = !!next.canFollowClick;
             observeAfterClick = task.plan.kind === "workflow" && task.plan.steps[task.step]?.completion.type === "visible";
-            target = page.active.elements.find(element => element.id === next.target && canHighlight(element));
+            target = [...page.active.elements, ...(locationOnly ? currentDiscovered(access ?? null, page) : [])].find(element => element.id === next.target && canHighlight(element));
+            if (locationOnly && target && task.status === "ready") {
+              await tx.update(conversations).set({ adaptiveTask: { ...task, status: "completed", revision: task.revision + 1 } }).where(conversationScope(runtime, conversation.id));
+            }
           }
         }
         if (!target) {
@@ -766,34 +771,20 @@ export function registerGeoAgentRoutes(
               const freshPage = plan.kind !== "document" ? await approvedPage(tx, runtime, browserUrl) : null;
               const initial = plan.kind !== "document" ? plan.steps[0] : undefined;
               const routeCurrent = initial && freshPage && initial.page === freshPage.id && initial.revision === freshPage.revision
-                && (await taskInstruction(tx, runtime, { plan, step: 0 } as AdaptiveTask, freshPage)).valid;
+                && (await taskInstruction(tx, runtime, { plan, step: 0 } as AdaptiveTask, freshPage, conversation.screenAccess)).valid;
               const documentCurrent = plan.kind === "document" && (await activeDocumentSteps(tx, {
                 orgId: agent.site.orgId, siteId: agent.site.id, sourceIds: agent.definition.geoAgent.sourceIds,
               }, plan.chunk)).length > 1;
               if (!conversation.guidanceRevokedAt && permitted && (routeCurrent || documentCurrent) && acceptsNewTask(conversation.adaptiveTask)
                 && !(await activeVisitorGuide(tx, runtime)).length) {
-                const expiresAt = Math.min(Date.now() + 20 * 60_000, conversation.expiresAt.getTime());
+                const locationOnly = plan.kind === "workflow" && plan.location;
+                const expiresAt = Math.min(Date.now() + (locationOnly ? recommendationDurationMs : 20 * 60_000), conversation.expiresAt.getTime());
                 const task: AdaptiveTask = { schemaVersion: 1, id: randomUUID(), goal: question, plan: result.taskPlan,
                   revision: 1, step: 0, status: "ready", expiresAt };
                 await tx.update(conversations).set({ adaptiveTask: task }).where(eq(conversations.id, conversation.id));
-                answer.actions = [taskOffer.parse({ type: "start_task", actionId: task.id, label: "Guide me through this", expiresAt })];
+                answer.actions = locationOnly && initial && freshPage ? [taskHighlight(runtime, task, freshPage, initial.control)]
+                  : [taskOffer.parse({ type: "start_task", actionId: task.id, label: "Guide me through this", expiresAt })];
                 if (freshPage?.active.liveEnabled) answer.requiresScreen = true;
-              }
-            }
-            if (!answer.actions.length && !workflow && !revoked && !taskActive && interfacePage && interfacePage.active.liveEnabled && result.highlight) {
-              const freshPage = await approvedPage(tx, runtime, browserUrl);
-              const conversation = await loadConversation(tx, runtime, turn.conversationId);
-              const target = freshPage?.id === interfacePage.id && freshPage.revision === interfacePage.revision && freshPage.active.liveEnabled
-                && [...freshPage.active.elements, ...currentDiscovered(conversation.screenAccess, freshPage)]
-                  .find(element => element.id === result.highlight && canHighlight(element));
-              const freshAgent = await loadPublishedAgent(tx, agent.site.publicId, agent.experience.id, browserUrl, request.headers.origin);
-              if (target && !conversation.guidanceRevokedAt && acceptsNewTask(conversation.adaptiveTask) && freshAgent?.version.id === agent.version.id
-                && await visitorIsEligible(tx, freshAgent, runtime.claims.identity) && !(await activeVisitorGuide(tx, runtime)).length) {
-                const expiresAt = Date.now() + recommendationDurationMs;
-                answer.actions = [highlightAction.parse({ type: "highlight_element", label: "Show me where", expiresAt,
-                  actionId: highlightId({ turn: turn.id, owner: runtime.claims.sub, widgetVersion: agent.version.id,
-                    page: interfacePage.id, revision: interfacePage.revision, element: target.id, expiresAt }),
-                })];
               }
             }
             const issued = answer.actions.length > 0;

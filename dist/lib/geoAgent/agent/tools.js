@@ -75,7 +75,7 @@ export function agentTools(options, signal) {
         const highlightable = mayOfferHighlight() && currentPage(page) && eligibleHighlight(target) &&
             (!element.destination || !!destination) && observation?.enabled !== false;
         if (currentPage(page))
-            actionEvidence.set(proof, { type: "highlight_element", target: reference });
+            actionEvidence.set(proof, { type: "start_task", target: reference });
         const details = { ref: reference, evidence: proof, label, role: element.role,
             description, parent: element.parentLabel, region: element.region, highlightable, ...(discovered && { source: "temporary_live" }) };
         return { ...details, ...(initial ? {} : { page: pageData(page) }),
@@ -350,7 +350,7 @@ export function agentTools(options, signal) {
     register("get_task_progress", "Read the active walkthrough or task and its verified next instruction.", empty, "public", "read", progress);
     register("continue_task", "Read the verified continuation and explain how to confirm it using the existing guidance controls. This does not advance a step.", empty, "public", "prepare", async () => ({ ...await progress(), requiresVisitorControl: true }));
     register("cancel_guidance", "Check the current guidance and return the existing visitor-controlled cancellation path.", empty, "public", "prepare", async () => ({ ...await progress(), requiresVisitorControl: true }));
-    async function resolveAction(action, work) {
+    async function resolveAction(action, work, intent) {
         if (!access.permitted || !access.canStart || access.hasActiveGuidance)
             return;
         const { target: reference } = action;
@@ -358,7 +358,7 @@ export function agentTools(options, signal) {
             const proposal = proposals.get(reference);
             return proposal && await proposal.validate(work) ? proposal : undefined;
         }
-        if (action.type === "highlight_element") {
+        if (action.type === "highlight_element" || action.type === "start_task" && elements.get(reference)) {
             const target = elements.get(reference);
             if (!target)
                 return;
@@ -369,7 +369,17 @@ export function agentTools(options, signal) {
             if (!await validate())
                 return;
             const navigation = target.element.destination ? await graph() : undefined;
-            return { type: action.type, name: target.element.label, evidence: controlData(target, navigation).evidence, target, validate };
+            const location = intent === "locate_element" || action.type === "highlight_element" && intent !== "guide_workflow";
+            if (!location && target.page.discoveredIds?.has(target.element.id))
+                return;
+            const proof = controlData(target, navigation).evidence;
+            const destination = verifiedDestination(target, navigation);
+            const instruction = location ? `Look for “${target.element.label}”.` : `Use “${target.element.label}” on ${target.page.name}.`;
+            const completion = location ? { type: "manual" } : destination ? { type: "route", destination: destination.id }
+                : ["button", "menuitem", "tab", "combobox", "link", "option", "checkbox", "radio", "switch"].includes(target.element.role) ? { type: "observe" } : { type: "manual" };
+            const plan = { evidence: proof, instruction, task: { kind: "workflow", ...(location ? { location: true } : { partial: true }),
+                    steps: [{ page: target.page.id, revision: target.page.revision, control: target.element.id, instruction, completion }] } };
+            return { type: "start_task", name: target.element.label, evidence: proof, plan, target, validate };
         }
         if (action.type === "start_guide") {
             const skill = skills.get(reference);
@@ -400,7 +410,7 @@ export function agentTools(options, signal) {
             case "prepared": return !!proposals.get(action.target);
             case "highlight_element": return !!elements.get(action.target);
             case "start_guide": return !!skills.get(action.target);
-            case "start_task": return !!plans.get(action.target);
+            case "start_task": return !!plans.get(action.target) || !!elements.get(action.target);
         }
     }
     async function prepare(action, work, error, label) {
@@ -507,9 +517,9 @@ export function agentTools(options, signal) {
         evidence, initialPage, initialContext, resolveAction, hasActionReference, execute,
         isProgressEvidence: (approved) => !!progressEvidence && approved.has(progressEvidence),
         supportsAction: (proposal, approved) => approved.has(proposal.evidence) ||
-            proposal.type === "highlight_element" && [...approved].some(proof => {
+            proposal.type === "start_task" && proposal.target && [...approved].some(proof => {
                 const reference = actionEvidence.get(proof);
-                return reference?.type === "highlight_element" && elements.get(reference.target) === proposal.target;
+                return reference?.type === "start_task" && elements.get(reference.target) === proposal.target;
             }),
         referencedActions: (approved) => [...approved].flatMap(proof => actionEvidence.get(proof) ?? []),
         isRead: (name) => tools.get(name)?.effect !== "prepare",

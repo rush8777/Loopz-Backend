@@ -7,8 +7,8 @@ import { clipEvidence } from "./evidence.js";
 
 type LinkStep = { page: string; revision: string; control: string; destination: string };
 export type WorkflowStep = { page: string; revision: string; control: string; instruction: string;
-  completion: { type: "manual" } | { type: "visible"; target: string } | { type: "route"; destination: string } };
-export type TaskPlan = { kind: "workflow"; steps: WorkflowStep[]; partial?: boolean } | { kind: "route"; destination: string; steps: LinkStep[] } | { kind: "document"; chunk: string };
+  completion: { type: "manual" | "observe" | "selected" } | { type: "visible"; target: string } | { type: "route"; destination: string } };
+export type TaskPlan = { kind: "workflow"; steps: WorkflowStep[]; partial?: boolean; location?: boolean } | { kind: "route"; destination: string; steps: LinkStep[] } | { kind: "document"; chunk: string };
 export type AdaptiveTask = {
   schemaVersion: 1;
   id: string;
@@ -19,6 +19,7 @@ export type AdaptiveTask = {
   status: "ready" | "guiding" | "paused" | "blocked" | "completed" | "cancelled";
   expiresAt: number;
   expectedPage?: string;
+  extension?: { attempts: number; pending?: string; until?: number };
 };
 export const taskOffer = z.object({
   type: z.literal("start_task"), actionId: z.uuid(), label: z.literal("Guide me through this"), expiresAt: z.number().int().positive(),
@@ -49,7 +50,7 @@ export function taskStatus(task: AdaptiveTask, now = Date.now()) {
 }
 
 export function acceptsNewTask(task: AdaptiveTask | null) {
-  return !task || ["ready", "expired", "completed", "cancelled"].includes(taskStatus(task));
+  return !task || task.plan.kind === "workflow" && task.plan.location === true || ["ready", "expired", "completed", "cancelled"].includes(taskStatus(task));
 }
 
 type Instruction = { text: string; target?: string };

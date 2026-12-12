@@ -167,6 +167,18 @@ describe("scoped Geo tools and evidence", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
+  it.each(["locate_element", "guide_workflow"] as const)("normalizes direct %s into a single adaptive task in one call", async intent => {
+    const fixture = setup("New invoice", async input => {
+      const [target] = geoTranscript(input).currentPage!.controls;
+      return geoTurn([{ kind: "transition", text: "I can guide you." }], [],
+        { kind: "interactive", intent, action: { type: "start_task", target: target.ref } });
+    }, { page: billing, screen: { available: true, consent: false, current: async () => false } });
+    const result = await fixture.answer();
+    expect(result.reasoning).toMatchObject({ providerCalls: 1, toolCalls: 0 });
+    expect(result.taskPlan).toMatchObject({ kind: "workflow", ...(intent === "locate_element" ? { location: true } : { partial: true }),
+      steps: [{ control: invoice.id }] });
+  });
+
   it("keeps initial control context bounded and lets the model honor text-only preferences", async () => {
     const other = Array.from({ length: 24 }, (_, index) => control("Workspace " + index,
       { description: "Workspace settings. ".repeat(26), selectors: [] }));

@@ -21,7 +21,7 @@ type Element = { page: AgentPage; element: InterfaceElement };
 type Plan = { task: TaskPlan; evidence: string; instruction: string; navigation?: NavigationPlan };
 type Proposal = {
   name: string; evidence: string; validate(signal: AbortSignal): Promise<boolean>;
-} & ({ type: "highlight_element"; target: Element } | { type: "start_guide"; skill: Skill } | { type: "start_task"; plan: Plan });
+} & ({ type: "start_guide"; skill: Skill } | { type: "start_task"; plan: Plan; target?: Element });
 
 type ToolResult = Record<string, unknown>;
 type Tool = { definition: AiToolDefinition; permission: "public" | "interface" | "guidance";
@@ -93,7 +93,7 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
     const proof = evidence.add(key + (initial ? "/summary" : "/approved"), { text, ...(discovered && { live: true, current: liveAllowed }) });
     const highlightable = mayOfferHighlight() && currentPage(page) && eligibleHighlight(target) &&
       (!element.destination || !!destination) && observation?.enabled !== false;
-    if (currentPage(page)) actionEvidence.set(proof, { type: "highlight_element", target: reference });
+    if (currentPage(page)) actionEvidence.set(proof, { type: "start_task", target: reference });
     const details = { ref: reference, evidence: proof, label, role: element.role,
       description, parent: element.parentLabel, region: element.region, highlightable, ...(discovered && { source: "temporary_live" }) };
     return { ...details, ...(initial ? {} : { page: pageData(page) }),
@@ -379,14 +379,14 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
   register("cancel_guidance", "Check the current guidance and return the existing visitor-controlled cancellation path.",
     empty, "public", "prepare", async () => ({ ...await progress(), requiresVisitorControl: true }));
 
-  async function resolveAction(action: ActionReference, work: AbortSignal): Promise<Proposal | undefined> {
+  async function resolveAction(action: ActionReference, work: AbortSignal, intent?: "locate_element" | "guide_workflow"): Promise<Proposal | undefined> {
     if (!access.permitted || !access.canStart || access.hasActiveGuidance) return;
     const { target: reference } = action;
     if (action.type === "prepared") {
       const proposal = proposals.get(reference);
       return proposal && await proposal.validate(work) ? proposal : undefined;
     }
-    if (action.type === "highlight_element") {
+    if (action.type === "highlight_element" || action.type === "start_task" && elements.get(reference)) {
       const target = elements.get(reference);
       if (!target) return;
       const validate = async () => mayOfferHighlight() && currentPage(target.page) && eligibleHighlight(target)
@@ -395,7 +395,16 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
         && !(await liveAllowed() && observed(target)?.enabled === false);
       if (!await validate()) return;
       const navigation = target.element.destination ? await graph() : undefined;
-      return { type: action.type, name: target.element.label, evidence: controlData(target, navigation).evidence, target, validate };
+      const location = intent === "locate_element" || action.type === "highlight_element" && intent !== "guide_workflow";
+      if (!location && target.page.discoveredIds?.has(target.element.id)) return;
+      const proof = controlData(target, navigation).evidence;
+      const destination = verifiedDestination(target, navigation);
+      const instruction = location ? `Look for “${target.element.label}”.` : `Use “${target.element.label}” on ${target.page.name}.`;
+      const completion: WorkflowStep["completion"] = location ? { type: "manual" } : destination ? { type: "route", destination: destination.id }
+        : ["button", "menuitem", "tab", "combobox", "link", "option", "checkbox", "radio", "switch"].includes(target.element.role) ? { type: "observe" } : { type: "manual" };
+      const plan: Plan = { evidence: proof, instruction, task: { kind: "workflow", ...(location ? { location: true } : { partial: true }),
+        steps: [{ page: target.page.id, revision: target.page.revision, control: target.element.id, instruction, completion }] } };
+      return { type: "start_task", name: target.element.label, evidence: proof, plan, target, validate };
     }
     if (action.type === "start_guide") {
       const skill = skills.get(reference);
@@ -422,7 +431,7 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
       case "prepared": return !!proposals.get(action.target);
       case "highlight_element": return !!elements.get(action.target);
       case "start_guide": return !!skills.get(action.target);
-      case "start_task": return !!plans.get(action.target);
+      case "start_task": return !!plans.get(action.target) || !!elements.get(action.target);
     }
   }
 
@@ -533,9 +542,9 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
     evidence, initialPage, initialContext, resolveAction, hasActionReference, execute,
     isProgressEvidence: (approved: Set<string>) => !!progressEvidence && approved.has(progressEvidence),
     supportsAction: (proposal: Proposal, approved: Set<string>) => approved.has(proposal.evidence) ||
-      proposal.type === "highlight_element" && [...approved].some(proof => {
+      proposal.type === "start_task" && proposal.target && [...approved].some(proof => {
         const reference = actionEvidence.get(proof);
-        return reference?.type === "highlight_element" && elements.get(reference.target) === proposal.target;
+        return reference?.type === "start_task" && elements.get(reference.target) === proposal.target;
       }),
     referencedActions: (approved: Set<string>) => [...approved].flatMap(proof => actionEvidence.get(proof) ?? []),
     isRead: (name: string) => tools.get(name)?.effect !== "prepare",
