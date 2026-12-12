@@ -69,7 +69,7 @@ export const interfaceElement = z.object({
 export const interfaceElementKey = ({ role, label, selectors }) => [role, label.toLowerCase(), ...selectors].join("\n");
 export const interfaceDefinition = z.object({
     schemaVersion: z.literal(1), description: approvedText(360, 0), mode: z.enum(["curated", "live"]),
-    liveEnabled: z.boolean(), audience: z.enum(["all", "verified"]),
+    liveEnabled: z.boolean(), discoverEnabled: z.boolean().optional(), audience: z.enum(["all", "verified"]),
     staleDays: z.number().int().min(1).max(365), skillIds: z.array(recordId).max(25),
     elements: z.array(interfaceElement).max(MAX_ELEMENTS),
 }).strict().superRefine((definition, ctx) => {
@@ -88,9 +88,15 @@ export const scanElements = z.object({
     elements: z.array(interfaceElement.omit({ id: true, readable: true, lastObservedAt: true, semantic: true, descriptionEdited: true })).max(MAX_ELEMENTS),
 }).strict();
 export const approvedStructure = z.enum(["navigation", "dialog", "menu", "form", "table"]);
+// Discovery is limited to explicitly marked static controls and a unique safe locator.
+export const discoveredControl = z.object({
+    label: approvedText(64), role: z.enum(["button", "link", "tab", "menuitem", "combobox", "textbox", "checkbox", "radio", "switch", "option"]),
+    selector: staticLocator.refine(selector => selector.startsWith('[data-movcues-target="')),
+}).strict();
 export const observationInput = z.object({
     schemaVersion: z.literal(1), ticket: z.uuid(), revision: z.uuid(), page: interfaceRoute,
     capturedAt: z.number().int().positive(),
+    discovered: z.array(discoveredControl).max(12).optional(),
     complete: z.literal(false).optional(),
     structure: z.array(approvedStructure).max(5).optional(),
     elements: z.array(z.object({

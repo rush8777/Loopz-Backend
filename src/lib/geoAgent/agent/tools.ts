@@ -77,9 +77,10 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
     const key = pageRef(page) + "/" + element.id;
     const destination = verifiedDestination(target, navigation);
     const label = element.label;
+    const discovered = page.discoveredIds?.has(element.id) === true;
     const approvedDescription = element.semantic?.evidence.kind === "destination" && !destination ? "" : evidenceDescription(element);
     const description = initial ? excerpt(approvedDescription, 160) : approvedDescription;
-    const text = [`${label} is an approved ${element.role} on ${page.name}.`,
+    const text = [discovered ? `${label} is a temporarily observed ${element.role} on ${page.name}.` : `${label} is an approved ${element.role} on ${page.name}.`,
       element.parentLabel && `It is under ${element.parentLabel}.`, element.region && `Its approved position is ${element.region}.`,
       destination && `${label} opens ${destination.name}.`, description].filter(Boolean).join(" ");
     const observation = live ? observed(target) : undefined;
@@ -89,12 +90,12 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
       observation.expanded !== undefined && `${label} is ${observation.expanded ? "open" : "closed"}.`,
       observation.required === true && `${label} is required.`].filter(Boolean).join(" ");
     const reference = elements.add(key, target);
-    const proof = evidence.add(key + (initial ? "/summary" : "/approved"), { text });
+    const proof = evidence.add(key + (initial ? "/summary" : "/approved"), { text, ...(discovered && { live: true, current: liveAllowed }) });
     const highlightable = mayOfferHighlight() && currentPage(page) && eligibleHighlight(target) &&
       (!element.destination || !!destination) && observation?.enabled !== false;
     if (currentPage(page)) actionEvidence.set(proof, { type: "highlight_element", target: reference });
     const details = { ref: reference, evidence: proof, label, role: element.role,
-      description, parent: element.parentLabel, region: element.region, highlightable };
+      description, parent: element.parentLabel, region: element.region, highlightable, ...(discovered && { source: "temporary_live" }) };
     return { ...details, ...(initial ? {} : { page: pageData(page) }),
       destination: destination ? { verified: true, ...pageData(destination) } : element.role === "link" ? { verified: false } : undefined,
       ...(observation && liveText && { live: { observed: true, position: observation.position, enabled: observation.enabled,
@@ -327,7 +328,7 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
     "interface", "prepare", async input => {
       if (!access.canStart || !page) return errors("workflow_unavailable");
       const selected = input.steps.map(step => elements.get(step.element));
-      if (selected.some(target => !target || !eligibleHighlight(target)) || !currentPage(selected[0]!.page)) return errors("invalid_reference");
+      if (selected.some(target => !target || target.page.discoveredIds?.has(target.element.id) || !eligibleHighlight(target)) || !currentPage(selected[0]!.page)) return errors("invalid_reference");
       const navigation = selected.some(target => target?.element.destination) ? await graph() : undefined;
       const steps: WorkflowStep[] = [];
       for (let i = 0; i < selected.length; i++) {
@@ -390,6 +391,7 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
       if (!target) return;
       const validate = async () => mayOfferHighlight() && currentPage(target.page) && eligibleHighlight(target)
         && (!target.element.destination || !!verifiedDestination(target, await graph()))
+        && (!target.page.discoveredIds?.has(target.element.id) || await liveAllowed())
         && !(await liveAllowed() && observed(target)?.enabled === false);
       if (!await validate()) return;
       const navigation = target.element.destination ? await graph() : undefined;
@@ -451,7 +453,7 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
       .map(element => ({ pageId: page.id, element, lexical: elementRank(terms, element) }));
     const semantic = candidates.some(({ element }) => strongInterfaceMatch(terms, element)) ? undefined
       : await searchSemantics(options.question, candidates, signal);
-    candidates.sort((a, b) => (b.lexical + (semantic?.get(b.element) ?? 0)) - (a.lexical + (semantic?.get(a.element) ?? 0)));
+    candidates.sort((a, b) => (b.lexical + (semantic?.get(b.element) ?? 0) - Number(page.discoveredIds?.has(b.element.id) ?? false)) - (a.lexical + (semantic?.get(a.element) ?? 0) - Number(page.discoveredIds?.has(a.element.id) ?? false)));
     const selected = candidates.slice(0, 8);
     const navigation = selected.some(({ element, lexical }) => element.destination && lexical > 0) ? await graph() : undefined;
     const live = await liveAllowed();

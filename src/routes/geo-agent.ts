@@ -1,7 +1,7 @@
 import { acceptsNewTask, activeDocumentSteps, graphPlan, taskEvent, taskOffer, taskStatus, type AdaptiveTask } from "../lib/geoAgent/task.js";
 import { buildNavigationGraph, eligibleNavigationPages, navigationSummary, shortestPaths } from "../lib/interfaceKnowledge/navigation.js";
 import { canHighlight, highlightAction, highlightId } from "../lib/geoAgent/highlight.js";
-import { consumeScreen, readPolicy, SCREEN_CONSENT_MS, SCREEN_TICKET_MS } from "../lib/interfaceKnowledge/screen.js";
+import { consumeScreen, currentDiscovered, readPolicy, SCREEN_CONSENT_MS, SCREEN_TICKET_MS } from "../lib/interfaceKnowledge/screen.js";
 import { currentInterfacePage } from "../lib/interfaceKnowledge/registry.js";
 import { acceptGuidance, guidanceAction, guidanceClaim, guidanceEvent, liveGuidanceStates, recommendationDurationMs } from "../lib/geoAgent/guidanceContract.js";
 import { createGuidance, entryDecision, guidanceDelivery, guidanceStatus, guideForRuntime, latestGuidance, resolveGuidanceGuide, sessionLive, sessionScope } from "../lib/geoAgent/guidance.js";
@@ -386,7 +386,7 @@ export function registerGeoAgentRoutes(
           const action = highlightAction.safeParse((turn?.answer as GeoAgentAnswer | null)?.actions?.[0]);
           if (!turn || !action.success || action.data.expiresAt <= Date.now()) throw new GeoError(410, "highlight_expired");
           expiresAt = action.data.expiresAt;
-          target = page.active.elements.find(element => canHighlight(element) && input.actionId === highlightId({
+          target = [...page.active.elements, ...currentDiscovered(access, page)].find(element => canHighlight(element) && input.actionId === highlightId({
             turn: turn.id, owner: runtime.claims.sub, widgetVersion: runtime.agent.version.id, page: page.id,
             revision: page.revision, element: element.id, expiresAt,
           }));
@@ -401,7 +401,8 @@ export function registerGeoAgentRoutes(
           instruction = `Select “${target.label}” to open ${destination.name}.`;
         }
         const { label, role, container, selectors, parentLabel, destination } = target;
-        return { page: page.route, revision: page.revision, target: { label, role, container, selectors, parentLabel, destination }, instruction, canFollowClick, observeAfterClick,
+        return { page: page.route, revision: page.revision, target: { label, role, container, selectors, parentLabel, destination,
+            ...(!page.active.elements.some(element => element.id === target!.id) && { discovered: true }) }, instruction, canFollowClick, observeAfterClick,
           expiresAt: Math.min(expiresAt, access.expiresAt, Date.now() + 20_000) };
       });
     });
@@ -676,7 +677,10 @@ export function registerGeoAgentRoutes(
           } : undefined;
           const interfacePage = revoked ? null : await approvedPage(db, runtime, browserUrl);
           const consent = hasScreenAccess(screenAccess, interfacePage);
-          const current = interfacePage ? { ...interfacePage, definition: interfacePage.active } : undefined;
+          const temporary = consent && observed?.revision === interfacePage?.revision ? observed?.data.discovered ?? [] : [];
+          const current = interfacePage ? { ...interfacePage,
+            definition: { ...interfacePage.active, elements: [...interfacePage.active.elements, ...temporary] },
+            discoveredIds: new Set(temporary.map(element => element.id)) } : undefined;
           const taskActive = !!adaptiveTask && !acceptsNewTask(adaptiveTask);
           const result = await answerFromKnowledge({
             db, scope: { orgId: agent.site.orgId, siteId: agent.site.id }, config: revoked ? { ...agent.definition.geoAgent, sourceIds: [] } : agent.definition.geoAgent, provider, embedder,
@@ -765,9 +769,10 @@ export function registerGeoAgentRoutes(
             }
             if (!answer.actions.length && !workflow && !revoked && !taskActive && interfacePage && interfacePage.active.liveEnabled && result.highlight) {
               const freshPage = await approvedPage(tx, runtime, browserUrl);
-              const target = freshPage?.id === interfacePage.id && freshPage.revision === interfacePage.revision && freshPage.active.liveEnabled
-                && freshPage.active.elements.find(element => element.id === result.highlight && canHighlight(element));
               const conversation = await loadConversation(tx, runtime, turn.conversationId);
+              const target = freshPage?.id === interfacePage.id && freshPage.revision === interfacePage.revision && freshPage.active.liveEnabled
+                && [...freshPage.active.elements, ...currentDiscovered(conversation.screenAccess, freshPage)]
+                  .find(element => element.id === result.highlight && canHighlight(element));
               const freshAgent = await loadPublishedAgent(tx, agent.site.publicId, agent.experience.id, browserUrl, request.headers.origin);
               if (target && !conversation.guidanceRevokedAt && acceptsNewTask(conversation.adaptiveTask) && freshAgent?.version.id === agent.version.id
                 && await visitorIsEligible(tx, freshAgent, runtime.claims.identity) && !(await activeVisitorGuide(tx, runtime)).length) {

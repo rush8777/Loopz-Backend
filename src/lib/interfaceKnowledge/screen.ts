@@ -1,8 +1,8 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import type { DbExecutor } from "../../db/client.js";
 import { geoAgentConversations as conversations } from "../../db/schema.js";
-import { devInterfaceRoute, MAX_SCREEN_BYTES, observationInput, type InterfaceDefinition } from "./contracts.js";
+import { devInterfaceRoute, MAX_SCREEN_BYTES, observationInput, type InterfaceDefinition, type InterfaceElement } from "./contracts.js";
 import { isInterfaceDevUrl } from "./pageUrl.js";
 
 type Conversation = typeof conversations.$inferSelect;
@@ -41,16 +41,38 @@ export async function consumeScreen(
     elements.push({ ...element, id: approved.id });
   }
   if (data.structure?.length && page.active.mode !== "live") return undefined;
+  const enabled = page.active.mode === "live" && page.active.discoverEnabled;
+  if (data.discovered?.length && !enabled) return undefined;
+  const locators = new Set<string>();
+  const discovered: InterfaceElement[] = [];
+  for (const control of data.discovered ?? []) {
+    if (locators.has(control.selector) || page.active.elements.some(element => element.selectors.includes(control.selector))) return undefined;
+    locators.add(control.selector);
+    const element: InterfaceElement = { id: randomUUID(), label: control.label, role: control.role,
+      category: "Controls", description: "", readable: true, selectors: [control.selector] };
+    discovered.push(element);
+    elements.push({ id: element.id });
+  }
   const [updated] = await db.update(conversations).set({ screenAccess: {
     consent: access.consent, pageId: access.pageId, revision: access.revision, expiresAt: access.expiresAt,
     ...(access.scope && { scope: access.scope }),
+    ...(discovered.length && { discovery: { pageId: page.id, revision: page.revision, expiresAt: now + 60_000, elements: discovered } }),
   } }).where(and(eq(conversations.id, conversation.id), sql`json_extract(${conversations.screenAccess}, '$.ticket') = ${access.ticket}`))
     .returning({ id: conversations.id });
-  return updated ? { elements, structure: data.structure ?? [] } : undefined;
+  return updated ? { elements, structure: data.structure ?? [], discovered } : undefined;
 }
 
 export function readPolicy(page: { route: string; revision: string; active: InterfaceDefinition }, ticket: string) {
   return { page: page.route, revision: page.revision, mode: page.active.mode,
+    ...(page.active.mode === "live" && page.active.discoverEnabled && { discovery: true }),
     elements: page.active.elements.filter(element => element.readable)
       .map(({ id, role, label, selectors, container }) => ({ id: reference(ticket, id), role, label, selectors, container })) };
+}
+
+
+export function currentDiscovered(access: Conversation["screenAccess"], page: { id: string; revision: string; active: InterfaceDefinition }) {
+  const snapshot = access?.discovery;
+  return page.active.liveEnabled && page.active.mode === "live" && page.active.discoverEnabled && snapshot?.pageId === page.id &&
+    snapshot.revision === page.revision && snapshot.expiresAt > Date.now() && access!.expiresAt > Date.now()
+    ? snapshot.elements : [];
 }

@@ -47,6 +47,7 @@ export function restrictActive(active, draft) {
         return element;
     });
     return { ...active, elements, liveEnabled: active.liveEnabled && draft.liveEnabled,
+        ...(active.discoverEnabled && (!draft.discoverEnabled || draft.mode !== "live") && { discoverEnabled: false }),
         audience: draft.audience === "verified" ? "verified" : active.audience };
 }
 export function rescan(page, input, now) {

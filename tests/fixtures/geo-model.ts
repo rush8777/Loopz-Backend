@@ -53,6 +53,11 @@ export const scriptedGeoTurn: NonNullable<AiProvider["agentTurn"]> = async input
         : [progress], [], { kind: "continuation" });
     }
   }
+  if (question === "Show me Export report") {
+    const target = currentPage?.controls.find(item => item.label === "Export report");
+    if (target?.highlightable) return geoTurn([{ kind: "transition", text: "I can show you the control." }], [], interactive("highlight_element", target.ref));
+    return geoTurn([limitation("I couldn’t verify that control.")]);
+  }
   if (question === "Guide me through the project filter and Archived option") {
     const planned = get("plan_workflow");
     if (planned?.verifiedPlan) return geoTurn([{ kind: "transition", text: "I can guide you through these controls." }], [], interactive("start_task", planned.verifiedPlan));

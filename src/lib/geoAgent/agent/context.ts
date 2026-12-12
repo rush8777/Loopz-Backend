@@ -7,7 +7,7 @@ import type { KnowledgeScope } from "../../knowledge/retrieval.js";
 import type { GeoAgentConfig } from "../config.js";
 import type { WalkthroughContext } from "../evidence.js";
 
-export type AgentPage = { id: string; name: string; route: string; revision: string; definition: InterfaceDefinition };
+export type AgentPage = { id: string; name: string; route: string; revision: string; definition: InterfaceDefinition; discoveredIds?: ReadonlySet<string> };
 export type AgentOptions = {
   db: Db;
   scope: KnowledgeScope;

@@ -48,6 +48,7 @@ export function restrictActive(active: InterfaceDefinition | null, draft: Interf
     return element;
   });
   return { ...active, elements, liveEnabled: active.liveEnabled && draft.liveEnabled,
+    ...(active.discoverEnabled && (!draft.discoverEnabled || draft.mode !== "live") && { discoverEnabled: false }),
     audience: draft.audience === "verified" ? "verified" as const : active.audience };
 }
 
