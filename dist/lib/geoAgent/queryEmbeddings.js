@@ -11,6 +11,8 @@ export function requestEmbeddings(embedder, requestSignal) {
             const key = JSON.stringify(texts);
             let pending = requests.get(key);
             if (!pending) {
+                if (usage.failed)
+                    throw new Error("Embedding provider unavailable for this request");
                 usage.calls++;
                 pending = Promise.resolve().then(() => embedder.embed(texts, signal)).then(result => {
                     signal.throwIfAborted();

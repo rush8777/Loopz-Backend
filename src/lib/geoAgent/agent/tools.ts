@@ -91,12 +91,11 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
     const reference = elements.add(key, target);
     const proof = evidence.add(key + (initial ? "/summary" : "/approved"), { text });
     const highlightable = mayOfferHighlight() && currentPage(page) && eligibleHighlight(target) &&
-      (!element.destination || !!destination || initial) && observation?.enabled !== false;
+      (!element.destination || !!destination) && observation?.enabled !== false;
     if (currentPage(page)) actionEvidence.set(proof, { type: "highlight_element", target: reference });
     const details = { ref: reference, evidence: proof, label, role: element.role,
       description, parent: element.parentLabel, region: element.region, highlightable };
-    if (initial) return { ...details, destinationNeedsVerification: !!element.destination || undefined };
-    return { ...details, page: pageData(page),
+    return { ...details, ...(initial ? {} : { page: pageData(page) }),
       destination: destination ? { verified: true, ...pageData(destination) } : element.role === "link" ? { verified: false } : undefined,
       ...(observation && liveText && { live: { observed: true, position: observation.position, enabled: observation.enabled,
         expanded: observation.expanded, required: observation.required,
@@ -324,7 +323,7 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
     });
 
   let progressEvidence: string | undefined;
-  const progress = async () => {
+  const readProgress = async () => {
     const walkthrough = options.productContext;
     const task = walkthrough ? { status: walkthrough.state, objective: walkthrough.workflow, step: walkthrough.step,
       total: walkthrough.total, instruction: walkthrough.instruction, completed: walkthrough.step - 1, remaining: walkthrough.total - walkthrough.step + 1 } : await options.task?.();
@@ -335,6 +334,8 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
     progressEvidence = evidence.add("progress", { text, live: true, current: options.currentProgress });
     return { active: true, status, objective, instruction, step, total, completed, remaining, evidence: progressEvidence };
   };
+  let progressPromise: ReturnType<typeof readProgress> | undefined;
+  const progress = () => progressPromise ??= readProgress();
   register("get_task_progress", "Read the active walkthrough or task and its verified next instruction.", empty, "public", "read", progress);
   register("continue_task", "Read the verified continuation and explain how to confirm it using the existing guidance controls. This does not advance a step.",
     empty, "public", "prepare", async () => ({ ...await progress(), requiresVisitorControl: true }));
@@ -415,9 +416,36 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
     const semantic = candidates.some(({ element }) => strongInterfaceMatch(terms, element)) ? undefined
       : await searchSemantics(options.question, candidates, signal);
     candidates.sort((a, b) => (b.lexical + (semantic?.get(b.element) ?? 0)) - (a.lexical + (semantic?.get(a.element) ?? 0)));
-    const controls = candidates.slice(0, 8).map(({ element }) => controlData({ page, element }, undefined, false, true));
+    const selected = candidates.slice(0, 8);
+    const navigation = selected.some(({ element, lexical }) => element.destination && lexical > 0) ? await graph() : undefined;
+    const live = await liveAllowed();
+    const controls = selected.map(({ element }) => controlData({ page, element }, navigation, live, true));
     while (Buffer.byteLength(JSON.stringify(controls)) > 2_800) controls.pop();
-    return { name: page.name, route: page.route, controls, moreControls: candidates.length > controls.length };
+    const heading = page.definition.elements.filter(item => item.readable && item.role === "heading")
+      .sort((a, b) => elementRank(terms, b) - elementRank(terms, a)).slice(0, 4).map(item => item.label);
+    const description = excerpt(page.definition.description, 240);
+    return { ...pageData(page), description, headings: heading,
+      evidence: evidence.add(pageRef(page) + "/content", { text: [page.name, description, ...heading].join(". ") }),
+      controls, moreControls: candidates.length > controls.length };
+  }
+
+  async function initialContext() {
+    const currentPage = await initialPage();
+    const confident = page?.definition.elements.some(element => element.readable && strongInterfaceMatch(interfaceTerms(options.question), element));
+    const progressResult = access.hasActiveGuidance || options.productContext ? await progress() : undefined;
+    // Use the same registered searches and cache as progressive tool expansion.
+    // An obvious interface match can proceed without speculative document retrieval.
+    const query = options.question.trim().slice(0, 180);
+    const lookup = async (name: string, count: number) => {
+      if (!query) return;
+      const result = await execute({ id: "initial-" + name, name, arguments: { query, limit: count } }, false);
+      return "items" in result ? result.items : undefined;
+    };
+    const [knowledge, skills] = !confident && access.permitted ? await Promise.all([
+      config.sourceIds.length ? lookup("search_knowledge", 2) : undefined,
+      config.guidance?.enabled && config.skillIds?.length ? lookup("search_skills", 2) : undefined,
+    ]) : [];
+    return { currentPage, relevantKnowledge: knowledge, relevantSkills: skills, progress: progressResult };
   }
 
   function bounded(result: ToolResult, size: number, start: number) {
@@ -434,7 +462,7 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
     return errors("result_too_large");
   }
 
-  async function execute(call: AiToolCall) {
+  async function execute(call: AiToolCall, record = true) {
     const started = performance.now();
     const tool = tools.get(call.name);
     if (!tool) {
@@ -457,14 +485,14 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
       return resultSchema.safeParse(checked).success ? checked : errors("invalid_tool_output");
     }).catch(() => errors(work.aborted ? "tool_timeout" : "tool_failed")));
     const result = await cache.get(key)!;
-    trace.push({ name: call.name, arguments: keys.filter(key => ["query", "limit", "offset", "kind", "role", "page", "element", "destination", "route", "document", "plan", "guide"].includes(key)),
+    if (record) trace.push({ name: call.name, arguments: keys.filter(key => ["query", "limit", "offset", "kind", "role", "page", "element", "destination", "route", "document", "plan", "guide"].includes(key)),
       durationMs: Math.round(performance.now() - started), cached, resultCount: Array.isArray(result.items) ? result.items.length : undefined,
       error: typeof result.error === "string" ? result.error : undefined });
     return result;
   }
 
-  return { definitions: [...tools.values()].filter(tool => allowed(tool.permission)).map(tool => tool.definition),
-    evidence, initialPage, resolveAction, hasActionReference, execute,
+  return { definitions: [...tools.values()].filter(tool => allowed(tool.permission) && !["highlight_element", "start_guide", "start_task", "continue_task", "cancel_guidance"].includes(tool.definition.name)).map(tool => tool.definition),
+    evidence, initialPage, initialContext, resolveAction, hasActionReference, execute,
     isProgressEvidence: (approved: Set<string>) => !!progressEvidence && approved.has(progressEvidence),
     supportsAction: (proposal: Proposal, approved: Set<string>) => approved.has(proposal.evidence) ||
       proposal.type === "highlight_element" && [...approved].some(proof => {

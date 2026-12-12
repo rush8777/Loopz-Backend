@@ -210,6 +210,21 @@ describe("scoped Geo tools and evidence", () => {
       flags: expect.arrayContaining(["unsupported_claim", "invalid_action_proposal"]) });
   });
 
+  it("uses ranked headings, verified destination and active progress in one initial call", async () => {
+    const current = { ...home, definition: { ...home.definition, description: "Workspace overview.",
+      elements: [...home.definition.elements, control("Workspace navigation", { role: "heading", category: "Content" })] } };
+    const fixture = setup("Continue to Settings", async input => {
+      const context = JSON.parse(input.messages[0].text!);
+      expect(context.currentPage).toMatchObject({ description: "Workspace overview.", headings: ["Workspace navigation"],
+        controls: [expect.objectContaining({ destination: expect.objectContaining({ verified: true, name: "Settings" }) })] });
+      expect(input.tools.map(tool => tool.name)).not.toContain("highlight_element");
+      return geoTurn([fact(context.progress.instruction, context.progress.evidence, "live")], [], { kind: "continuation" });
+    }, { page: current, navigation: async () => buildNavigationGraph([current, settings, billing]),
+      access: { permitted: true, canStart: false, hasActiveGuidance: true },
+      task: async () => ({ status: "guiding", step: 1, total: 2, instruction: "Open Workspace settings." }) });
+    expect((await fixture.answer()).reasoning).toMatchObject({ providerCalls: 1, toolCalls: 0, inputTokens: 60, outputTokens: 20 });
+  });
+
   it("continues the verified active task without creating or advancing an action", async () => {
     const fixture = setup("Can we keep going?", async input => {
       const progress = geoTranscript(input).get("get_task_progress");

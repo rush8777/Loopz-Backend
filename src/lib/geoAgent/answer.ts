@@ -108,7 +108,7 @@ export async function answerFromKnowledge(options: AgentOptions) {
     const initial = JSON.stringify({
       site: access.siteName?.slice(0, 100) ?? config.appearance.name,
       preferences: access.permitted ? config.instructions.slice(0, 1000) : "",
-      currentPage: await tools.initialPage(),
+      ...await tools.initialContext(),
       capabilities: { offerHighlight: access.permitted && access.canStart && !!options.screen?.available,
         verifiedNavigation: access.permitted && access.canStart && !!options.navigation,
         publishedGuides: access.permitted && access.canStart && !!config.guidance?.enabled && !!config.skillIds?.length },
