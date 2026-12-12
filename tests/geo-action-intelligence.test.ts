@@ -225,6 +225,25 @@ describe("scoped Geo tools and evidence", () => {
     expect((await fixture.answer()).reasoning).toMatchObject({ providerCalls: 1, toolCalls: 0, inputTokens: 60, outputTokens: 20 });
   });
 
+  it("allows a verified partial workflow and rejects an unsupported reveal", async () => {
+    const unrelated = control("Export account", { selectors: ['[data-testid="export-account"]'] });
+    const current = { ...billing, definition: { ...billing.definition, elements: [invoice, unrelated] } };
+    const fixture = setup("Guide me to New invoice", async () => geoTurn(), { page: current, screen: {
+      available: true, consent: false, current: async () => false,
+    } });
+    const tools = agentTools(fixture.options, fixture.options.signal);
+    const initial = await tools.initialPage();
+    const controls = initial!.controls;
+    const first = controls.find(item => item.label === invoice.label)!;
+    const second = controls.find(item => item.label === unrelated.label)!;
+    const rejected = await tools.execute(geoTool("plan_workflow", { steps: [{ element: first.ref, reveal: second.ref }, { element: second.ref }] }));
+    expect(rejected).toEqual({ error: "unverified_transition" });
+    const planned = await tools.execute(geoTool("plan_workflow", { steps: [{ element: first.ref }], partial: true }));
+    expect(planned).toHaveProperty("verifiedPlan");
+    const proposal = await tools.resolveAction({ type: "start_task", target: (planned as { verifiedPlan: string }).verifiedPlan }, fixture.options.signal);
+    expect(proposal).toMatchObject({ plan: { task: { kind: "workflow", partial: true, steps: [{ control: invoice.id, completion: { type: "manual" } }] } } });
+  });
+
   it("continues the verified active task without creating or advancing an action", async () => {
     const fixture = setup("Can we keep going?", async input => {
       const progress = geoTranscript(input).get("get_task_progress");

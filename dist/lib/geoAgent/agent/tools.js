@@ -294,7 +294,7 @@ export function agentTools(options, signal) {
         actionEvidence.set(plan.evidence, { type: "start_task", target: reference });
         return { ref: reference, evidence: plan.evidence, instruction: plan.instruction };
     });
-    register("plan_workflow", "Build a bounded workflow from approved control references in order. Set reveal only when the next control is an approved dependent control or is explicitly named in the current control description. Unknown outcomes require manual confirmation.", z.object({ steps: z.array(z.object({ element: ref, reveal: ref.optional() }).strict()).min(2).max(6) }).strict(), "interface", "prepare", async (input) => {
+    register("plan_workflow", "Build a bounded workflow from approved control references in order. Set reveal only when the next control is an approved dependent control or is explicitly named in the current control description. Unknown outcomes require manual confirmation. Mark partial when only the next part of the objective is known.", z.object({ steps: z.array(z.object({ element: ref, reveal: ref.optional() }).strict()).min(1).max(6), partial: z.boolean().optional() }).strict(), "interface", "prepare", async (input) => {
         if (!access.canStart || !page)
             return errors("workflow_unavailable");
         const selected = input.steps.map(step => elements.get(step.element));
@@ -326,9 +326,9 @@ export function agentTools(options, signal) {
             steps.push({ page: target.page.id, revision: target.page.revision, control: target.element.id,
                 instruction: `Use “${target.element.label}” on ${target.page.name}.`, completion });
         }
-        const key = JSON.stringify(input.steps);
+        const key = JSON.stringify(input);
         const proof = evidence.add(key, { text: steps.map(step => step.instruction).join(" ") });
-        const reference = plans.add(key, { task: { kind: "workflow", steps }, evidence: proof, instruction: steps[0].instruction });
+        const reference = plans.add(key, { task: { kind: "workflow", steps, ...(input.partial && { partial: true }) }, evidence: proof, instruction: steps[0].instruction });
         actionEvidence.set(proof, { type: "start_task", target: reference });
         return { verifiedPlan: reference, evidence: proof, instructions: steps.map(step => step.instruction) };
     });

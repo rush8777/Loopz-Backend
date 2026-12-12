@@ -8,7 +8,7 @@ import { clipEvidence } from "./evidence.js";
 type LinkStep = { page: string; revision: string; control: string; destination: string };
 export type WorkflowStep = { page: string; revision: string; control: string; instruction: string;
   completion: { type: "manual" } | { type: "visible"; target: string } | { type: "route"; destination: string } };
-export type TaskPlan = { kind: "workflow"; steps: WorkflowStep[] } | { kind: "route"; destination: string; steps: LinkStep[] } | { kind: "document"; chunk: string };
+export type TaskPlan = { kind: "workflow"; steps: WorkflowStep[]; partial?: boolean } | { kind: "route"; destination: string; steps: LinkStep[] } | { kind: "document"; chunk: string };
 export type AdaptiveTask = {
   schemaVersion: 1;
   id: string;

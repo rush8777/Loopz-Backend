@@ -316,6 +316,19 @@ export function registerGeoAgentRoutes(
                 reason = "Route updated for your current page.";
               }
             }
+            if (!next.valid && page && plan.kind === "workflow" && plan.steps[task.step]?.page !== page.id) {
+              const pending = plan.steps[task.step];
+              const graph = pending && buildNavigationGraph(await taskPages(tx, runtime, page.route));
+              const detour = graph && shortestPaths(graph, page.id).get(pending.page);
+              if (detour?.length && detour.at(-1)?.to.revision === pending.revision && plan.steps.length + detour.length <= 10) {
+                const inserted = detour.map(edge => ({ page: edge.from.id, revision: edge.from.revision,
+                  control: edge.control.id, instruction: `Select “${edge.control.label}” to open ${edge.to.name}.`,
+                  completion: { type: "route" as const, destination: edge.to.id } }));
+                plan.steps.splice(task.step, 0, ...inserted);
+                next = await taskInstruction(tx, runtime, task, page);
+                reason = "Route updated for your current page.";
+              }
+            }
             if (!stale) task.expectedPage = next.expected;
             if (!next.valid) {
               task.status = "blocked";
@@ -323,7 +336,7 @@ export function registerGeoAgentRoutes(
                 : "This page has no verified next step toward your goal.";
             } else if (next.done) {
               task.status = "completed";
-              instruction = plan.kind === "workflow" ? "The planned guidance steps have ended." : "You confirmed the documented steps.";
+              instruction = plan.kind === "workflow" ? (plan.partial ? "That part of the guidance has ended. Ask Geo for the next step." : "The planned guidance steps have ended.") : "You confirmed the documented steps.";
             } else {
               task.status = "guiding";
               instruction = next.instruction;
