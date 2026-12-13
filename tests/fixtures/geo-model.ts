@@ -90,7 +90,7 @@ export const scriptedGeoTurn: NonNullable<AiProvider["agentTurn"]> = async input
       if (question.startsWith("Guide me through") && email && review && ready) return calls("plan_workflow", { steps: [
         { element: selector.ref, reveal: option.ref }, { element: option.ref, reveal: email.ref }, { element: email.ref, reveal: review.ref }, { element: review.ref, reveal: ready.ref },
       ] });
-      return calls("plan_workflow", { steps: [{ element: selector.ref, reveal: option.ref }, { element: option.ref, selected: true }] });
+      return calls("plan_workflow", { steps: [{ element: selector.ref }, { element: option.ref, selected: true }] });
     }
     return geoTurn([limitation("I couldn’t verify the next step.")]);
   }

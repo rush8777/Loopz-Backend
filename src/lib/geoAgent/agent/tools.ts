@@ -337,7 +337,13 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
         const target = selected[i]!;
         const next = selected[i + 1];
         const destination = verifiedDestination(target, navigation);
-        const reveal = input.steps[i].reveal;
+        // Infer only the same approved dependency that an explicit reveal would validate.
+        // Do not require a redundant model argument for a verified adjacent transition.
+        const inferred = !input.steps[i].selected && next && next.page.id === target.page.id &&
+          next.page.revision === target.page.revision && next.element.id !== target.element.id &&
+          ["button", "menuitem", "tab", "combobox", "link", "option"].includes(target.element.role) &&
+          (next.element.parentLabel === target.element.label || evidenceDescription(target.element).toLowerCase().includes(next.element.label.toLowerCase()));
+        const reveal = input.steps[i].reveal ?? (inferred ? input.steps[i + 1].element : undefined);
         let completion: WorkflowStep["completion"] = { type: "manual" };
         if (target.element.destination) {
           if (!destination || next && next.page.id !== destination.id) return errors("unverified_transition");

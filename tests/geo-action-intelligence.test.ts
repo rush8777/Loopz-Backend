@@ -281,6 +281,22 @@ describe("scoped Geo tools and evidence", () => {
     expect(proposal).toMatchObject({ plan: { task: { kind: "workflow", partial: true, steps: [{ control: invoice.id, completion: { type: "observe" } }] } } });
   });
 
+  it("infers an approved adjacent reveal without an explicit model reveal argument", async () => {
+    const filter = control("Data sources", { description: "Opens Connect source." });
+    const option = control("Connect source", { selectors: ['[data-testid="connect-source"]'] });
+    const current = { ...billing, definition: { ...billing.definition, elements: [filter, option] } };
+    const fixture = setup("Connect a data source", async () => geoTurn(), { page: current, screen: {
+      available: true, consent: false, current: async () => false,
+    } });
+    const tools = agentTools(fixture.options, fixture.options.signal);
+    const { controls } = (await tools.initialPage())!;
+    const first = controls.find(item => item.label === filter.label)!;
+    const second = controls.find(item => item.label === option.label)!;
+    const planned = await tools.execute(geoTool("plan_workflow", { steps: [{ element: first.ref }, { element: second.ref }] }));
+    const proposal = await tools.resolveAction({ type: "start_task", target: (planned as { verifiedPlan: string }).verifiedPlan }, fixture.options.signal);
+    expect(proposal).toMatchObject({ plan: { task: { kind: "workflow", steps: [{ completion: { type: "visible", target: option.id } }, { completion: { type: "manual" } }] } } });
+  });
+
   it("continues the verified active task without creating or advancing an action", async () => {
     const fixture = setup("Can we keep going?", async input => {
       const progress = geoTranscript(input).get("get_task_progress");
