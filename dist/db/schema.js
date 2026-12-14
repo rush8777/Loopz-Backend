@@ -1219,6 +1219,7 @@ export const knowledgeChunks = sqliteTable("knowledge_chunks", {
     heading: text("heading"),
     content: text("content").notNull(),
     embedding: text("embedding", { mode: "json" }).$type(),
+    actionSemantics: text("action_semantics", { mode: "json" }).$type(),
 }, table => [uniqueIndex("knowledge_chunks_document_position_idx").on(table.documentId, table.position)]);
 export const knowledgeSyncJobs = sqliteTable("knowledge_sync_jobs", {
     id: text("id").primaryKey().$defaultFn(() => cuid("kj")),

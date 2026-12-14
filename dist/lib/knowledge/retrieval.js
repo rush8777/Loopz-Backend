@@ -19,7 +19,7 @@ export async function retrieveKnowledge(db, embedder, query) {
     const scope = knowledgeQueryScope(query);
     const select = {
         documentId: documents.id, title: documents.title, url: documents.url, chunkId: chunks.id,
-        sourceId: sources.id, heading: chunks.heading, content: chunks.content, key: documents.key,
+        sourceId: sources.id, heading: chunks.heading, content: chunks.content, key: documents.key, actionSemantics: chunks.actionSemantics,
     };
     const words = [...new Set((query.question.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? [])
             .filter(word => !commonWords.has(word))
@@ -75,8 +75,29 @@ export async function retrieveKnowledge(db, embedder, query) {
     }).slice(0, query.topK)
         .map(({ row, weight }) => ({
         chunkId: row.chunkId, documentId: row.documentId, sourceId: row.sourceId,
-        title: row.title, heading: row.heading, content: row.content, url: row.url, score: weight,
+        title: row.title, heading: row.heading, content: row.content, url: row.url, score: weight, actionSemantics: row.actionSemantics,
     }));
     return { matches, embeddingTokens };
+}
+/** Rehydrate ranked references, never reuse document content after revision or permission changes. */
+export async function currentKnowledgeMatches(db, query, ids) {
+    if (!ids.length || query.sourceIds?.length === 0)
+        return [];
+    const rows = await db.select({ documentId: documents.id, title: documents.title, url: documents.url, chunkId: chunks.id,
+        sourceId: sources.id, heading: chunks.heading, content: chunks.content, actionSemantics: chunks.actionSemantics,
+    }).from(sources).innerJoin(documents, eq(documents.sourceId, sources.id)).innerJoin(chunks, eq(chunks.documentId, documents.id))
+        .where(and(knowledgeQueryScope({ ...query, publicOnly: true }), inArray(chunks.id, [...ids].slice(0, 8))));
+    return ids.flatMap((id, index) => {
+        const row = rows.find(item => item.chunkId === id);
+        return row ? [{ ...row, score: 1 / (12 + index) }] : [];
+    });
+}
+export async function knowledgeRevisionKey(db, query) {
+    if (!query.sourceIds?.length)
+        return "[]";
+    const rows = await db.select({ id: sources.id, revision: sources.activeRevision, excluded: sources.excludedKeys,
+        enabled: sources.enabled, visibility: sources.visibility }).from(sources)
+        .where(and(eq(sources.siteId, query.siteId), eq(sources.orgId, query.orgId), inArray(sources.id, query.sourceIds))).orderBy(sources.id);
+    return JSON.stringify(rows);
 }
 //# sourceMappingURL=retrieval.js.map

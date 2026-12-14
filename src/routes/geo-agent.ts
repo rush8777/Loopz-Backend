@@ -1,6 +1,7 @@
-import { documentedLabels } from "../lib/interfaceKnowledge/trusted.js";
+import { requestEmbeddings } from "../lib/geoAgent/queryEmbeddings.js";
+import { trustedCandidates, objectiveKey, verifiedReveal, type TrustedContext } from "../lib/interfaceKnowledge/trusted.js";
 import { retrieveGeoKnowledge } from "../lib/geoAgent/adaptiveRetrieval.js";
-import { currentPublicChunk } from "../lib/knowledge/retrieval.js";
+import { currentPublicChunk, currentKnowledgeMatches, knowledgeRevisionKey } from "../lib/knowledge/retrieval.js";
 import { acceptsNewTask, activeDocumentSteps, graphPlan, taskEvent, taskOffer, taskStatus, type AdaptiveTask, type WorkflowStep } from "../lib/geoAgent/task.js";
 import { buildNavigationGraph, eligibleNavigationPages, navigationSummary, shortestPaths } from "../lib/interfaceKnowledge/navigation.js";
 import { canHighlight, highlightAction, highlightId } from "../lib/geoAgent/highlight.js";
@@ -147,24 +148,74 @@ export function registerGeoAgentRoutes(
       const { conversationId } = request.params as PublicParams;
       const { url } = z.object({ url: pageSchema }).parse(request.query);
       const input = z.object({ consent: z.uuid(), requestId: requestIdSchema, question: questionSchema.optional() }).strict().parse(request.body);
-      return runEntitlementTransaction(db, async tx => {
+      const check = async (tx: DbExecutor) => {
         const runtime = await authorize(request, false, tx);
         const conversation = await loadConversation(tx, runtime, conversationId!);
         const page = !conversation.guidanceRevokedAt && await approvedPage(tx, runtime, url);
         const access = conversation.screenAccess;
-        if (!page || !access || access.consent !== input.consent || !hasScreenAccess(access, page)) {
-          throw new GeoError(403, "screen_unavailable");
-        }
+        if (!page || !access || access.consent !== input.consent || !hasScreenAccess(access, page)) throw new GeoError(403, "screen_unavailable");
         const objective = input.question ?? conversation.adaptiveTask?.request ?? conversation.adaptiveTask?.goal;
-        const labels = page.active.mode === "live" && page.active.discoverEnabled && page.active.ordinaryDiscovery && objective
-          ? documentedLabels((await retrieveGeoKnowledge(tx, null, { orgId: runtime.agent.site.orgId, siteId: runtime.agent.site.id,
-            publicOnly: true, sourceIds: runtime.agent.definition.geoAgent.sourceIds, question: objective.replace(/\b(?:button|control|element|dropdown)\b/gi, ""), topK: 3 }, false, () => {})).matches, objective)
-          : [];
+        const scope = { orgId: runtime.agent.site.orgId, siteId: runtime.agent.site.id, sourceIds: runtime.agent.definition.geoAgent.sourceIds };
+        const sources = JSON.stringify(scope.sourceIds.slice().sort());
+        const revisionKey = page.active.ordinaryDiscovery && page.active.discoverEnabled && objective ? await knowledgeRevisionKey(tx, scope) : "";
+        return { page, access, conversation, objective, scope, sources, revisionKey };
+      };
+      const issue = async (tx: DbExecutor, state: Awaited<ReturnType<typeof check>>, matches: Awaited<ReturnType<typeof currentKnowledgeMatches>> = [], trustedContext?: TrustedContext) => {
+        const { page, access, conversation, objective } = state;
+        const labels = objective && trustedContext ? trustedCandidates(matches, objective) : [];
         const ticket = randomUUID();
         await tx.update(conversations).set({ screenAccess: { ...access, pageId: page.id, revision: page.revision,
-          ticket, trustedLabels: labels, requestId: input.requestId, ticketExpiresAt: Date.now() + SCREEN_TICKET_MS } })
+          ticket, trustedLabels: labels, trustedContext, requestId: input.requestId, ticketExpiresAt: Date.now() + SCREEN_TICKET_MS } })
           .where(eq(conversations.id, conversation.id));
         return { ticket, policy: readPolicy(page, ticket, labels) };
+      };
+      const started = performance.now();
+      const prepared = await runEntitlementTransaction(db, async tx => {
+        const state = await check(tx);
+        if (state.page.active.mode !== "live" || !state.page.active.discoverEnabled || !state.page.active.ordinaryDiscovery || !state.objective)
+          return { reply: await issue(tx, state) };
+        const cached = state.access.trustedContext;
+        if (cached && cached.pageId === state.page.id && cached.revision === state.page.revision &&
+          cached.objective === objectiveKey(state.objective) && cached.sources === state.sources &&
+          cached.revisionKey === state.revisionKey && cached.expiresAt > Date.now()) {
+          const matches = await currentKnowledgeMatches(tx, state.scope, cached.chunks);
+          if (matches.length === cached.chunks.length) {
+            console.info("trusted_page_retrieval", { reused: true, matches: matches.length, embeddingCalls: 0, embeddingTokens: 0, durationMs: Math.round(performance.now() - started) });
+            return { reply: await issue(tx, state, matches, cached) };
+          }
+        }
+        return { state };
+      });
+      if (prepared.reply) return prepared.reply;
+      const state = prepared.state!;
+      const objective = state.objective!;
+      const key = objectiveKey(objective);
+      let matches: Awaited<ReturnType<typeof currentKnowledgeMatches>> = [];
+      let embeddingCalls = 0, embeddingTokens = 0;
+      // Never hold an entitlement transaction open across provider I/O.
+      const signal = AbortSignal.timeout(3500);
+      const embeddings = requestEmbeddings(embedder, signal);
+      try {
+        const query = { ...state.scope, publicOnly: true, question: objective, topK: 6, signal };
+        matches = (await retrieveGeoKnowledge(db, embeddings.embedder, query, false, () => {})).matches;
+        if (matches.length === 6 && !trustedCandidates(matches, objective).length && !signal.aborted) {
+          // Bounded expansion uses the same query embedding, not a second inference.
+          const expanded = await retrieveGeoKnowledge(db, embeddings.embedder, { ...query, topK: 8 }, false, () => {});
+          matches = [...new Map([...matches, ...expanded.matches].map(item => [item.chunkId, item])).values()].slice(0, 8);
+        }
+      } catch { /* keep completed first-pass evidence; otherwise abstain */ }
+      finally { embeddings.finish(); embeddingCalls = embeddings.usage.calls; embeddingTokens = embeddings.usage.tokens; }
+      console.info("trusted_page_retrieval", { reused: false, matches: matches.length, embeddingCalls, embeddingTokens, durationMs: Math.round(performance.now() - started) });
+      return runEntitlementTransaction(db, async tx => {
+        const fresh = await check(tx);
+        if (fresh.page.id !== state.page.id || fresh.page.revision !== state.page.revision || fresh.objective !== objective ||
+          fresh.sources !== state.sources || fresh.revisionKey !== state.revisionKey || !fresh.page.active.ordinaryDiscovery || !fresh.page.active.discoverEnabled ||
+          fresh.access.ticket !== state.access.ticket) throw new GeoError(409, "screen_changed");
+        // A source could be replaced, excluded or revoked during retrieval.
+        const current = await currentKnowledgeMatches(tx, fresh.scope, matches.map(item => item.chunkId));
+        const context: TrustedContext = { pageId: fresh.page.id, revision: fresh.page.revision, objective: key, sources: fresh.sources, revisionKey: fresh.revisionKey,
+          expiresAt: Date.now() + 60_000, chunks: current.map(item => item.chunkId) };
+        return issue(tx, fresh, current, context);
       });
     });
 
@@ -224,7 +275,7 @@ export function registerGeoAgentRoutes(
         const temporary = !page.active.elements.some(control => control.id === step.control);
         if (temporary && (step.knowledge || !task.plan.location)) {
           const proof = access?.discovery?.grounding?.[step.control];
-          if (!proof || proof.chunk !== step.knowledge || !await currentPublicChunk(tx, {
+          if (!proof || proof.chunk !== step.knowledge || (task.request ?? task.goal) && proof.objective !== objectiveKey(task.request ?? task.goal) || !access?.trustedContext || access.trustedContext.revisionKey !== await knowledgeRevisionKey(tx, { orgId: runtime.agent.site.orgId, siteId: runtime.agent.site.id, sourceIds: runtime.agent.definition.geoAgent.sourceIds }) || !await currentPublicChunk(tx, {
             orgId: runtime.agent.site.orgId, siteId: runtime.agent.site.id, sourceIds: runtime.agent.definition.geoAgent.sourceIds,
           }, proof.chunk)) return { valid: false, done: false, instruction: "" };
         }
@@ -327,7 +378,27 @@ export function registerGeoAgentRoutes(
               else if (current.valid && step.completion.type === "manual" && input.event === "continue") task.step++;
               else if (current.valid && page && ["visible", "selected", "expanded", "observe"].includes(step.completion.type) && input.event === "observe" &&
                 input.actionId === taskHighlight(runtime, task, page, step.control).actionId && hasScreenAccess(conversation.screenAccess, page)) {
-                observed = await consumeScreen(tx, conversation, input.screen, page, input.requestId, Date.now());
+                observed = await consumeScreen(tx, conversation, input.screen, page, input.requestId, Date.now(), task.request ?? task.goal);
+                // A model explicitly chose a source-backed hidden successor.
+                // Advance without reasoning only when the fresh screen proves
+                // that exact dependency, not merely a semantically similar label.
+                if (observed && step.completion.type === "observe" && step.pendingReveal && plan.steps.length < 10) {
+                  const pending = step.pendingReveal;
+                  const parent = conversation.screenAccess?.discovery?.grounding?.[step.control];
+                  const candidates = observed.discovered.filter(item => item.label === pending.label && item.role === pending.role &&
+                    !currentDiscovered(conversation.screenAccess, page!).some(prior => prior.id === item.id) &&
+                    observed!.grounding[item.id]?.action === pending.action &&
+                    verifiedReveal(parent, observed!.grounding[item.id], item.role));
+                  if (candidates.length === 1 && parent && await currentPublicChunk(tx, {
+                    orgId: runtime.agent.site.orgId, siteId: runtime.agent.site.id, sourceIds: runtime.agent.definition.geoAgent.sourceIds,
+                  }, parent.chunk)) {
+                    const child = candidates[0];
+                    plan.steps.push({ page: page.id, revision: page.revision, control: child.id, knowledge: parent.chunk,
+                      temporary: { label: child.label, role: child.role, container: child.container, selectors: child.selectors },
+                      instruction: `Use “${child.label}” on ${page.name}.`, completion: { type: pending.completion } });
+                    plan.partial = pending.completion === "observe";
+                  }
+                }
                 if (observed && (step.completion.type === "observe" ||
                   step.completion.type === "visible" && observed.elements.some(item => item.id === (step.completion as { target: string }).target && item.enabled !== false) ||
                   step.completion.type === "selected" && observed.elements.some(item => item.id === step.control && item.selected === true) ||
@@ -373,7 +444,7 @@ export function registerGeoAgentRoutes(
               pendingStep.page === page.id && pendingStep.revision === page.revision &&
               hasScreenAccess(conversation.screenAccess, page) && ["resume", "arrive", "extend"].includes(input.event)) {
               if (input.event === "extend") {
-                const fresh = await consumeScreen(tx, conversation, input.screen, page, input.requestId, Date.now());
+                const fresh = await consumeScreen(tx, conversation, input.screen, page, input.requestId, Date.now(), task.request ?? task.goal);
                 const identity = pendingStep.temporary;
                 const rebound = fresh?.discovered.filter(item => item.label === identity.label && item.role === identity.role &&
                   item.container === identity.container && JSON.stringify(item.selectors) === JSON.stringify(identity.selectors) &&
@@ -396,7 +467,7 @@ export function registerGeoAgentRoutes(
                 const pending = task.extension?.pending && (task.extension.until ?? 0) > Date.now();
                 const attempts = task.extension?.attempts ?? 0;
                 if (page && hasScreenAccess(conversation.screenAccess, page) && !pending && attempts < 3 && plan.steps.length < 10) {
-                  if (input.event === "extend") observed = await consumeScreen(tx, conversation, input.screen, page, input.requestId, Date.now());
+                  if (input.event === "extend") observed = await consumeScreen(tx, conversation, input.screen, page, input.requestId, Date.now(), task.request ?? task.goal);
                   if (observed && conversation.screenAccess) {
                     const usageDay = day(new Date());
                     const [available] = await tx.insert(usage).values({ siteId: runtime.agent.site.id, day: usageDay, tokens: RESERVATION })
@@ -457,7 +528,7 @@ export function registerGeoAgentRoutes(
         if (await stillCurrent(db)) {
           const attemptedSteps = task.plan.kind === "workflow" ? task.plan.steps.slice(0, task.step).map(step => step.instruction.slice(0, 160)) : [];
           result = await answerFromKnowledge({ db, scope: { orgId: agent.site.orgId, siteId: agent.site.id }, config: agent.definition.geoAgent,
-            provider, embedder, question: task.goal, history: [], signal, onDelta() {},
+            provider, embedder, question: task.goal, groundingObjective: task.request ?? task.goal, trustedContext: observed.trustedContext, history: [], signal, onDelta() {},
             continuation: { attemptedSteps, remainingObjective: task.goal },
             page: { ...page, definition: { ...page.active, elements: [...page.active.elements, ...observed.discovered] },
               discoveredIds: new Set(observed.discovered.map(element => element.id)), grounding: observed.grounding },
@@ -562,9 +633,8 @@ export function registerGeoAgentRoutes(
                 .slice(0, 4).map(({ label, role, selectors, parentLabel, container }) => ({ label, role, selectors, parentLabel, container }));
               const proof = access.discovery?.grounding?.[target.id];
               if (proof && !target.selectors.length && target.role === "combobox") {
-                const labels = documentedLabels([{ chunkId: proof.chunk, content: proof.instruction }], task.request ?? task.goal)
-                  .filter(item => item.label !== target!.label);
-                transitionCandidates.push(...labels.slice(0, 2).map(({ label }) => ({ label, role: "option", selectors: [], discovered: true, ordinary: true })));
+                const labels = step.pendingReveal ? [step.pendingReveal] : proof.reveals ?? [];
+                transitionCandidates.push(...labels.slice(0, 4).map(({ label, role }) => ({ label, role, selectors: [], discovered: true, ordinary: true })));
               }
             }
             if (locationOnly && target) {
@@ -821,7 +891,7 @@ export function registerGeoAgentRoutes(
           }).returning({ tokens: usage.tokens });
         if (!available) throw new GeoError(429, "geo_agent_daily_limit");
         const page = !revoked && screen && conversation.screenAccess ? await approvedPage(tx, runtime, browserUrl) : null;
-        const data = page ? await consumeScreen(tx, conversation, screen, page, requestId, now.getTime()) : undefined;
+        const data = page ? await consumeScreen(tx, conversation, screen, page, requestId, now.getTime(), question) : undefined;
         const observed = page && data ? { revision: page.revision, data, capturedAt: now.getTime() } : undefined;
         await tx.update(conversations).set({ updatedAt: now, expiresAt: expiresAt(now) }).where(eq(conversations.id, conversation.id));
         if (previous) {
@@ -885,7 +955,7 @@ export function registerGeoAgentRoutes(
           const taskActive = !!adaptiveTask && !acceptsNewTask(adaptiveTask);
           const result = await answerFromKnowledge({
             db, scope: { orgId: agent.site.orgId, siteId: agent.site.id }, config: revoked ? { ...agent.definition.geoAgent, sourceIds: [] } : agent.definition.geoAgent, provider, embedder,
-            question, history, productContext, page: current, signal,
+            question, trustedContext: observed?.data.trustedContext, history, productContext, page: current, signal,
             navigation: current ? async () => buildNavigationGraph(await taskPages(db, runtime, current.route)) : undefined,
             task: !revoked && !workflow && taskActive && adaptiveTask ? async () => {
               const next = await taskInstruction(db, runtime, adaptiveTask, interfacePage);

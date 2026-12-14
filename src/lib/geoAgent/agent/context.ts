@@ -15,6 +15,8 @@ export type AgentOptions = {
   provider: AiProvider | null;
   embedder: KnowledgeEmbedder | null;
   question: string;
+  groundingObjective?: string;
+  trustedContext?: import("../../interfaceKnowledge/trusted.js").TrustedContext;
   history: readonly { question: string; message: string }[];
   signal: AbortSignal;
   onDelta(text: string): void;

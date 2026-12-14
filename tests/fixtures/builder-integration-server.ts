@@ -39,6 +39,22 @@ let geoModelCalls = 0;
 const geoProvider: AiProvider = {
   name: "mock", model: "geo-agent-integration",
   async generate({ prompt }) {
+    const payload = JSON.parse(prompt);
+    if (payload.purpose === "knowledge_action_semantics") {
+      const chunks = payload.chunks.map(({ index, content }: { index: number; content: string }) => {
+        const actions: object[] = [];
+        const add = (quote: string, operation: string, entity: string, names: { label: string; kind: string }[], roles: string[], reveals: number[] = []) => {
+          if (content.includes(quote)) actions.push({ quote, operation, entity, names, roles, reveals, status: "unconditional", risk: "low", preconditions: "", outcome: "" });
+        };
+        const trigger = 'For task completion, open "Select a trigger" and choose Task completed.';
+        add(trigger, "open task event selector", "task completion trigger", [{ label: "Select a trigger", kind: "documented" }], ["combobox"], [1]);
+        add(trigger, "select completion event", "task completion trigger", [{ label: "Task completed", kind: "documented" }], ["option"]);
+        add("Report data is available as a downloadable file.", "download report", "report", [{ label: "Export report", kind: "alias" }], ["button"]);
+        add("Click Export report.", "download report", "report", [{ label: "Export report", kind: "documented" }], ["button"]);
+        return { index, actions };
+      });
+      return { text: JSON.stringify({ chunks }), provider: "mock", model: this.model, usage: { promptTokens: 120, completionTokens: 100, totalTokens: 220 } };
+    }
     const { controls, evidence } = JSON.parse(prompt) as {
       controls: { n: number; label: string }[];
       evidence: { n: number; controls: number[]; text: string }[];

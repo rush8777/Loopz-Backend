@@ -17,9 +17,9 @@ export class References {
 export const agentRef = z.string().regex(/^[a-f0-9]{32}$/);
 const actionable = z.enum(["locate_element", "guide_workflow"]);
 const actionReference = z.discriminatedUnion("type", [
-    z.object({ type: z.literal("highlight_element"), target: agentRef }).strict(),
+    z.object({ type: z.literal("highlight_element"), target: agentRef, knowledge: agentRef.optional() }).strict(),
     z.object({ type: z.literal("start_guide"), target: agentRef }).strict(),
-    z.object({ type: z.literal("start_task"), target: agentRef, completion: z.enum(["selected", "expanded", "manual", "destination"]).optional() }).strict(),
+    z.object({ type: z.literal("start_task"), target: agentRef, knowledge: agentRef.optional(), next: agentRef.optional(), nextCompletion: z.enum(["selected", "manual", "observe"]).optional(), completion: z.enum(["selected", "expanded", "manual", "destination"]).optional() }).strict(),
     z.object({ type: z.literal("prepared"), target: agentRef }).strict(),
 ]);
 const unavailableReason = z.enum(["no_verified_match", "capability_unavailable", "active_guidance", "visitor_ineligible"]);

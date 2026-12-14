@@ -1397,6 +1397,7 @@ export const knowledgeChunks = sqliteTable("knowledge_chunks", {
   heading: text("heading"),
   content: text("content").notNull(),
   embedding: text("embedding", { mode: "json" }).$type<number[]>(),
+  actionSemantics: text("action_semantics", { mode: "json" }).$type<import("../lib/knowledge/actionSemantics.js").ActionSemantics>(),
 }, table => [uniqueIndex("knowledge_chunks_document_position_idx").on(table.documentId, table.position)]);
 
 export const knowledgeSyncJobs = sqliteTable("knowledge_sync_jobs", {
@@ -1463,6 +1464,7 @@ export const geoAgentConversations = sqliteTable("geo_agent_conversations", {
   screenAccess: text("screen_access", { mode: "json" }).$type<{
     pageId: string; revision: string; expiresAt: number; consent: string; scope?: "site"; ticket?: string; ticketExpiresAt?: number; requestId?: string;
     trustedLabels?: import("../lib/interfaceKnowledge/trusted.js").TrustedLabel[];
+    trustedContext?: import("../lib/interfaceKnowledge/trusted.js").TrustedContext;
     discovery?: { grounding?: Record<string, import("../lib/interfaceKnowledge/trusted.js").TrustedLabel>; pageId: string; revision: string; expiresAt: number; elements: import("../lib/interfaceKnowledge/contracts.js").InterfaceElement[] };
   }>(),
   guidanceRevokedAt: integer("guidance_revoked_at", { mode: "timestamp_ms" }),

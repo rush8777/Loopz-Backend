@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { ActionReference, ResponseDecision } from "../../src/lib/geoAgent/agent/grounding.js";
 import type { AiAgentInput, AiAgentResult, AiProvider } from "../../src/lib/ai/providers/types.js";
 
-type Item = { ref: string; evidence: string; parent?: string; highlightable?: boolean; title?: string; name?: string; label?: string; description?: string; excerpt?: string;
+type Item = { ref: string; evidence: string; knowledgeEvidence?: string; nextCandidates?: {ref: string; label: string; role: string}[]; parent?: string; highlightable?: boolean; title?: string; name?: string; label?: string; description?: string; excerpt?: string;
   page?: { ref: string }; live?: { evidence: string }; plans?: unknown };
 type Result = { items?: Item[]; controls?: Item[]; proposal?: string; evidence?: string; ref?: string; verifiedPlan?: string;
   steps?: { instruction: string }[]; instruction?: string; step?: number; total?: number; active?: boolean };
@@ -67,10 +67,10 @@ export const scriptedGeoTurn: NonNullable<AiProvider["agentTurn"]> = async input
       { element: third.ref, reveal: fourth.ref }, { element: fourth.ref, selected: true }] });
     return geoTurn([limitation("I couldn’t verify the route and next controls.")]);
   }
-  if (question === "Where is the Export button?") {
+  if (["Where is the Export button?", "Where can I download a report?"].includes(question)) {
     const target = currentPage?.controls.find(item => item.label === "Export report");
     if (target?.highlightable) return geoTurn([{ kind: "transition", text: "I can show you the control." }], [],
-      { kind: "interactive", intent: "locate_element", action: { type: "start_task", target: target.ref } });
+      { kind: "interactive", intent: "locate_element", action: { type: "start_task", target: target.ref, ...(target.knowledgeEvidence && { knowledge: target.knowledgeEvidence }) } });
   }
   if (["Help me select a trigger for task completion", "Help me select a trigger for task completion with a planned workflow", "Guide me through configuring the task completion email"].includes(question)) {
     const initial = JSON.parse((input.messages[0] as { text: string }).text);
@@ -78,7 +78,7 @@ export const scriptedGeoTurn: NonNullable<AiProvider["agentTurn"]> = async input
     const selector = controls.find(item => item.label === "Select a trigger");
     const option = controls.find(item => item.label === "Task completed");
     const offer = (target: string, completion?: "selected") => geoTurn([{ kind: "transition", text: "I can guide you." }], [],
-      { kind: "interactive", intent: "guide_workflow", action: { type: "start_task", target, ...(completion && { completion }) } });
+      { kind: "interactive", intent: "guide_workflow", action: { type: "start_task", target, ...(completion && { completion }), ...(controls.find(item => item.ref === target)?.knowledgeEvidence && { knowledge: controls.find(item => item.ref === target)!.knowledgeEvidence }), ...(!completion && controls.find(item => item.ref === target)?.nextCandidates?.find(item => item.label === "Task completed") && { next: controls.find(item => item.ref === target)!.nextCandidates!.find(item => item.label === "Task completed")!.ref, nextCompletion: "selected" as const }) } });
     if (initial.continuation && option?.live) return offer(option.ref, "selected");
     if (question === "Help me select a trigger for task completion" && selector) return offer(selector.ref);
     const plan = get("plan_workflow");

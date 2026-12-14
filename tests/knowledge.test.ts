@@ -9,7 +9,7 @@ import { sourceInput } from "../src/lib/knowledge/contracts.js";
 import { chunkDocument, extractHtml } from "../src/lib/knowledge/extract.js";
 import { crawlUrl, createKnowledgeFetcher, isPublicAddress } from "../src/lib/knowledge/http.js";
 import { processKnowledgeJob } from "../src/lib/knowledge/jobs.js";
-import { retrieveKnowledge } from "../src/lib/knowledge/retrieval.js";
+import { retrieveKnowledge, currentKnowledgeMatches, knowledgeRevisionKey } from "../src/lib/knowledge/retrieval.js";
 import { knowledgeFileBytes, readSource } from "../src/lib/knowledge/sources.js";
 
 const signal = new AbortController().signal;
@@ -186,6 +186,74 @@ describe("Knowledge Engine persistence and administration", () => {
     expect((await call("POST", "/retrieve", { question: "payment cards" })).json().matches).toEqual([]);
     expect((await call("DELETE", `/sources/${source.id}`)).statusCode).toBe(204);
     expect(await db.select().from(knowledgeChunks)).toEqual([]);
+  });
+
+  it("indexes source-bound action metadata, retrieves paraphrases with hybrid vectors, and revokes old references", async () => {
+    const headers = { authorization: scope[0].authorization };
+    const quote = "Report data is available as a downloadable file.";
+    const source = await app.inject({ method: "POST", url: urls[0] + "/sources", headers,
+      payload: { type: "manual", visibility: "public", name: "Analytics documentation", config: { title: "Reports", content: quote } } });
+    expect(source.statusCode, source.body).toBe(201);
+    const id = source.json().source.id;
+    const generate = vi.fn(async () => ({ text: JSON.stringify({ chunks: [{ index: 0, actions: [{
+      operation: "download report", entity: "report", quote, names: [{ label: "Export report", kind: "alias" }],
+      roles: ["button"], status: "unconditional", risk: "low", preconditions: "", outcome: "", reveals: [],
+    }] }] }), provider: "mock" as const, model: "semantic-fixture", usage: { promptTokens: 120, completionTokens: 60, totalTokens: 180 } }));
+    const provider = { name: "mock" as const, model: "semantic-fixture", generate };
+    const vector = vi.fn(async (texts: string[]) => ({ vectors: texts.map(text => /downloadable|spreadsheet/i.test(text) ? [0, 1, 0] : [0, 0, 1]), tokens: texts.length * 5 }));
+    const semanticEmbedder = { key: "semantic-fixture:3", dimensions: 3, embed: vector };
+    const started = performance.now();
+    expect(await processKnowledgeJob(db, semanticEmbedder, signal, undefined, undefined, provider)).toBe(true);
+    const indexingMs = performance.now() - started;
+    expect(generate).toHaveBeenCalledTimes(1);
+    const query = { ...scope[0], sourceIds: [id], publicOnly: true, question: "I need a spreadsheet copy", topK: 3 };
+    expect((await retrieveKnowledge(db, null, query)).matches).toEqual([]);
+    vector.mockClear();
+    const retrievedAt = performance.now();
+    const hybrid = await retrieveKnowledge(db, semanticEmbedder, query);
+    expect(hybrid.matches).toHaveLength(1);
+    expect(vector).toHaveBeenCalledTimes(1);
+    const { trustedCandidates } = await import("../src/lib/interfaceKnowledge/trusted.js");
+    const candidates = trustedCandidates(hybrid.matches, query.question);
+    expect(candidates.map(item => item.label)).toEqual(["Export report"]);
+    const { agentTools } = await import("../src/lib/geoAgent/agent/tools.js");
+    const { geoAgentConfig } = await import("../src/lib/geoAgent/config.js");
+    const control = { id: "00000000-0000-4000-8000-000000000099", label: "Export report", role: "button" as const,
+      category: "Controls" as const, description: "", selectors: [], readable: true };
+    const tools = agentTools({ db, scope: scope[0], config: geoAgentConfig.parse({ schemaVersion: 1, appearance: {}, sourceIds: [id] }),
+      provider: null, embedder: null, question: query.question, history: [], signal, onDelta() {}, access: { permitted: true, canStart: true },
+      page: { id: "page", name: "Reports", route: "/reports", revision: "revision", definition: { schemaVersion: 1, mode: "live",
+        liveEnabled: true, discoverEnabled: true, ordinaryDiscovery: true, audience: "all", staleDays: 30, skillIds: [], description: "", elements: [control] },
+        discoveredIds: new Set([control.id]), grounding: { [control.id]: candidates[0] } },
+      screen: { available: true, consent: true, observedAt: Date.now(), current: async () => true, observation: { elements: [{ id: control.id }] } },
+    }, signal);
+    const item = (await tools.initialPage())!.controls[0];
+    expect(item.knowledgeEvidence).toBeDefined();
+    expect(await tools.resolveAction({ type: "start_task", target: item.ref }, signal, "locate_element")).toBeUndefined();
+    expect(await tools.resolveAction({ type: "start_task", target: item.ref, knowledge: item.evidence }, signal, "locate_element")).toBeUndefined();
+    expect(await tools.resolveAction({ type: "start_task", target: item.ref, knowledge: item.knowledgeEvidence }, signal, "locate_element")).toMatchObject({ type: "start_task" });
+    tools.embeds.finish();
+    const first = hybrid.matches[0].chunkId;
+    const key = await knowledgeRevisionKey(db, query);
+    expect(await currentKnowledgeMatches(db, { ...scope[1], sourceIds: [id] }, [first])).toEqual([]);
+    const hit = await currentKnowledgeMatches(db, query, [first]);
+    expect(hit[0].actionSemantics).toEqual(hybrid.matches[0].actionSemantics);
+    expect(vector).toHaveBeenCalledTimes(1);
+    process.stdout.write("semantic fixture " + JSON.stringify({ indexingMs: Math.round(indexingMs), hybridAndRevalidationMs: Math.round(performance.now() - retrievedAt), embeddingCalls: vector.mock.calls.length, embeddingTokens: hybrid.embeddingTokens, indexingModelCalls: generate.mock.calls.length }) + "\n");
+    expect((await app.inject({ method: "POST", url: urls[0] + "/sources/" + id + "/sync", headers })).statusCode).toBe(202);
+    generate.mockClear(); vector.mockClear();
+    expect(await processKnowledgeJob(db, semanticEmbedder, signal, undefined, undefined, provider)).toBe(true);
+    expect(generate).not.toHaveBeenCalled();
+    expect(vector).not.toHaveBeenCalled();
+    expect(await knowledgeRevisionKey(db, query)).not.toBe(key);
+    expect(await currentKnowledgeMatches(db, query, [first])).toEqual([]);
+    expect(await tools.resolveAction({ type: "start_task", target: item.ref, knowledge: item.knowledgeEvidence }, signal, "locate_element")).toBeUndefined();
+    const second = (await retrieveKnowledge(db, semanticEmbedder, query)).matches[0];
+    expect(second.actionSemantics).toEqual(hybrid.matches[0].actionSemantics);
+    const documents = await app.inject({ url: urls[0] + "/sources/" + id + "/documents", headers });
+    const documentId = documents.json().documents[0].id;
+    expect((await app.inject({ method: "PATCH", url: urls[0] + "/sources/" + id + "/documents/" + documentId, headers, payload: { excluded: true } })).statusCode).toBe(200);
+    expect(await currentKnowledgeMatches(db, query, [second.chunkId])).toEqual([]);
   });
 
   it("rejects viewers and scopes job cancellation and scheduled imports", async () => {

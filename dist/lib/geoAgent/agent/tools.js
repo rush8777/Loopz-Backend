@@ -1,7 +1,7 @@
-import { documentedLabels } from "../../interfaceKnowledge/trusted.js";
+import { groundedFor, objectiveKey, verifiedReveal } from "../../interfaceKnowledge/trusted.js";
 import { z } from "zod";
 import { shortestPaths } from "../../interfaceKnowledge/navigation.js";
-import { currentPublicChunk } from "../../knowledge/retrieval.js";
+import { currentPublicChunk, currentKnowledgeMatches, knowledgeRevisionKey } from "../../knowledge/retrieval.js";
 import { entryDecision, resolveGuidanceGuide } from "../guidance.js";
 import { canHighlight } from "../highlight.js";
 import { activeDocumentSteps, documentedSteps, graphPlan } from "../task.js";
@@ -27,6 +27,7 @@ export function agentTools(options, signal) {
     const documents = new References();
     const skills = new References();
     const plans = new References();
+    const dependencies = new References();
     const routes = new References();
     const proposals = new References();
     const tools = new Map();
@@ -56,12 +57,12 @@ export function agentTools(options, signal) {
         ? navigation?.routes.get(target.element.destination) ?? undefined : undefined;
     const ground = (target) => {
         const proof = target.page.grounding?.[target.element.id];
-        return proof && documentedLabels([{ chunkId: proof.chunk, content: proof.instruction }], options.question)
-            .some(item => item.label === proof.label) ? proof : undefined;
+        return groundedFor(proof, options.groundingObjective ?? options.question, target.element.label, target.element.role);
     };
+    let revisionCheck;
     const currentGround = async (target) => {
         const proof = ground(target);
-        return !!proof && await liveAllowed() && await currentPublicChunk(db, { ...scope, sourceIds: config.sourceIds }, proof.chunk);
+        return !!proof && await liveAllowed() && (!options.trustedContext || await (revisionCheck ??= knowledgeRevisionKey(db, { ...scope, sourceIds: config.sourceIds }).then(key => key === options.trustedContext.revisionKey))) && await currentPublicChunk(db, { ...scope, sourceIds: config.sourceIds }, proof.chunk);
     };
     const mayOfferHighlight = () => !!screen?.available && access.canStart && !access.hasActiveGuidance;
     const controlData = (target, navigation, live = false, initial = false) => {
@@ -92,8 +93,10 @@ export function agentTools(options, signal) {
         const knowledgeEvidence = documented && evidence.add(key + "/knowledge", { text: documented.instruction, current: () => currentGround(target) });
         if (knowledgeEvidence)
             actionEvidence.set(knowledgeEvidence, { type: "start_task", target: reference });
+        const nextCandidates = documented?.reveals.filter(item => !page.definition.elements.some(control => control.label === item.label && control.role === item.role)).slice(0, 4)
+            .map(item => ({ label: item.label, role: item.role, ref: dependencies.add(key + "/next/" + item.action + "/" + item.label + "/" + item.role, { parent: target, ...item }) }));
         const details = { ref: reference, evidence: proof, label, role: element.role,
-            description, parent: element.parentLabel, region: element.region, highlightable, ...(discovered && { source: "temporary_live", ...(knowledgeEvidence && { knowledgeEvidence }) }) };
+            description, parent: element.parentLabel, region: element.region, highlightable, ...(discovered && { source: "temporary_live", ...(knowledgeEvidence && { knowledgeEvidence, operation: documented.operation, entity: documented.entity, terminology: documented.kind, ...(nextCandidates?.length && { nextCandidates }) }) }) };
         return { ...details, ...(initial ? {} : { page: pageData(page) }),
             destination: destination ? { verified: true, ...pageData(destination) } : element.role === "link" ? { verified: false } : undefined,
             ...(observation && liveText && { live: { observed: true, position: observation.position, enabled: observation.enabled,
@@ -191,7 +194,13 @@ export function agentTools(options, signal) {
         return { item: controlData(target, await graph(), currentPage(target.page) && await liveAllowed()) };
     });
     register("search_knowledge", "Search the configured public product knowledge. Reformulate the query or try another tool if results are insufficient.", z.object({ query, limit }).strict(), "public", "read", async (input, work) => {
-        const { matches } = await retrieveGeoKnowledge(db, embeds.embedder, { ...scope, publicOnly: true, question: input.query, sourceIds: config.sourceIds, topK: input.limit, signal: work }, false, () => { });
+        const cached = options.trustedContext;
+        const reuse = cached && cached.expiresAt > Date.now() && cached.objective === objectiveKey(options.groundingObjective ?? options.question) &&
+            input.query === options.question.trim().slice(0, 180) && cached.sources === JSON.stringify(config.sourceIds.slice().sort()) &&
+            cached.pageId === page?.id && cached.revision === page.revision && cached.revisionKey === await knowledgeRevisionKey(db, { ...scope, sourceIds: config.sourceIds });
+        const current = reuse ? await currentKnowledgeMatches(db, { ...scope, sourceIds: config.sourceIds }, cached.chunks) : undefined;
+        const matches = current && current.length === cached.chunks.length && input.limit <= 6 ? current.slice(0, input.limit)
+            : (await retrieveGeoKnowledge(db, embeds.embedder, { ...scope, publicOnly: true, question: input.query, sourceIds: config.sourceIds, topK: input.limit, signal: work }, false, () => { })).matches;
         work.throwIfAborted();
         return { items: matches.map(item => {
                 knowledge.set(item.chunkId, item);
@@ -310,7 +319,7 @@ export function agentTools(options, signal) {
         actionEvidence.set(plan.evidence, { type: "start_task", target: reference });
         return { ref: reference, evidence: plan.evidence, instruction: plan.instruction };
     });
-    register("plan_workflow", "Build a bounded workflow from approved control references in order. Set reveal to a verified dependent control (next step or final completion evidence) named in the approved description or parent relationship. For a specific option or tab, selected:true verifies selection. Partial final steps without a known transition request a fresh observation; manual confirmation is used for unverifiable outcomes.", z.object({ steps: z.array(z.object({ element: ref, reveal: ref.optional(), selected: z.boolean().optional() }).strict()).min(1).max(6), partial: z.boolean().optional() }).strict(), "interface", "prepare", async (input) => {
+    register("plan_workflow", "Build a bounded workflow from approved control references in order. For a temporary control supply its exact knowledgeEvidence reference as knowledge. Set reveal to a verified dependent control (next step or final completion evidence) named in the approved description or parent relationship. For a specific option or tab, selected:true verifies selection. Partial final steps without a known transition request a fresh observation; manual confirmation is used for unverifiable outcomes.", z.object({ steps: z.array(z.object({ element: ref, knowledge: ref.optional(), reveal: ref.optional(), selected: z.boolean().optional() }).strict()).min(1).max(6), partial: z.boolean().optional() }).strict(), "interface", "prepare", async (input) => {
         if (!access.canStart || !page)
             return errors("workflow_unavailable");
         const selected = input.steps.map(step => elements.get(step.element));
@@ -323,15 +332,18 @@ export function agentTools(options, signal) {
             const next = selected[i + 1];
             const temporary = target.page.discoveredIds?.has(target.element.id);
             const knowledge = temporary ? ground(target) : undefined;
-            if (temporary && !await currentGround(target))
+            if (temporary && (!await currentGround(target) || input.steps[i].knowledge !== controlData(target, navigation).knowledgeEvidence))
                 return errors("invalid_reference");
             const destination = verifiedDestination(target, navigation);
             // Infer only the same approved dependency that an explicit reveal would validate.
             // Do not require a redundant model argument for a verified adjacent transition.
+            const relationship = (dependent) => temporary || dependent.page.discoveredIds?.has(dependent.element.id)
+                ? verifiedReveal(knowledge, ground(dependent), dependent.element.role)
+                : dependent.element.parentLabel === target.element.label || evidenceDescription(target.element).toLowerCase().includes(dependent.element.label.toLowerCase());
             const inferred = !input.steps[i].selected && next && next.page.id === target.page.id &&
                 next.page.revision === target.page.revision && next.element.id !== target.element.id &&
                 ["button", "menuitem", "tab", "combobox", "link", "option"].includes(target.element.role) &&
-                (next.element.parentLabel === target.element.label || evidenceDescription(target.element).toLowerCase().includes(next.element.label.toLowerCase()));
+                relationship(next);
             const reveal = input.steps[i].reveal ?? (inferred ? input.steps[i + 1].element : undefined);
             let completion = { type: "manual" };
             if (target.element.destination) {
@@ -344,10 +356,10 @@ export function agentTools(options, signal) {
             else if (reveal) {
                 const dependent = elements.get(reveal);
                 if (input.steps[i].selected || !dependent || next && dependent !== next || dependent.page.id !== target.page.id ||
-                    dependent.page.revision !== target.page.revision || dependent.page.discoveredIds?.has(dependent.element.id) ||
+                    dependent.page.revision !== target.page.revision || dependent.page.discoveredIds?.has(dependent.element.id) && !await currentGround(dependent) ||
                     !eligibleHighlight(dependent) || dependent.element.id === target.element.id ||
                     !["button", "menuitem", "tab", "combobox", "link", "option"].includes(target.element.role) ||
-                    !(dependent.element.parentLabel === target.element.label || evidenceDescription(target.element).toLowerCase().includes(dependent.element.label.toLowerCase()))) {
+                    !relationship(dependent)) {
                     return errors("unverified_transition");
                 }
                 completion = { type: "visible", target: dependent.element.id };
@@ -417,17 +429,27 @@ export function agentTools(options, signal) {
             if (temporary && (!location || !target.element.selectors.length || knowledge || target.page.definition.ordinaryDiscovery) && !await currentGround(target))
                 return;
             const finish = action.type === "start_task" ? action.completion : undefined;
+            const pending = action.type === "start_task" && action.next ? dependencies.get(action.next) : undefined;
+            const nextCompletion = action.type === "start_task" ? action.nextCompletion : undefined;
+            if (action.type === "start_task" && (action.next || nextCompletion) && (!pending || !nextCompletion || location || finish || !knowledge ||
+                pending.parent.element.id !== target.element.id || pending.parent.page.id !== target.page.id ||
+                !knowledge.reveals.some(item => item.label === pending.label && item.role === pending.role && item.action === pending.action) ||
+                nextCompletion === "selected" && !["option", "tab"].includes(pending.role)))
+                return;
             if (finish && (location || finish === "selected" && !["option", "tab"].includes(target.element.role) ||
                 finish === "expanded" && !["button", "combobox", "menuitem", "tab", "link"].includes(target.element.role) ||
                 finish === "destination" && !target.element.destination || finish !== "destination" && !!target.element.destination))
                 return;
-            const proof = controlData(target, navigation).evidence;
+            const control = controlData(target, navigation);
+            if (knowledge && (!("knowledge" in action) || !action.knowledge || action.knowledge !== control.knowledgeEvidence))
+                return;
+            const proof = control.evidence;
             const destination = verifiedDestination(target, navigation);
             const instruction = location ? `Look for “${target.element.label}”.` : `Use “${target.element.label}” on ${target.page.name}.`;
             const completion = location ? { type: "manual" } : destination ? { type: "route", destination: destination.id } : finish && finish !== "destination" ? { type: finish }
                 : ["button", "menuitem", "tab", "combobox", "link", "option", "checkbox", "radio", "switch"].includes(target.element.role) ? { type: "observe" } : { type: "manual" };
             const plan = { evidence: proof, instruction, task: { kind: "workflow", ...(location ? { location: true } : finish ? {} : { partial: true }),
-                    steps: [{ page: target.page.id, revision: target.page.revision, control: target.element.id, instruction, completion, ...(knowledge && { knowledge: knowledge.chunk, temporary: { label: target.element.label, role: target.element.role, container: target.element.container, selectors: target.element.selectors } }) }] } };
+                    steps: [{ page: target.page.id, revision: target.page.revision, control: target.element.id, instruction, completion, ...(pending && nextCompletion && { pendingReveal: { label: pending.label, role: pending.role, action: pending.action, completion: nextCompletion } }), ...(knowledge && { knowledge: knowledge.chunk, temporary: { label: target.element.label, role: target.element.role, container: target.element.container, selectors: target.element.selectors } }) }] } };
             return { type: "start_task", name: target.element.label, evidence: proof, plan, target, validate };
         }
         if (action.type === "start_guide") {
@@ -448,7 +470,7 @@ export function agentTools(options, signal) {
             return { type: action.type, name: skill.name, evidence: proof, skill, validate };
         }
         const plan = plans.get(reference);
-        if (!plan || options.continuation && plan.task.kind === "document" || action.type === "start_task" && action.completion)
+        if (!plan || options.continuation && plan.task.kind === "document" || action.type === "start_task" && (action.completion || action.knowledge || action.next || action.nextCompletion))
             return;
         const validate = async () => plan.task.kind !== "document" ||
             (await activeDocumentSteps(db, { ...scope, sourceIds: config.sourceIds }, plan.task.chunk)).length > 1;
@@ -483,7 +505,7 @@ export function agentTools(options, signal) {
             .map(element => ({ pageId: page.id, element, lexical: elementRank(terms, element) }));
         const semantic = candidates.some(({ element }) => strongInterfaceMatch(terms, element)) ? undefined
             : await searchSemantics(options.question, candidates.filter(({ element }) => !page.discoveredIds?.has(element.id)), signal);
-        candidates.sort((a, b) => (b.lexical + (semantic?.get(b.element) ?? 0) - Number(page.discoveredIds?.has(b.element.id) ?? false)) - (a.lexical + (semantic?.get(a.element) ?? 0) - Number(page.discoveredIds?.has(a.element.id) ?? false)));
+        candidates.sort((a, b) => (b.lexical + (semantic?.get(b.element) ?? 0) + Number(!!page.grounding?.[b.element.id]) * 3) - (a.lexical + (semantic?.get(a.element) ?? 0) + Number(!!page.grounding?.[a.element.id]) * 3));
         const selected = candidates.slice(0, 8);
         const navigation = selected.some(({ element, lexical }) => element.destination && lexical > 0) ? await graph() : undefined;
         const live = await liveAllowed();
@@ -510,8 +532,7 @@ export function agentTools(options, signal) {
             const result = await execute({ id: "initial-" + name, name, arguments: { query, limit: count } }, false);
             return "items" in result ? result.items : undefined;
         };
-        const grounded = currentPage?.controls.some(control => "knowledgeEvidence" in control);
-        const [knowledge, skills] = !confident && !grounded && access.permitted ? await Promise.all([
+        const [knowledge, skills] = (!confident || !!options.trustedContext) && access.permitted ? await Promise.all([
             config.sourceIds.length ? lookup("search_knowledge", 2) : undefined,
             !options.continuation && config.guidance?.enabled && config.skillIds?.length ? lookup("search_skills", 2) : undefined,
         ]) : [];

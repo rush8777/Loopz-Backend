@@ -1,3 +1,4 @@
+import { enrichActionBatch, checkedSemantics } from "./actionSemantics.js";
 import { processSkillIndex } from "../skills/registry.js";
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, isNotNull, lte, ne, or, sql } from "drizzle-orm";
@@ -24,7 +25,7 @@ export function cancelSync(db, sourceId, now = new Date()) {
 function readyAt(source, now) {
     return source.syncHours ? new Date(now.getTime() + source.syncHours * 3_600_000) : null;
 }
-export async function processKnowledgeJob(db, embedder, shutdown, fetcher = createKnowledgeFetcher(), clock = () => new Date()) {
+export async function processKnowledgeJob(db, embedder, shutdown, fetcher = createKnowledgeFetcher(), clock = () => new Date(), provider) {
     const now = clock();
     await db.update(jobs).set({
         status: "failed", errorCode: "sync_interrupted", updatedAt: now, leaseOwner: null, leaseUntil: null,
@@ -97,7 +98,7 @@ export async function processKnowledgeJob(db, embedder, shutdown, fetcher = crea
             const id = `kd_${randomUUID()}`;
             const rows = existing
                 ? (await db.select().from(chunks).where(eq(chunks.documentId, existing.id)).orderBy(chunks.position))
-                    .map(chunk => ({ documentId: id, position: chunk.position, heading: chunk.heading, content: chunk.content, embedding: chunk.embedding }))
+                    .map(chunk => ({ documentId: id, position: chunk.position, heading: chunk.heading, content: chunk.content, embedding: chunk.embedding, actionSemantics: checkedSemantics(chunk.actionSemantics, chunk.content) ?? null }))
                 : chunkDocument(document, env.KNOWLEDGE_CHUNK_WORDS, env.KNOWLEDGE_CHUNK_OVERLAP).map((chunk, position) => ({ ...chunk, position, documentId: id, embedding: null }));
             chunkCount += rows.length;
             if (chunkCount > MAX_CHUNKS)
@@ -115,6 +116,25 @@ export async function processKnowledgeJob(db, embedder, shutdown, fetcher = crea
             validateVectors(response.vectors, batch.length, embedder.dimensions);
             batch.forEach((item, index) => { item.row.embedding = response.vectors[index]; });
             await db.update(jobs).set({ embeddingTokens: sql `${jobs.embeddingTokens} + ${response.tokens}` }).where(owns);
+        }
+        // Reuse the existing sync lease and revision swap. Limit incremental
+        // enrichment spend per sync; missing metadata is never interpreted as permission.
+        if (provider && source.visibility === "public") {
+            const pending = prepared.filter(entry => !source.excludedKeys.includes(entry.doc.key)).flatMap(entry => entry.chunks).filter(row => !row.actionSemantics).slice(0, 120);
+            for (let offset = 0, spent = 0; offset < pending.length && spent < 32_000; offset += 4) {
+                signal.throwIfAborted();
+                const batch = pending.slice(offset, offset + 4);
+                try {
+                    const result = await enrichActionBatch(provider, batch, AbortSignal.any([signal, AbortSignal.timeout(15_000)]));
+                    spent += result.usage.totalTokens || result.usage.promptTokens + result.usage.completionTokens || 3000;
+                    batch.forEach((row, index) => { row.actionSemantics = result.rows[index] ?? null; });
+                    console.info("knowledge_action_semantics", { chunks: batch.length, accepted: result.rows.filter(Boolean).length, ...result.usage, durationMs: result.durationMs });
+                }
+                catch {
+                    signal.throwIfAborted();
+                    break;
+                }
+            }
         }
         signal.throwIfAborted();
         await db.transaction(async (transaction) => {
@@ -157,7 +177,7 @@ export async function processKnowledgeJob(db, embedder, shutdown, fetcher = crea
 export function sourceDetails(source) {
     return { type: source.type, name: source.name, config: source.config, visibility: source.visibility, syncHours: source.syncHours };
 }
-export function startKnowledgeWorker(db, embedder) {
+export function startKnowledgeWorker(db, embedder, provider) {
     const controller = new AbortController();
     let timer;
     let task;
@@ -167,7 +187,7 @@ export function startKnowledgeWorker(db, embedder) {
         task = (async () => {
             let processed = false;
             try {
-                processed = await processKnowledgeJob(db, embedder, controller.signal);
+                processed = await processKnowledgeJob(db, embedder, controller.signal, undefined, undefined, provider);
             }
             catch {
                 console.error("knowledge_worker_iteration_failed");

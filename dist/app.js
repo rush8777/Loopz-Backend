@@ -94,7 +94,7 @@ export async function buildApp(db, options = {}) {
     registerGeoAgentRoutes(app, db, aiProvider, knowledgeEmbedder);
     if (env.KNOWLEDGE_WORKER_ENABLED) {
         app.addHook("onReady", async () => {
-            stopKnowledgeWorker = startKnowledgeWorker(db, knowledgeEmbedder);
+            stopKnowledgeWorker = startKnowledgeWorker(db, knowledgeEmbedder, aiProvider);
         });
         app.addHook("onClose", async () => { await stopKnowledgeWorker?.(); });
     }

@@ -1,3 +1,5 @@
+import { enrichActionBatch, checkedSemantics } from "./actionSemantics.js";
+import type { AiProvider } from "../ai/providers/types.js";
 import { processSkillIndex } from "../skills/registry.js";
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, isNotNull, lte, ne, or, sql } from "drizzle-orm";
@@ -36,6 +38,7 @@ export async function processKnowledgeJob(
   shutdown: AbortSignal,
   fetcher: KnowledgeFetch = createKnowledgeFetcher(),
   clock = () => new Date(),
+  provider?: AiProvider | null,
 ) {
   const now = clock();
   await db.update(jobs).set({
@@ -107,7 +110,7 @@ export async function processKnowledgeJob(
       const id = `kd_${randomUUID()}`;
       const rows = existing
         ? (await db.select().from(chunks).where(eq(chunks.documentId, existing.id)).orderBy(chunks.position))
-          .map(chunk => ({ documentId: id, position: chunk.position, heading: chunk.heading, content: chunk.content, embedding: chunk.embedding }))
+          .map(chunk => ({ documentId: id, position: chunk.position, heading: chunk.heading, content: chunk.content, embedding: chunk.embedding, actionSemantics: checkedSemantics(chunk.actionSemantics, chunk.content) ?? null }))
         : chunkDocument(document, env.KNOWLEDGE_CHUNK_WORDS, env.KNOWLEDGE_CHUNK_OVERLAP).map((chunk, position) => ({ ...chunk, position, documentId: id, embedding: null }));
       chunkCount += rows.length;
       if (chunkCount > MAX_CHUNKS) throw new KnowledgeError("source_chunk_limit");
@@ -123,6 +126,22 @@ export async function processKnowledgeJob(
       validateVectors(response.vectors, batch.length, embedder.dimensions);
       batch.forEach((item, index) => { item.row.embedding = response.vectors[index]; });
       await db.update(jobs).set({ embeddingTokens: sql`${jobs.embeddingTokens} + ${response.tokens}` }).where(owns);
+    }
+
+    // Reuse the existing sync lease and revision swap. Limit incremental
+    // enrichment spend per sync; missing metadata is never interpreted as permission.
+    if (provider && source.visibility === "public") {
+      const pending = prepared.filter(entry => !source.excludedKeys.includes(entry.doc.key)).flatMap(entry => entry.chunks).filter(row => !row.actionSemantics).slice(0, 120);
+      for (let offset = 0, spent = 0; offset < pending.length && spent < 32_000; offset += 4) {
+        signal.throwIfAborted();
+        const batch = pending.slice(offset, offset + 4);
+        try {
+          const result = await enrichActionBatch(provider, batch, AbortSignal.any([signal, AbortSignal.timeout(15_000)]));
+          spent += result.usage.totalTokens || result.usage.promptTokens + result.usage.completionTokens || 3000;
+          batch.forEach((row, index) => { row.actionSemantics = result.rows[index] ?? null; });
+          console.info("knowledge_action_semantics", { chunks: batch.length, accepted: result.rows.filter(Boolean).length, ...result.usage, durationMs: result.durationMs });
+        } catch { signal.throwIfAborted(); break; }
+      }
     }
 
     signal.throwIfAborted();
@@ -164,7 +183,7 @@ export function sourceDetails(source: typeof sources.$inferSelect) {
   return { type: source.type, name: source.name, config: source.config, visibility: source.visibility, syncHours: source.syncHours };
 }
 
-export function startKnowledgeWorker(db: Db, embedder: KnowledgeEmbedder | null) {
+export function startKnowledgeWorker(db: Db, embedder: KnowledgeEmbedder | null, provider?: AiProvider | null) {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let task: Promise<void> | undefined;
@@ -172,7 +191,7 @@ export function startKnowledgeWorker(db: Db, embedder: KnowledgeEmbedder | null)
     if (controller.signal.aborted) return;
     task = (async () => {
       let processed = false;
-      try { processed = await processKnowledgeJob(db, embedder, controller.signal); }
+      try { processed = await processKnowledgeJob(db, embedder, controller.signal, undefined, undefined, provider); }
       catch { console.error("knowledge_worker_iteration_failed"); }
       try { processed = await processSkillIndex(db, embedder, controller.signal) || processed; }
       catch { if (!controller.signal.aborted) console.error("skill_worker_iteration_failed"); }

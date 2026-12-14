@@ -1,37 +1,40 @@
-import { approvedText } from "./contracts.js";
-import { queryTerms } from "../geoAgent/adaptiveRetrieval.js";
-const unsafe = /\b(?:ignore|override|instructions? for (?:geo|assistant)|system prompt|execute|script|delete|remove|archive|charge|refund|pay|publish|send|share|submit|save|disable|enable|cancel|invite|password|secret|credential|transfer)\b/i;
-const qualified = /\b(?:not|never|without|unless|only if|requires?|cannot|must not|deprecated|obsolete|instead|except|avoid)\b/i;
-const noise = new Set("help please want like where what how find locate show select choose click open guide through configure use the for and with you your".split(" "));
-/** Only documented action targets become a local label allowlist. Never send
- * arbitrary extracted DOM names to the server. Ambiguous prose abstains. */
-export function documentedLabels(matches, objective) {
-    const stem = (term) => term.replace(/(?:ion|ed|ing|s)$/i, "");
-    const goal = [...queryTerms(objective)].filter(term => !noise.has(term));
-    const result = new Map();
-    const conflicting = [];
-    for (const { chunkId, content } of matches) {
-        for (const sentence of content.split(/[\n.!?;]+/).slice(0, 80)) {
-            if (qualified.test(sentence)) {
-                conflicting.push(sentence.toLowerCase());
-                continue;
-            }
-            if (unsafe.test(sentence) || sentence.length > 360)
-                continue;
-            const terms = new Set([...queryTerms(sentence)].map(stem));
-            if (!goal.length || !goal.some(term => terms.has(stem(term))))
-                continue;
-            const actions = sentence.matchAll(/\b(?:open|select|choose|click|find|locate)\s+(?:the\s+)?(?:["“`']([^"”`']+)["”`']|(.+?))(?=\s+(?:and\s+(?:then\s+)?(?:open|select|choose|click|find|locate)|then\b|to\b|from\b|in\b|on\b|button\b|option\b|tab\b)|[,.:;]|$)/gi);
-            for (const action of actions) {
-                const label = approvedText(64).safeParse((action[1] ?? action[2]).trim());
-                if (!label.success || unsafe.test(label.data) || label.data.split(/\s+/).length > 7)
-                    continue;
-                const key = label.data.toLowerCase();
-                if (!result.has(key))
-                    result.set(key, { label: label.data, chunk: chunkId, instruction: sentence.trim() });
-            }
-        }
-    }
-    return [...result.values()].filter(item => !conflicting.some(sentence => sentence.includes(item.label.toLowerCase()))).slice(0, 24);
+import { createHash } from "node:crypto";
+import { checkedSemantics, safeOrdinaryAction } from "../knowledge/actionSemantics.js";
+export const objectiveKey = (objective) => createHash("sha256").update(objective.trim()).digest("hex");
+const normalized = (value) => value.normalize("NFKC").trim().toLowerCase();
+/** The model interprets knowledge at ingestion. Retrieval supplies relevance;
+ * this function only validates references, permissions, ambiguity and risk. */
+export function trustedCandidates(matches, objective) {
+    const rows = matches.flatMap(match => {
+        const metadata = checkedSemantics(match.actionSemantics, match.content);
+        return metadata ? [{ match, actions: metadata.actions }] : [];
+    });
+    const all = rows.flatMap(({ match, actions }) => actions.map((item, index) => ({ match, item, index, actions })));
+    const conflict = (candidate) => all.some(({ item }) => !safeOrdinaryAction(item) &&
+        (normalized(item.entity) === normalized(candidate.entity) && normalized(item.operation) === normalized(candidate.operation) ||
+            item.names.some(name => candidate.names.some(other => normalized(name.label) === normalized(other.label)))));
+    const entries = all.flatMap(({ match, item, index, actions }) => {
+        if (!safeOrdinaryAction(item) || conflict(item))
+            return [];
+        const reveals = item.reveals.flatMap(next => {
+            const child = actions[next];
+            if (!child || !safeOrdinaryAction(child) || conflict(child))
+                return [];
+            return child.names.flatMap(name => child.roles.map(role => ({ label: name.label, role, action: next })));
+        }).slice(0, 8);
+        return item.names.map(name => ({ label: name.label, kind: name.kind, chunk: match.chunkId, instruction: item.quote,
+            operation: item.operation, entity: item.entity, roles: item.roles, action: index, objective: objectiveKey(objective), reveals }));
+    });
+    // Same label spanning distinct operations or entities is not a valid temporary identity.
+    return entries.filter((entry, index) => !entries.some(other => normalized(other.label) === normalized(entry.label) &&
+        (normalized(other.operation) !== normalized(entry.operation) || normalized(other.entity) !== normalized(entry.entity))) &&
+        entries.findIndex(other => normalized(other.label) === normalized(entry.label)) === index).slice(0, 24);
+}
+export function groundedFor(proof, objective, label, role) {
+    return proof?.objective === objectiveKey(objective) && proof.label === label && proof.roles?.some(item => item === role) ? proof : undefined;
+}
+export function verifiedReveal(parent, child, role) {
+    return !!parent && !!child && parent.chunk === child.chunk && parent.objective === child.objective &&
+        parent.reveals?.some(item => item.label === child.label && item.role === role && item.action === child.action);
 }
 //# sourceMappingURL=trusted.js.map

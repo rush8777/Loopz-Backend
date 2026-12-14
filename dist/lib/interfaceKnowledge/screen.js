@@ -2,12 +2,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { geoAgentConversations as conversations } from "../../db/schema.js";
 import { devInterfaceRoute, MAX_SCREEN_BYTES, observationInput } from "./contracts.js";
+import { groundedFor } from "./trusted.js";
 import { isInterfaceDevUrl } from "./pageUrl.js";
 export const SCREEN_CONSENT_MS = 20 * 60_000;
 export const SCREEN_TICKET_MS = 15_000;
 const reference = (ticket, id) => createHash("sha256").update(JSON.stringify([ticket, id])).digest("hex").slice(0, 32);
 const devObservationInput = observationInput.extend({ page: devInterfaceRoute });
-export async function consumeScreen(db, conversation, raw, page, requestId, now) {
+export async function consumeScreen(db, conversation, raw, page, requestId, now, objective) {
     const access = conversation.screenAccess;
     if (!access || !raw || conversation.guidanceRevokedAt || !page.active.liveEnabled || access.pageId !== page.id
         || access.expiresAt <= now || access.revision !== page.revision || !access.ticket || !access.ticketExpiresAt || access.ticketExpiresAt <= now
@@ -51,7 +52,8 @@ export async function consumeScreen(db, conversation, raw, page, requestId, now)
     const grounding = {};
     const prior = currentDiscovered(access, page);
     for (const control of data.discovered ?? []) {
-        const proof = access.trustedLabels?.find(item => item.label === control.label);
+        const rawProof = access.trustedLabels?.find(item => item.label === control.label);
+        const proof = rawProof && groundedFor(rawProof, objective ?? "", control.label, control.role);
         if (control.ordinary ? !page.active.ordinaryDiscovery || !proof || data.complete === false || control.selector
             || !["button", "combobox", "option", "tab", "menuitem"].includes(control.role)
             : !control.selector?.startsWith('[data-movcues-target="'))
@@ -74,10 +76,11 @@ export async function consumeScreen(db, conversation, raw, page, requestId, now)
     const [updated] = await db.update(conversations).set({ screenAccess: {
             consent: access.consent, pageId: access.pageId, revision: access.revision, expiresAt: access.expiresAt,
             ...(access.scope && { scope: access.scope }),
+            ...(access.trustedContext && { trustedContext: access.trustedContext }),
             ...(discovered.length && { discovery: { pageId: page.id, revision: page.revision, expiresAt: now + 60_000, elements: discovered, grounding } }),
         } }).where(and(eq(conversations.id, conversation.id), sql `json_extract(${conversations.screenAccess}, '$.ticket') = ${access.ticket}`))
         .returning({ id: conversations.id });
-    return updated ? { elements, structure: data.structure ?? [], discovered, grounding } : undefined;
+    return updated ? { elements, structure: data.structure ?? [], discovered, grounding, trustedContext: access.trustedContext } : undefined;
 }
 export function readPolicy(page, ticket, trustedLabels = []) {
     return { page: page.route, revision: page.revision, mode: page.active.mode,
