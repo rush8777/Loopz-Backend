@@ -1,5 +1,5 @@
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
-import type { Db } from "../../db/client.js";
+import type { DbExecutor as Db } from "../../db/client.js";
 import { knowledgeChunks as chunks, knowledgeDocuments as documents, knowledgeSources as sources } from "../../db/schema.js";
 import { validateVectors, type KnowledgeEmbedder } from "./embeddings.js";
 

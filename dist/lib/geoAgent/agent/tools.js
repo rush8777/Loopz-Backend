@@ -1,3 +1,4 @@
+import { documentedLabels } from "../../interfaceKnowledge/trusted.js";
 import { z } from "zod";
 import { shortestPaths } from "../../interfaceKnowledge/navigation.js";
 import { currentPublicChunk } from "../../knowledge/retrieval.js";
@@ -53,6 +54,15 @@ export function agentTools(options, signal) {
             && (!target.element.selectors.length || other.selectors.some(selector => target.element.selectors.includes(selector)))).length === 1;
     const verifiedDestination = (target, navigation) => target.element.destination
         ? navigation?.routes.get(target.element.destination) ?? undefined : undefined;
+    const ground = (target) => {
+        const proof = target.page.grounding?.[target.element.id];
+        return proof && documentedLabels([{ chunkId: proof.chunk, content: proof.instruction }], options.question)
+            .some(item => item.label === proof.label) ? proof : undefined;
+    };
+    const currentGround = async (target) => {
+        const proof = ground(target);
+        return !!proof && await liveAllowed() && await currentPublicChunk(db, { ...scope, sourceIds: config.sourceIds }, proof.chunk);
+    };
     const mayOfferHighlight = () => !!screen?.available && access.canStart && !access.hasActiveGuidance;
     const controlData = (target, navigation, live = false, initial = false) => {
         const { page, element } = target;
@@ -61,7 +71,8 @@ export function agentTools(options, signal) {
         const label = element.label;
         const discovered = page.discoveredIds?.has(element.id) === true;
         const approvedDescription = element.semantic?.evidence.kind === "destination" && !destination ? "" : evidenceDescription(element);
-        const description = initial ? excerpt(approvedDescription, 160) : approvedDescription;
+        const documented = discovered ? ground(target) : undefined;
+        const description = documented?.instruction ?? (initial ? excerpt(approvedDescription, 160) : approvedDescription);
         const text = [discovered ? `${label} is a temporarily observed ${element.role} on ${page.name}.` : `${label} is an approved ${element.role} on ${page.name}.`,
             element.parentLabel && `It is under ${element.parentLabel}.`, element.region && `Its approved position is ${element.region}.`,
             destination && `${label} opens ${destination.name}.`, description].filter(Boolean).join(" ");
@@ -74,12 +85,15 @@ export function agentTools(options, signal) {
             observation.selected !== undefined && `${label} is ${observation.selected ? "selected" : "unselected"}.`].filter(Boolean).join(" ");
         const reference = elements.add(key, target);
         const proof = evidence.add(key + (initial ? "/summary" : "/approved"), { text, ...(discovered && { live: true, current: liveAllowed }) });
-        const highlightable = mayOfferHighlight() && currentPage(page) && eligibleHighlight(target) &&
+        const highlightable = (!discovered || !!documented || element.selectors.length > 0 && !page.definition.ordinaryDiscovery) && mayOfferHighlight() && currentPage(page) && eligibleHighlight(target) &&
             (!element.destination || !!destination) && observation?.enabled !== false;
         if (currentPage(page))
             actionEvidence.set(proof, { type: "start_task", target: reference });
+        const knowledgeEvidence = documented && evidence.add(key + "/knowledge", { text: documented.instruction, current: () => currentGround(target) });
+        if (knowledgeEvidence)
+            actionEvidence.set(knowledgeEvidence, { type: "start_task", target: reference });
         const details = { ref: reference, evidence: proof, label, role: element.role,
-            description, parent: element.parentLabel, region: element.region, highlightable, ...(discovered && { source: "temporary_live" }) };
+            description, parent: element.parentLabel, region: element.region, highlightable, ...(discovered && { source: "temporary_live", ...(knowledgeEvidence && { knowledgeEvidence }) }) };
         return { ...details, ...(initial ? {} : { page: pageData(page) }),
             destination: destination ? { verified: true, ...pageData(destination) } : element.role === "link" ? { verified: false } : undefined,
             ...(observation && liveText && { live: { observed: true, position: observation.position, enabled: observation.enabled,
@@ -300,13 +314,17 @@ export function agentTools(options, signal) {
         if (!access.canStart || !page)
             return errors("workflow_unavailable");
         const selected = input.steps.map(step => elements.get(step.element));
-        if (selected.some(target => !target || target.page.discoveredIds?.has(target.element.id) || !eligibleHighlight(target)) || !currentPage(selected[0].page))
+        if (selected.some(target => !target || !eligibleHighlight(target)) || !currentPage(selected[0].page))
             return errors("invalid_reference");
         const navigation = selected.some(target => target?.element.destination) ? await graph() : undefined;
         const steps = [];
         for (let i = 0; i < selected.length; i++) {
             const target = selected[i];
             const next = selected[i + 1];
+            const temporary = target.page.discoveredIds?.has(target.element.id);
+            const knowledge = temporary ? ground(target) : undefined;
+            if (temporary && !await currentGround(target))
+                return errors("invalid_reference");
             const destination = verifiedDestination(target, navigation);
             // Infer only the same approved dependency that an explicit reveal would validate.
             // Do not require a redundant model argument for a verified adjacent transition.
@@ -343,7 +361,7 @@ export function agentTools(options, signal) {
                 completion = { type: "observe" };
             }
             steps.push({ page: target.page.id, revision: target.page.revision, control: target.element.id,
-                instruction: `Use “${target.element.label}” on ${target.page.name}.`, completion });
+                instruction: `Use “${target.element.label}” on ${target.page.name}.`, completion, ...(knowledge && { knowledge: knowledge.chunk, temporary: { label: target.element.label, role: target.element.role, container: target.element.container, selectors: target.element.selectors } }) });
         }
         const key = JSON.stringify(input);
         const proof = evidence.add(key, { text: steps.map(step => step.instruction).join(" ") });
@@ -388,13 +406,15 @@ export function agentTools(options, signal) {
                 const discovered = target.page.discoveredIds?.has(target.element.id);
                 const disabled = observed(target)?.enabled === false;
                 const fresh = discovered || disabled ? await liveAllowed() : false;
-                return (!discovered || fresh) && !(disabled && fresh);
+                return (!discovered || fresh) && !(disabled && fresh) && (!discovered || target.element.selectors.length > 0 && !target.page.definition.ordinaryDiscovery || await currentGround(target));
             };
             if (!await validate())
                 return;
             const navigation = target.element.destination ? await graph() : undefined;
             const location = intent === "locate_element" || action.type === "highlight_element" && intent !== "guide_workflow";
-            if (!location && target.page.discoveredIds?.has(target.element.id))
+            const temporary = target.page.discoveredIds?.has(target.element.id);
+            const knowledge = temporary ? ground(target) : undefined;
+            if (temporary && (!location || !target.element.selectors.length || knowledge || target.page.definition.ordinaryDiscovery) && !await currentGround(target))
                 return;
             const finish = action.type === "start_task" ? action.completion : undefined;
             if (finish && (location || finish === "selected" && !["option", "tab"].includes(target.element.role) ||
@@ -407,7 +427,7 @@ export function agentTools(options, signal) {
             const completion = location ? { type: "manual" } : destination ? { type: "route", destination: destination.id } : finish && finish !== "destination" ? { type: finish }
                 : ["button", "menuitem", "tab", "combobox", "link", "option", "checkbox", "radio", "switch"].includes(target.element.role) ? { type: "observe" } : { type: "manual" };
             const plan = { evidence: proof, instruction, task: { kind: "workflow", ...(location ? { location: true } : finish ? {} : { partial: true }),
-                    steps: [{ page: target.page.id, revision: target.page.revision, control: target.element.id, instruction, completion }] } };
+                    steps: [{ page: target.page.id, revision: target.page.revision, control: target.element.id, instruction, completion, ...(knowledge && { knowledge: knowledge.chunk, temporary: { label: target.element.label, role: target.element.role, container: target.element.container, selectors: target.element.selectors } }) }] } };
             return { type: "start_task", name: target.element.label, evidence: proof, plan, target, validate };
         }
         if (action.type === "start_guide") {
@@ -462,7 +482,7 @@ export function agentTools(options, signal) {
         const candidates = page.definition.elements.filter(item => item.readable && item.category !== "Content")
             .map(element => ({ pageId: page.id, element, lexical: elementRank(terms, element) }));
         const semantic = candidates.some(({ element }) => strongInterfaceMatch(terms, element)) ? undefined
-            : await searchSemantics(options.question, candidates, signal);
+            : await searchSemantics(options.question, candidates.filter(({ element }) => !page.discoveredIds?.has(element.id)), signal);
         candidates.sort((a, b) => (b.lexical + (semantic?.get(b.element) ?? 0) - Number(page.discoveredIds?.has(b.element.id) ?? false)) - (a.lexical + (semantic?.get(a.element) ?? 0) - Number(page.discoveredIds?.has(a.element.id) ?? false)));
         const selected = candidates.slice(0, 8);
         const navigation = selected.some(({ element, lexical }) => element.destination && lexical > 0) ? await graph() : undefined;
@@ -479,7 +499,7 @@ export function agentTools(options, signal) {
     }
     async function initialContext() {
         const currentPage = await initialPage();
-        const confident = page?.definition.elements.some(element => element.readable && strongInterfaceMatch(initialTerms, element));
+        const confident = page?.definition.elements.some(element => element.readable && !page.discoveredIds?.has(element.id) && strongInterfaceMatch(initialTerms, element));
         const progressResult = access.hasActiveGuidance || options.productContext || options.continuation ? await progress() : undefined;
         // Use the same registered searches and cache as progressive tool expansion.
         // An obvious interface match can proceed without speculative document retrieval.
@@ -490,7 +510,8 @@ export function agentTools(options, signal) {
             const result = await execute({ id: "initial-" + name, name, arguments: { query, limit: count } }, false);
             return "items" in result ? result.items : undefined;
         };
-        const [knowledge, skills] = !confident && access.permitted ? await Promise.all([
+        const grounded = currentPage?.controls.some(control => "knowledgeEvidence" in control);
+        const [knowledge, skills] = !confident && !grounded && access.permitted ? await Promise.all([
             config.sourceIds.length ? lookup("search_knowledge", 2) : undefined,
             !options.continuation && config.guidance?.enabled && config.skillIds?.length ? lookup("search_skills", 2) : undefined,
         ]) : [];

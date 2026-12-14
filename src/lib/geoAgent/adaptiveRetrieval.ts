@@ -1,6 +1,6 @@
 import { retrieveKnowledge, type KnowledgeQuery } from "../knowledge/retrieval.js";
 import type { KnowledgeEmbedder } from "../knowledge/embeddings.js";
-import type { Db } from "../../db/client.js";
+import type { DbExecutor as Db } from "../../db/client.js";
 
 export function queryTerms(text: string) {
   return new Set(text.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []);

@@ -46,28 +46,46 @@ export async function consumeScreen(db, conversation, raw, page, requestId, now)
     const enabled = page.active.mode === "live" && page.active.discoverEnabled;
     if (data.discovered?.length && !enabled)
         return undefined;
-    const locators = new Set();
+    const identities = new Set();
     const discovered = [];
+    const grounding = {};
+    const prior = currentDiscovered(access, page);
     for (const control of data.discovered ?? []) {
-        if (locators.has(control.selector) || page.active.elements.some(element => element.selectors.includes(control.selector)))
+        const proof = access.trustedLabels?.find(item => item.label === control.label);
+        if (control.ordinary ? !page.active.ordinaryDiscovery || !proof || data.complete === false || control.selector
+            || !["button", "combobox", "option", "tab", "menuitem"].includes(control.role)
+            : !control.selector?.startsWith('[data-movcues-target="'))
             return undefined;
-        locators.add(control.selector);
-        const element = { id: randomUUID(), label: control.label, role: control.role,
-            category: "Controls", description: "", readable: true, selectors: [control.selector] };
+        const key = JSON.stringify([control.role, control.label, control.selector ?? ""]);
+        if (identities.has(key) || page.active.elements.some(element => element.selectors.includes(control.selector ?? "") ||
+            element.label.toLowerCase() === control.label.toLowerCase() && element.role === control.role))
+            return undefined;
+        identities.add(key);
+        const previous = prior.find(element => element.role === control.role && element.label === control.label
+            && element.selectors[0] === control.selector && element.container === control.container && (!control.ordinary || access.discovery?.grounding?.[element.id]?.chunk === proof?.chunk));
+        const element = { id: previous?.id ?? randomUUID(), label: control.label, role: control.role,
+            category: "Controls", description: "", readable: true, selectors: control.selector ? [control.selector] : [], ...(control.container && { container: control.container }) };
+        if (proof)
+            grounding[element.id] = proof;
         discovered.push(element);
-        elements.push({ id: element.id });
+        elements.push({ id: element.id, ...(control.selected !== undefined && ["option", "tab"].includes(control.role) && { selected: control.selected }),
+            ...(control.expanded !== undefined && ["button", "combobox", "tab", "menuitem"].includes(control.role) && { expanded: control.expanded }) });
     }
     const [updated] = await db.update(conversations).set({ screenAccess: {
             consent: access.consent, pageId: access.pageId, revision: access.revision, expiresAt: access.expiresAt,
             ...(access.scope && { scope: access.scope }),
-            ...(discovered.length && { discovery: { pageId: page.id, revision: page.revision, expiresAt: now + 60_000, elements: discovered } }),
+            ...(discovered.length && { discovery: { pageId: page.id, revision: page.revision, expiresAt: now + 60_000, elements: discovered, grounding } }),
         } }).where(and(eq(conversations.id, conversation.id), sql `json_extract(${conversations.screenAccess}, '$.ticket') = ${access.ticket}`))
         .returning({ id: conversations.id });
-    return updated ? { elements, structure: data.structure ?? [], discovered } : undefined;
+    return updated ? { elements, structure: data.structure ?? [], discovered, grounding } : undefined;
 }
-export function readPolicy(page, ticket) {
+export function readPolicy(page, ticket, trustedLabels = []) {
     return { page: page.route, revision: page.revision, mode: page.active.mode,
         ...(page.active.mode === "live" && page.active.discoverEnabled && { discovery: true }),
+        ...(page.active.mode === "live" && page.active.discoverEnabled && page.active.ordinaryDiscovery && {
+            ordinaryLabels: trustedLabels.map(item => item.label),
+            excluded: page.active.elements.filter(element => !element.readable).map(({ label, role, selectors }) => ({ label, role, selectors })),
+        }),
         elements: page.active.elements.filter(element => element.readable)
             .map(({ id, role, label, selectors, container }) => ({ id: reference(ticket, id), role, label, selectors, container })) };
 }
@@ -75,6 +93,6 @@ export function currentDiscovered(access, page) {
     const snapshot = access?.discovery;
     return page.active.liveEnabled && page.active.mode === "live" && page.active.discoverEnabled && snapshot?.pageId === page.id &&
         snapshot.revision === page.revision && snapshot.expiresAt > Date.now() && access.expiresAt > Date.now()
-        ? snapshot.elements : [];
+        ? snapshot.elements.filter(element => element.selectors.length || page.active.ordinaryDiscovery) : [];
 }
 //# sourceMappingURL=screen.js.map
