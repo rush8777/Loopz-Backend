@@ -1,3 +1,4 @@
+import { currentPublicChunk } from "../lib/knowledge/retrieval.js";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { and, eq, gt, inArray, lt, lte, sql } from "drizzle-orm";
@@ -58,7 +59,7 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
   async function enrich(reply: FastifyReply, page: InterfacePage, elements: InterfaceElement[],
     finish: (result: Awaited<ReturnType<typeof enrichInterfaceDescriptions>> & { tokens: number }) => Promise<unknown>) {
     if (!provider) return reply.code(503).send({ error: "interface_provider_unavailable" });
-    if (!elements.length) return finish({ suggestions: [], uncertain: [], version: page.version, tokens: 0 });
+    if (!elements.length) return finish({ suggestions: [], uncertain: [], diagnostics: [], version: page.version, tokens: 0 });
     const day = new Date().toISOString().slice(0, 10);
     const reserved = ENRICHMENT_RESERVATION;
     if (env.GEO_AGENT_DAILY_TOKEN_LIMIT < reserved) return reply.code(429).send({ error: "geo_agent_daily_limit" });
@@ -296,7 +297,7 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
         const prior = byId.get(id);
         if (!prior || changes.has(id)) return reply.code(400).send({ error: "invalid_interface_request" });
         const next = { ...prior, description, semantic: ai?.semantic, descriptionEdited: ai ? undefined : true as const };
-        if (ai && (!currentSemantics(next) || !timingSafeEqual(Buffer.from(ai.proof, "hex"),
+        if (ai && (ai.semantic.evidence.kind === "documentation" && !await currentPublicChunk(db, { orgId: record.page.orgId, siteId: record.page.siteId }, ai.semantic.evidence.id) || !currentSemantics(next) || !timingSafeEqual(Buffer.from(ai.proof, "hex"),
           scannerProof(record.session.tokenHash, record.page, id, description, ai.semantic)))) {
           return reply.code(400).send({ error: "invalid_interface_suggestion" });
         }

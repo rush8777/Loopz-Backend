@@ -5,7 +5,7 @@ import { validateVectors, type KnowledgeEmbedder } from "./embeddings.js";
 
 export type KnowledgeScope = { orgId: string; siteId: string };
 export type KnowledgeQuery = KnowledgeScope & {
-  question: string; sourceIds?: string[]; publicOnly?: boolean; topK: number; signal?: AbortSignal;
+  question: string; sourceIds?: string[]; publicOnly?: boolean; includeActionSemantics?: boolean; topK: number; signal?: AbortSignal;
 };
 const commonWords = new Set(["how", "what", "when", "where", "would", "could", "should", "about", "the", "and", "that", "this", "are", "can", "does", "have", "with", "from", "into", "for", "you", "your", "find", "please", "need", "want", "help", "trying", "just", "show", "mine", "some", "tell"]);
 
@@ -39,7 +39,7 @@ export async function retrieveKnowledge(db: Db, embedder: KnowledgeEmbedder | nu
     .map(word => word.length > 4 && !/(?:ss|us|is)$/.test(word)
       ? word.replace(/(?:ches|shes|xes|zes|sses|s)$/, ending => ending.slice(0, ending.length === 1 ? -1 : -2))
       : word))].slice(0, 16);
-  const terms = words.map(word => sql`(CASE WHEN instr(lower(${documents.title} || ' ' || coalesce(${chunks.heading}, '')), ${word}) > 0 THEN 2.0 WHEN instr(lower(${chunks.content}), ${word}) > 0 THEN 1.0 ELSE 0.0 END)`);
+  const terms = words.map(word => sql`(CASE WHEN instr(lower(${documents.title} || ' ' || coalesce(${chunks.heading}, '')), ${word}) > 0 THEN 2.0 WHEN instr(lower(${chunks.content}), ${word}) > 0 THEN 1.0 WHEN ${query.includeActionSemantics ? 1 : 0} = 1 AND instr(lower(coalesce(${chunks.actionSemantics}, '')), ${word}) > 0 THEN 1.0 ELSE 0.0 END)`);
   const lexical = sql<number>`(${terms.length ? sql.join(terms, sql` + `) : sql`0.0`})`;
   const limit = Math.min(query.topK * 4, 48);
   const model = sql`json_extract(${sources.embeddingKey}, '$[0]')`;

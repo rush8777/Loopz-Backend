@@ -1,3 +1,4 @@
+import { currentPublicChunk } from "../lib/knowledge/retrieval.js";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { and, eq, gt, inArray, lt, lte, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -51,7 +52,7 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
         if (!provider)
             return reply.code(503).send({ error: "interface_provider_unavailable" });
         if (!elements.length)
-            return finish({ suggestions: [], uncertain: [], version: page.version, tokens: 0 });
+            return finish({ suggestions: [], uncertain: [], diagnostics: [], version: page.version, tokens: 0 });
         const day = new Date().toISOString().slice(0, 10);
         const reserved = ENRICHMENT_RESERVATION;
         if (env.GEO_AGENT_DAILY_TOKEN_LIMIT < reserved)
@@ -311,7 +312,7 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
                 if (!prior || changes.has(id))
                     return reply.code(400).send({ error: "invalid_interface_request" });
                 const next = { ...prior, description, semantic: ai?.semantic, descriptionEdited: ai ? undefined : true };
-                if (ai && (!currentSemantics(next) || !timingSafeEqual(Buffer.from(ai.proof, "hex"), scannerProof(record.session.tokenHash, record.page, id, description, ai.semantic)))) {
+                if (ai && (ai.semantic.evidence.kind === "documentation" && !await currentPublicChunk(db, { orgId: record.page.orgId, siteId: record.page.siteId }, ai.semantic.evidence.id) || !currentSemantics(next) || !timingSafeEqual(Buffer.from(ai.proof, "hex"), scannerProof(record.session.tokenHash, record.page, id, description, ai.semantic)))) {
                     return reply.code(400).send({ error: "invalid_interface_suggestion" });
                 }
                 changes.set(id, next);

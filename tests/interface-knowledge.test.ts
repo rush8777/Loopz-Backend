@@ -209,7 +209,12 @@ describe("approved interface registry", () => {
       expect(source.statusCode, source.body).toBe(201);
       expect(await processKnowledgeJob(ctx.db, null, AbortSignal.timeout(4000))).toBe(true);
       ctx.generate.mockImplementation(async ({ prompt }) => {
-        const { evidence } = JSON.parse(prompt);
+        const payload = JSON.parse(prompt);
+        if (payload.purpose === "interface_description_verification") return {
+          text: JSON.stringify({ verdicts: payload.proposals.map((row: { control: number; evidence: number }) => ({ control: row.control, evidence: row.evidence, accepted: true })) }),
+          provider: "mock", model: "fixture", usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 },
+        };
+        const { evidence } = payload;
         const proof = evidence.find((row: { text: string }) => row.text === description);
         return { text: JSON.stringify({ suggestions: [{ control: 1, evidence: proof.n, description, goals: ["Collaborate with teammates"] }] }),
           model: "fixture", provider: "mock", usage: { promptTokens: 240, completionTokens: 70, totalTokens: 310 } };
@@ -236,12 +241,15 @@ describe("approved interface registry", () => {
       // The endpoint retains its three requests per minute limit even for invalid requests.
       const enriched = await editor("enrich", batch);
       expect(enriched.statusCode, enriched.body).toBe(200);
-      expect(enriched.json().tokens).toBe(310);
+      expect(enriched.json().tokens).toBe(380);
       const [{ semantic, proof }] = enriched.json().suggestions;
       const change = { id, description, ai: { semantic, proof } };
       const other = await exchange();
       expect((await editor("descriptions", { version: 2, changes: [change] }, other.token)).statusCode).toBe(400);
       expect((await editor("descriptions", { version: 2, changes: [{ ...change, description: "Deletes all workspace members." }] })).statusCode).toBe(400);
+      await ctx.db.update(knowledgeSources).set({ enabled: false }).where(eq(knowledgeSources.id, source.json().source.id));
+      expect((await editor("descriptions", { version: 2, changes: [change] })).statusCode).toBe(400);
+      await ctx.db.update(knowledgeSources).set({ enabled: true }).where(eq(knowledgeSources.id, source.json().source.id));
       expect((await editor("descriptions", { version: 2, changes: [change] })).statusCode).toBe(200);
       expect((await editor("descriptions", { version: 2, changes: [change] })).statusCode).toBe(409);
       const afterAi = (await admin("GET", url)).json().page;
@@ -291,6 +299,10 @@ describe("approved interface registry", () => {
       const activeBefore = (await request("GET", url)).json().page.active;
       ctx.generate.mockImplementation(async input => {
         const batch = JSON.parse(input.prompt);
+        if (batch.purpose === "interface_description_verification") return {
+          text: JSON.stringify({ verdicts: batch.proposals.map((row: { control: number; evidence: number }) => ({ control: row.control, evidence: row.evidence, accepted: row.control === 1 })) }),
+          provider: "mock", model: "fixture", usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 },
+        };
         expect(batch.controls.map((control: { parent: string }) => control.parent)).toEqual(["Workspace members", "Billing"]);
         expect(input.prompt).not.toMatch(/secretly deletes|Private command/);
         const proof = batch.evidence.find((row: { text: string }) => row.text === description);
@@ -308,15 +320,15 @@ describe("approved interface registry", () => {
       expect(result.suggestions).toEqual([expect.objectContaining({ id: invite.id, description,
         semantic: expect.objectContaining({ evidence: expect.objectContaining({ kind: "documentation" }) }) })]);
       expect(result.uncertain).toEqual([unknown.id]);
-      expect(ctx.generate).toHaveBeenCalledTimes(1);
-      expect(embedding).toHaveBeenCalledTimes(2); // one batch retrieval and one batch indexing call
+      expect(ctx.generate).toHaveBeenCalledTimes(2); // synthesis plus verification of novel goal phrases
+      expect(embedding).toHaveBeenCalledTimes(3); // shared retrieval, uncovered Billing fallback, indexing
       expect(await ctx.db.select().from(interfaceEmbeddings)).toHaveLength(1);
       const unsaved = (await request("GET", url)).json().page;
       expect(unsaved.active).toEqual(activeBefore);
       expect(unsaved.draft.elements[0].description).toBe(invite.description);
       const repeated = await request("POST", url + "/enrich", { version: 3, ids: [invite.id, unknown.id] });
       expect(repeated.statusCode, repeated.body).toBe(200);
-      expect(embedding).toHaveBeenCalledTimes(3); // unchanged semantic text reused the stored vector
+      expect(embedding).toHaveBeenCalledTimes(5); // shared + targeted lookup; unchanged semantic text reused the stored vector
       const saved = await request("PATCH", url, { version: 3, draft: { ...unsaved.draft, elements: [
         { ...invite, ...result.suggestions[0] }, manual, unknown, hidden,
       ] } });

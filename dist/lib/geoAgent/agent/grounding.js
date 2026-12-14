@@ -45,7 +45,7 @@ const opposite = /\b(?:not|never|without|cannot|disabled|closed|failed|private|u
 const consequential = /\b(?:delete|remove|archive|charge|refund|pay|publish|send|share|export|disable|enable|cancel|completed|succeeded|failed|automatically|always|never|new)\b/gi;
 const liveWording = /\b(?:currently|right now|on (?:your|the current) screen|you(?:’|')re on|appears (?:open|closed|enabled|disabled))\b/i;
 const unsafeMarkup = /[<>\x00-\x09\x0b-\x1f]|\b(?:https?|javascript|mailto|data):|\]\(|\[\[/iu;
-function supported(text, evidence) {
+export function supported(text, evidence) {
     const haystack = evidence.map(item => item.text).join(" ");
     const available = words(haystack);
     const significant = words(text).filter(word => !common.has(word) && word.length > 2);

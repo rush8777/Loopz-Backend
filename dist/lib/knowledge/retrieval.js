@@ -26,7 +26,7 @@ export async function retrieveKnowledge(db, embedder, query) {
             .map(word => word.length > 4 && !/(?:ss|us|is)$/.test(word)
             ? word.replace(/(?:ches|shes|xes|zes|sses|s)$/, ending => ending.slice(0, ending.length === 1 ? -1 : -2))
             : word))].slice(0, 16);
-    const terms = words.map(word => sql `(CASE WHEN instr(lower(${documents.title} || ' ' || coalesce(${chunks.heading}, '')), ${word}) > 0 THEN 2.0 WHEN instr(lower(${chunks.content}), ${word}) > 0 THEN 1.0 ELSE 0.0 END)`);
+    const terms = words.map(word => sql `(CASE WHEN instr(lower(${documents.title} || ' ' || coalesce(${chunks.heading}, '')), ${word}) > 0 THEN 2.0 WHEN instr(lower(${chunks.content}), ${word}) > 0 THEN 1.0 WHEN ${query.includeActionSemantics ? 1 : 0} = 1 AND instr(lower(coalesce(${chunks.actionSemantics}, '')), ${word}) > 0 THEN 1.0 ELSE 0.0 END)`);
     const lexical = sql `(${terms.length ? sql.join(terms, sql ` + `) : sql `0.0`})`;
     const limit = Math.min(query.topK * 4, 48);
     const model = sql `json_extract(${sources.embeddingKey}, '$[0]')`;
