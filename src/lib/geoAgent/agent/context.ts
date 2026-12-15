@@ -19,6 +19,7 @@ export type AgentOptions = {
   trustedContext?: import("../../interfaceKnowledge/trusted.js").TrustedContext;
   history: readonly { question: string; message: string }[];
   signal: AbortSignal;
+  localTrace?: import("../localTrace.js").GeoLocalTrace;
   onDelta(text: string): void;
   page?: AgentPage;
   navigation?: () => Promise<NavigationGraph>;

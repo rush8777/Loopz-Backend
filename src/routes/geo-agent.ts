@@ -8,6 +8,8 @@ import { canHighlight, highlightAction, highlightId } from "../lib/geoAgent/high
 import { consumeScreen, currentDiscovered, readPolicy, SCREEN_CONSENT_MS, SCREEN_TICKET_MS } from "../lib/interfaceKnowledge/screen.js";
 import { evidenceDescription } from "../lib/interfaceKnowledge/semantics.js";
 import { currentInterfacePage } from "../lib/interfaceKnowledge/registry.js";
+import { isInterfaceDevUrl } from "../lib/interfaceKnowledge/pageUrl.js";
+import { createGeoLocalTrace } from "../lib/geoAgent/localTrace.js";
 import { acceptGuidance, guidanceAction, guidanceClaim, guidanceEvent, liveGuidanceStates, recommendationDurationMs } from "../lib/geoAgent/guidanceContract.js";
 import { createGuidance, entryDecision, guidanceDelivery, guidanceStatus, guideForRuntime, latestGuidance, resolveGuidanceGuide, sessionLive, sessionScope } from "../lib/geoAgent/guidance.js";
 import { matchesRules } from "../lib/pages/pageMatcher.js";
@@ -713,13 +715,31 @@ export function registerGeoAgentRoutes(
 
     routes.post("/conversations", { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }, async (request, reply) => {
       const runtime = await authorize(request);
+      const input = z.object({ transfer: z.object({ from: z.string().min(1).max(80), to: z.uuid(), consent: z.uuid() })
+        .refine(({ from, to }) => from !== to).optional() }).parse(request.body ?? {});
       const now = new Date();
-      const [conversation] = await db.insert(conversations).values({
-        id: randomUUID(), siteId: runtime.agent.site.id, experienceId: runtime.agent.experience.id,
+      const values = {
+        id: input.transfer?.to ?? randomUUID(), siteId: runtime.agent.site.id, experienceId: runtime.agent.experience.id,
         versionId: runtime.agent.version.id, owner: runtime.claims.sub, createdAt: now, updatedAt: now, expiresAt: expiresAt(now),
-      }).returning({ id: conversations.id });
+      };
+      const [conversation] = input.transfer ? await runEntitlementTransaction(db, async tx => {
+        const transfer = input.transfer!;
+        const [existing] = await tx.select().from(conversations).where(conversationScope(runtime, transfer.to, now)).limit(1);
+        if (existing) return [existing];
+        const [previous] = await tx.select().from(conversations).where(conversationScope(runtime, transfer.from, now)).limit(1);
+        const consent = previous && siteScreenConsent(previous.screenAccess, previous.guidanceRevokedAt);
+        const access = previous?.screenAccess;
+        if (!access || !consent || consent.consent !== transfer.consent) return tx.insert(conversations).values(values).returning();
+        // Move the grant without carrying page observations or extending its lifetime.
+        await tx.update(conversations).set({ screenAccess: null }).where(conversationScope(runtime, transfer.from, now));
+        return tx.insert(conversations).values({ ...values, screenAccess: {
+          pageId: access.pageId, revision: access.revision, scope: "site", consent: randomUUID(),
+          expiresAt: Math.min(consent.expiresAt, runtime.claims.exp * 1000, values.expiresAt.getTime()),
+        } }).returning();
+      }) : await db.insert(conversations).values(values).returning();
       await event(runtime, "geo_agent_conversation_started", conversation.id).catch(() => {});
-      return reply.code(201).send({ conversationId: conversation.id, screen: await availableScreen(runtime, (request.query as { url: string }).url) });
+      return reply.code(201).send({ conversationId: conversation.id, screen: await availableScreen(runtime, (request.query as { url: string }).url),
+        ...(input.transfer && { screenConsent: siteScreenConsent(conversation.screenAccess, conversation.guidanceRevokedAt) }) });
     });
 
     routes.get("/conversations/:conversationId", async request => {
@@ -953,7 +973,10 @@ export function registerGeoAgentRoutes(
             definition: { ...interfacePage.active, elements: [...interfacePage.active.elements, ...temporary] },
             discoveredIds: new Set(temporary.map(element => element.id)), grounding: observed?.data.grounding } : undefined;
           const taskActive = !!adaptiveTask && !acceptsNewTask(adaptiveTask);
+          const localTrace = request.headers["x-geo-local-trace"] === "1" && isInterfaceDevUrl(new URL(browserUrl))
+            ? createGeoLocalTrace() : undefined;
           const result = await answerFromKnowledge({
+            localTrace,
             db, scope: { orgId: agent.site.orgId, siteId: agent.site.id }, config: revoked ? { ...agent.definition.geoAgent, sourceIds: [] } : agent.definition.geoAgent, provider, embedder,
             question, trustedContext: observed?.data.trustedContext, history, productContext, page: current, signal,
             navigation: current ? async () => buildNavigationGraph(await taskPages(db, runtime, current.route)) : undefined,
@@ -1042,6 +1065,8 @@ export function registerGeoAgentRoutes(
             }
             const issued = answer.actions.length > 0;
             const rejectedAtIssuance = result.actionDecision.outcome === "interactive" && !issued;
+            localTrace?.record("action_issuance", { issued, rejectedAtIssuance, plan: result.taskPlan?.kind,
+              actionTypes: answer.actions.map(action => action.type), requiresScreen: !!answer.requiresScreen });
             if (rejectedAtIssuance && answer.message === result.message) {
               answer.message = "That guidance is no longer available here. Ask again for an updated option.";
               answer.citations = [];

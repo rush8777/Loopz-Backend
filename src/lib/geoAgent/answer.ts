@@ -35,6 +35,12 @@ type CheckedResponse = NonNullable<Awaited<ReturnType<typeof validateResponse>>>
 type SelectedAction = NonNullable<Awaited<ReturnType<ReturnType<typeof agentTools>["resolveAction"]>>>;
 type AgentTools = ReturnType<typeof agentTools>;
 
+function matchesIntent(proposal: SelectedAction, intent: "explain" | "locate_element" | "guide_workflow") {
+  if (intent === "explain") return true;
+  const location = proposal.type === "start_task" && proposal.plan.task.kind === "workflow" && !!proposal.plan.task.location;
+  return (intent === "locate_element") === location;
+}
+
 async function validateDecision(result: CheckedResponse, tools: AgentTools, access: AgentOptions["access"],
   screenAvailable: boolean, signal: AbortSignal): Promise<{ proposal?: SelectedAction; error?: string }> {
   const { decision, kinds, approved } = result;
@@ -42,7 +48,7 @@ async function validateDecision(result: CheckedResponse, tools: AgentTools, acce
   if (decision.kind === "interactive") {
     const proposal = await tools.resolveAction(decision.action, signal, decision.intent);
     if (!proposal) return { error: "The action reference is unknown or ineligible. Use a verified action or explain why guidance is unavailable." };
-    if ((decision.intent === "locate_element") !== (proposal.type === "start_task" && proposal.plan.task.kind === "workflow" && !!proposal.plan.task.location)) {
+    if (!matchesIntent(proposal, decision.intent)) {
       return { error: "Use locate_element for a highlight and guide_workflow for a route or walkthrough." };
     }
     if (kinds.has("clarification") || kinds.has("limitation") ||
@@ -75,7 +81,8 @@ async function validateDecision(result: CheckedResponse, tools: AgentTools, acce
   }
   if (reason === "no_verified_match" && decision.intent !== "explain") {
     for (const action of tools.referencedActions(approved)) {
-      if (await tools.resolveAction(action, signal, decision.intent)) {
+      const proposal = await tools.resolveAction(action, signal, decision.intent);
+      if (proposal && matchesIntent(proposal, decision.intent)) {
         return { error: "The reply cites an eligible action. Offer it, or use text_only when the visitor requested text only." };
       }
     }
@@ -84,7 +91,7 @@ async function validateDecision(result: CheckedResponse, tools: AgentTools, acce
 }
 
 export async function answerFromKnowledge(options: AgentOptions) {
-  const { config, provider, signal, onDelta, access } = options;
+  const { config, provider, signal, onDelta, access, localTrace } = options;
   const executionId = randomUUID();
   const started = performance.now();
   const deadline = AbortSignal.timeout(env.GEO_AGENT_REASONING_MS);
@@ -106,10 +113,11 @@ export async function answerFromKnowledge(options: AgentOptions) {
     if (!provider) throw new AiAgentProviderError("configuration");
     if (!provider.agentTurn) throw new AiAgentProviderError("unsupported_tools");
     const contextStarted = performance.now();
+    const pageContext = await tools.initialContext();
     const initial = JSON.stringify({
       site: access.siteName?.slice(0, 100) ?? config.appearance.name,
       preferences: access.permitted ? config.instructions.slice(0, 1000) : "",
-      ...await tools.initialContext(),
+      ...pageContext,
       capabilities: { offerHighlight: access.permitted && access.canStart && !!options.screen?.available,
         verifiedNavigation: access.permitted && access.canStart && !!options.navigation,
         publishedGuides: access.permitted && access.canStart && !!config.guidance?.enabled && !!config.skillIds?.length },
@@ -121,6 +129,10 @@ export async function answerFromKnowledge(options: AgentOptions) {
       continuation: options.continuation,
     });
     initialContextMs = Math.round(performance.now() - contextStarted);
+    localTrace?.record("initial_context", { historyLength: Math.min(options.history.length, 4),
+      question: localTrace.fingerprint(options.question), fingerprint: localTrace.fingerprint(initial),
+      screenAvailable: options.screen?.available, consent: options.screen?.consent,
+      candidates: pageContext.currentPage?.controls.map(control => control.ref) });
     const messages: AiAgentMessage[] = [{ role: "user", text: initial }];
     let contextBytes = Buffer.byteLength(initial);
     for (let round = 0; round < env.GEO_AGENT_MODEL_ROUNDS; round++) {
@@ -129,12 +141,17 @@ export async function answerFromKnowledge(options: AgentOptions) {
       const remaining = env.GEO_AGENT_REASONING_MS - (performance.now() - started);
       const turnSignal = AbortSignal.any([work, AbortSignal.timeout(Math.max(1, Math.ceil(finalOnly ? remaining : remaining * 0.85)))]);
       providerCalls++;
+      const modelStarted = localTrace ? performance.now() : 0;
       const turn = await withinSignal(provider.agentTurn({
         system: correction ? systemPrompt + "\n\nThe previous final decision failed validation. " + correction +
           " Return a corrected final JSON object using only the references already provided." : systemPrompt,
         messages, tools: tools.definitions, finalOnly,
         maxOutputTokens: env.GEO_AGENT_OUTPUT_TOKENS, signal: turnSignal,
       }), turnSignal);
+      localTrace?.record("model_turn", { round, finalOnly, contextBytes, corrected: !!correction,
+        durationMs: Math.round(performance.now() - modelStarted), finish: turn.finishReason,
+        inputTokens: turn.usage.promptTokens, outputTokens: turn.usage.completionTokens,
+        tools: turn.calls.map(call => call.name) });
       usage.promptTokens += turn.usage.promptTokens;
       usage.completionTokens += turn.usage.completionTokens;
       usage.totalTokens += turn.usage.totalTokens || turn.usage.promptTokens + turn.usage.completionTokens;
@@ -147,6 +164,9 @@ export async function answerFromKnowledge(options: AgentOptions) {
         const checked = await withinSignal(validateResponse(turn.text, tools.evidence, work), work);
         const validation = checked && await withinSignal(
           validateDecision(checked, tools, access, !!options.screen?.available, work), work);
+        localTrace?.record("decision_validation", { decision: checked?.decision.kind,
+          approvedEvidence: checked ? [...checked.approved] : [], rejectedLines: checked?.rejectedLines,
+          error: validation?.error, plan: validation?.proposal?.type });
         if (checked?.rejectedLines) flags.add("unsupported_claim");
         if (checked && validation && !validation.error) {
           result = checked;
@@ -223,7 +243,7 @@ export async function answerFromKnowledge(options: AgentOptions) {
   const reasoning = { executionId, provider: provider?.name ?? null, model: provider?.model ?? null, flags: [...flags],
     providerCalls, toolCalls, tools: tools.trace, retrievalRounds: tools.trace.filter(tool => !tool.cached && /^(?:search_|list_)/.test(tool.name)).length,
     path: providerCalls > 1 ? "adaptive" : proposal?.type === "start_task" && proposal.target ? "fast" : "standard", fallbackReason, embeddingCalls: tools.embeds.usage.calls,
-    initialContextMs, embeddingTokens: tools.embeds.usage.tokens, inputTokens: usage.promptTokens, outputTokens: usage.completionTokens,
+    initialContextMs, localTrace: localTrace?.events, embeddingTokens: tools.embeds.usage.tokens, inputTokens: usage.promptTokens, outputTokens: usage.completionTokens,
     totalTokens: usage.totalTokens + tools.embeds.usage.tokens, firstDeltaMs, firstActionMs, totalMs: Math.round(performance.now() - started) };
   const diagnostics: SkillDiagnostics = { recommendation, retrievalMs: metrics?.retrievalMs ?? 0,
     eligibleCount: metrics?.eligibleCount ?? 0, embeddingTokens: tools.embeds.usage.tokens,

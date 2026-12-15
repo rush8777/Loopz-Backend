@@ -221,9 +221,12 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
         input.query === options.question.trim().slice(0, 180) && cached.sources === JSON.stringify(config.sourceIds.slice().sort()) &&
         cached.pageId === page?.id && cached.revision === page.revision && cached.revisionKey === await knowledgeRevisionKey(db, { ...scope, sourceIds: config.sourceIds });
       const current = reuse ? await currentKnowledgeMatches(db, { ...scope, sourceIds: config.sourceIds }, cached.chunks) : undefined;
-      const matches = current && current.length === cached!.chunks.length && input.limit <= 6 ? current.slice(0, input.limit)
+      const reused = current && current.length === cached!.chunks.length && input.limit <= 6;
+      const matches = reused ? current.slice(0, input.limit)
         : (await retrieveGeoKnowledge(db, embeds.embedder,
-          { ...scope, publicOnly: true, question: input.query, sourceIds: config.sourceIds, topK: input.limit, signal: work }, false, () => {})).matches;
+          { ...scope, publicOnly: true, question: input.query, sourceIds: config.sourceIds, topK: input.limit, signal: work,
+            localTrace: options.localTrace }, false, () => {})).matches;
+      options.localTrace?.record("knowledge_cache", { query: options.localTrace.fingerprint(input.query), hit: !!reused });
       work.throwIfAborted();
       return { items: matches.map(item => {
         knowledge.set(item.chunkId, item);
@@ -555,6 +558,8 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
       config.sourceIds.length ? lookup("search_knowledge", 2) : undefined,
       !options.continuation && config.guidance?.enabled && config.skillIds?.length ? lookup("search_skills", 2) : undefined,
     ]) : [];
+    options.localTrace?.record("initial_lookups", { skippedForInterface: !!confident && !options.trustedContext,
+      permitted: access.permitted, knowledgeItems: Array.isArray(knowledge) ? knowledge.length : 0 });
     return { currentPage, relevantKnowledge: knowledge, relevantSkills: skills, progress: progressResult };
   }
 
@@ -595,6 +600,14 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
       return resultSchema.safeParse(checked).success ? checked : errors("invalid_tool_output");
     }).catch(() => errors(work.aborted ? "tool_timeout" : "tool_failed")));
     const result = await cache.get(key)!;
+    if (options.localTrace) {
+      const refs = Array.isArray(result.items) ? result.items.flatMap(item =>
+        item && typeof item === "object" && "ref" in item && typeof item.ref === "string" ? [item.ref] : []) : [];
+      const suppliedChunks = call.name === "search_knowledge" ? refs.map(ref => documents.get(ref)?.chunkId ?? "") : [];
+      options.localTrace.record("tool_result", { name: call.name, initial: !record, cached,
+        durationMs: Math.round(performance.now() - started), error: typeof result.error === "string" ? result.error : undefined,
+        refs, suppliedChunks });
+    }
     if (record) trace.push({ name: call.name, arguments: keys.filter(key => ["query", "limit", "offset", "kind", "role", "page", "element", "destination", "route", "document", "plan", "guide"].includes(key)),
       durationMs: Math.round(performance.now() - started), cached, resultCount: Array.isArray(result.items) ? result.items.length : undefined,
       error: typeof result.error === "string" ? result.error : undefined });

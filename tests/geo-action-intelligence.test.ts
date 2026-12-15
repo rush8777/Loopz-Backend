@@ -236,6 +236,30 @@ describe("scoped Geo tools and evidence", () => {
     expect(result.reasoning).toMatchObject({ providerCalls: 2, flags: ["guidance_decision_mismatch", "corrected_decision"] });
   });
 
+  it("accepts a grounded location answer when only a documentation workflow can be offered", async () => {
+    const chunk = { chunkId: "chunk", documentId: "doc", sourceId: "source", title: "Invoice setup",
+      content: "1. Open Billing.\n2. Click New invoice." };
+    const rows = { from: () => rows, innerJoin: () => rows, where: () => rows, orderBy: () => rows,
+      limit: async () => [chunk] };
+    const fixture = setup("Where do I create a new invoice?", async input => {
+      const { get } = geoTranscript(input);
+      const search = get("search_knowledge");
+      if (!search) return geoTurn([], [geoTool("search_knowledge", { query: "create a new invoice" })]);
+      if (!get("create_guidance_plan")) {
+        return geoTurn([], [geoTool("create_guidance_plan", { kind: "document", document: search.items![0].ref })]);
+      }
+      return geoTurn([fact("Open Billing and click New invoice.", search.items![0].evidence),
+        limitation("I can’t highlight that control on this page.")], [],
+      { kind: "guidance_unavailable", intent: "locate_element", reason: "no_verified_match" });
+    }, { db: { select: () => rows } as unknown as Db, page: page("Home", "/"),
+      config: { ...config, sourceIds: ["source"] }, screen: { available: true, consent: true, current: async () => true } });
+    const result = await fixture.answer();
+    expect(result.message).toContain("Open Billing and click New invoice.");
+    expect(result.actionDecision).toMatchObject({ intent: "locate_element", outcome: "guidance_unavailable" });
+    expect(result.taskPlan).toBeUndefined();
+    expect(fixture.calls).toHaveBeenCalledTimes(3);
+  });
+
   it("bounds correction and drops fabricated references and unsupported completion claims", async () => {
     const fixture = setup("Help me with a missing destination", async () =>
       geoTurn([{ kind: "transition", text: "I completed the task for you." }], [],

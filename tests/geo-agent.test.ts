@@ -6,9 +6,10 @@ import { geoTranscript, scriptedGeoTurn } from "./fixtures/geo-model.js";
 import { publishReviewed } from "./reviewedPublish.js";
 import type { AiAgentInput, AiProvider } from "../src/lib/ai/providers/types.js";
 import { env } from "../src/config.js";
-import { experienceEvents, experiences as experienceRows, experienceVersions, geoAgentConversations, geoAgentUsage, memberships, trackedUserProperties, trackedUsers } from "../src/db/schema.js";
+import { experienceEvents, experiences as experienceRows, experienceVersions, geoAgentConversations, geoAgentUsage, interfacePages, memberships, trackedUserProperties, trackedUsers } from "../src/db/schema.js";
 import { processKnowledgeJob } from "../src/lib/knowledge/jobs.js";
 import type { GeoAgentDefinition } from "../src/lib/experiences/types.js";
+import type { InterfaceDefinition } from "../src/lib/interfaceKnowledge/contracts.js";
 
 const origin = "https://docs.example.com";
 const page = `${origin}/app/invoices`;
@@ -283,6 +284,46 @@ describe("Geo Agent lifecycle", () => {
     expect((await ctx.app.inject({ method: "POST", url: widget.endpoint + "/pause", headers: admin })).statusCode).toBe(200);
     expect((await ctx.app.inject({ url: chat + query, headers: session })).statusCode).toBe(404);
     expect((await manifest()).json().geoAgent.id).toBe(second.id);
+  });
+
+  it("moves unexpired site consent to a fresh chat without extending it or restoring it after withdrawal", async () => {
+    const widget = await draft();
+    expect((await configure(widget, () => {})).statusCode).toBe(200);
+    expect((await publish(widget)).statusCode).toBe(200);
+    const revision = randomUUID();
+    const interfaceDefinition: InterfaceDefinition = { schemaVersion: 1, description: "", mode: "curated", audience: "all",
+      staleDays: 30, liveEnabled: true, skillIds: [], elements: [] };
+    await ctx.db.insert(interfacePages).values({ id: randomUUID(), orgId: owner.org.id, siteId: site.id,
+      name: "Invoices", route: "/app/invoices", launchUrl: page, revision, draft: interfaceDefinition,
+      active: interfaceDefinition, enabled: true, updatedAt: new Date() });
+    const session = await visitor(widget.route);
+    const chat = await conversation(widget.route, session);
+    const grant = await ctx.app.inject({ method: "POST", url: chat + "/screen-access" + query, headers: session,
+      payload: { revision, scope: "site" } });
+    expect(grant.statusCode, grant.body).toBe(200);
+    const previous = grant.json();
+    expect((await message(chat, session)).statusCode).toBe(200);
+    const transfer = { from: chat.split("/").at(-1), to: randomUUID(), consent: previous.consent };
+    const start = (payload: object, headers = session) => ctx.app.inject({
+      method: "POST", url: widget.route + "/conversations" + query, headers, payload,
+    });
+    const other = await visitor(widget.route);
+    expect((await start({ transfer: { ...transfer, to: randomUUID() } }, other)).json().screenConsent).toBeNull();
+    const moved = await start({ transfer });
+    expect(moved.statusCode, moved.body).toBe(201);
+    expect(moved.json()).toMatchObject({ conversationId: transfer.to, screen: { revision },
+      screenConsent: { expiresAt: previous.expiresAt } });
+    const newGrant = moved.json().screenConsent;
+    expect(newGrant.consent).not.toBe(previous.consent);
+    expect((await start({ transfer })).json().screenConsent).toEqual(newGrant);
+    expect((await ctx.app.inject({ url: chat + query, headers: session })).json())
+      .toMatchObject({ screenConsent: null, messages: [expect.any(Object)] });
+    const next = widget.route + "/conversations/" + transfer.to;
+    expect((await ctx.app.inject({ url: next + query, headers: session })).json().messages).toEqual([]);
+    expect((await ctx.app.inject({ method: "DELETE", url: next + "/screen-access" + query, headers: session,
+      payload: { consent: newGrant.consent } })).statusCode).toBe(204);
+    expect((await start({ transfer: { from: transfer.to, to: randomUUID(), consent: newGrant.consent } })).json().screenConsent).toBeNull();
+    expect((await start({ transfer })).json().screenConsent).toBeNull();
   });
 
   it("streams grounded answers once, restores history, and enforces ownership and source visibility", async () => {

@@ -15,6 +15,7 @@ export async function retrieveGeoKnowledge(db: Db, embedder: KnowledgeEmbedder |
   if (query.sourceIds?.length === 0) return { matches: [], rounds, extraTimedOut };
   rounds++;
   const initial = await retrieveKnowledge(db, embedder, query).catch(error => {
+    query.localTrace?.record("knowledge_retry", { aborted: !!query.signal?.aborted, embeddingConfigured: !!embedder });
     query.signal?.throwIfAborted();
     if (!embedder) throw error;
     onEmbeddingFailure();
@@ -37,6 +38,7 @@ export async function retrieveGeoKnowledge(db: Db, embedder: KnowledgeEmbedder |
     .catch(error => {
       query.signal?.throwIfAborted();
       if (!budget.aborted) throw error;
+      query.localTrace?.record("knowledge_retry_timeout", { budgetMs: 500 });
       extraTimedOut = true;
       return null;
     });

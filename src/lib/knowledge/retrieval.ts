@@ -2,10 +2,12 @@ import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { DbExecutor as Db } from "../../db/client.js";
 import { knowledgeChunks as chunks, knowledgeDocuments as documents, knowledgeSources as sources } from "../../db/schema.js";
 import { validateVectors, type KnowledgeEmbedder } from "./embeddings.js";
+import type { GeoLocalTrace } from "../geoAgent/localTrace.js";
 
 export type KnowledgeScope = { orgId: string; siteId: string };
 export type KnowledgeQuery = KnowledgeScope & {
   question: string; sourceIds?: string[]; publicOnly?: boolean; includeActionSemantics?: boolean; topK: number; signal?: AbortSignal;
+  localTrace?: GeoLocalTrace;
 };
 const commonWords = new Set(["how", "what", "when", "where", "would", "could", "should", "about", "the", "and", "that", "this", "are", "can", "does", "have", "with", "from", "into", "for", "you", "your", "find", "please", "need", "want", "help", "trying", "just", "show", "mine", "some", "tell"]);
 
@@ -29,6 +31,10 @@ export async function currentPublicChunk(db: Db, query: KnowledgeScope & { sourc
 
 export async function retrieveKnowledge(db: Db, embedder: KnowledgeEmbedder | null, query: KnowledgeQuery) {
   if (query.sourceIds?.length === 0) return { matches: [], embeddingTokens: 0 };
+  const trace = query.localTrace;
+  const started = trace ? performance.now() : 0;
+  const fingerprint = trace?.fingerprint(query.question);
+  trace?.record("knowledge_start", { query: fingerprint, sources: query.sourceIds, publicOnly: query.publicOnly, topK: query.topK });
   const scope = knowledgeQueryScope(query);
   const select = {
     documentId: documents.id, title: documents.title, url: documents.url, chunkId: chunks.id,
@@ -51,10 +57,12 @@ export async function retrieveKnowledge(db: Db, embedder: KnowledgeEmbedder | nu
       .innerJoin(chunks, eq(chunks.documentId, documents.id))
       .where(and(scope, sql`${model} = ${embedder.key} AND ${chunks.embedding} IS NOT NULL`)).limit(1);
     if (hasVector) {
+      const embedStarted = trace ? performance.now() : 0;
       const { vectors, tokens } = await embedder.embed([query.question], query.signal ?? AbortSignal.timeout(25_000));
       validateVectors(vectors, 1, embedder.dimensions);
       embeddingTokens = tokens;
       vector = vectors[0];
+      trace?.record("knowledge_embedding", { query: fingerprint, durationMs: Math.round(performance.now() - embedStarted), tokens });
     }
   }
   // Guard evaluation by model before calling the distance function on a stored vector.
@@ -90,6 +98,12 @@ export async function retrieveKnowledge(db: Db, embedder: KnowledgeEmbedder | nu
       chunkId: row.chunkId, documentId: row.documentId, sourceId: row.sourceId,
       title: row.title, heading: row.heading, content: row.content, url: row.url, score: weight, actionSemantics: row.actionSemantics,
     }));
+  if (trace) {
+    const candidate = (row: typeof keyword[number]) => ({ document: row.documentId, chunk: row.chunkId, lexical: row.lexical, similarity: row.similarity });
+    trace.record("knowledge_ranked", { query: fingerprint, semanticUsed: !!vector, durationMs: Math.round(performance.now() - started),
+      lexical: keyword.map(candidate), semantic: semantic.map(candidate),
+      selected: matches.map(match => ({ document: match.documentId, chunk: match.chunkId, score: match.score })) });
+  }
   return { matches, embeddingTokens };
 }
 
