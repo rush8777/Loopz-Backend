@@ -232,9 +232,13 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
         knowledge.set(item.chunkId, item);
         const citation = { documentId: item.documentId, title: item.title, url: item.url };
         const reference = documents.add(item.chunkId, item);
-        const text = clipEvidence(plainEvidence(item.content), 580);
+        const content = plainEvidence(item.content);
+        const text = clipEvidence(content, 580);
+        const visibleText = text.replace(/\s+/g, " ");
+        const sourceParagraphs = content.split(/\n\s*\n/u).map(paragraph => paragraph.replace(/\s+/g, " ").trim())
+          .filter(paragraph => paragraph && visibleText.includes(paragraph));
         return { ref: reference, title: item.title, section: item.heading, excerpt: text, numberedProcedure: documentedSteps(item.content).length > 1,
-          evidence: evidence.add(reference, { text: `${item.title}. ${text}`, citation,
+          evidence: evidence.add(reference, { text: `${item.title}. ${text}`, citation, sourceParagraphs,
             current: () => currentPublicChunk(db, { ...scope, sourceIds: config.sourceIds }, item.chunkId) }) };
       }) };
     });
@@ -300,9 +304,10 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
         nextOffset: input.offset + input.limit < links.length ? input.offset + input.limit : null };
     });
 
-  register("plan_navigation", "Find a verified route to an approved destination page. A returned verifiedPlan can be passed directly to start_task.",
-    z.object({ destination: ref }).strict(), "interface", "read", async input => {
-      const target = pages.get(input.destination);
+  register("plan_navigation", "Find a verified route. Use destination for a page objective or element for an approved off-page control. An element plan includes the control after arrival. Pass verifiedPlan directly to start_task.",
+    z.object({ destination: ref.optional(), element: ref.optional() }).strict(), "interface", "read", async input => {
+      if (!!input.destination === !!input.element) return errors("invalid_arguments");
+      const target = input.element ? elements.get(input.element)?.page : pages.get(input.destination!);
       const navigation = await graph();
       if (!target || !page || !navigation?.pages.some(item => currentPage(item))) return errors("route_unavailable");
       if (currentPage(target)) {
@@ -311,8 +316,15 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
       }
       const steps = shortestPaths(navigation, page.id).get(target.id);
       if (!steps?.length || steps.at(-1)?.to.revision !== target.revision) return { reachable: false, limitation: "No verified eligible route." };
+      if (input.element) {
+        const route = steps.map(({ from, control }) => ({
+          element: elements.add(pageRef(from) + "/" + control.id, { page: from, element: control }),
+        }));
+        return execute({ id: "navigation-workflow", name: "plan_workflow",
+          arguments: { steps: [...route, { element: input.element }] } }, false);
+      }
       const planned: NavigationPlan = { schemaVersion: 1, destination: target, steps };
-      const reference = routes.add(input.destination, planned);
+      const reference = routes.add(input.destination!, planned);
       const instructions = steps.map(({ from, to, control }) => `From ${from.name}, select “${control.label}” to open ${to.name}.`);
       const proof = evidence.add(reference, { text: instructions.join(" ") });
       const verifiedPlan = access.canStart ? plans.add(reference, { task: graphPlan(planned), evidence: proof,

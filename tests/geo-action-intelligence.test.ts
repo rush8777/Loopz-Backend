@@ -76,6 +76,26 @@ describe("LLM-first conversational entry", () => {
     expect(result.message).toContain("select Billing");
   });
 
+  it("keeps the requested off-page control as the last step of a verified navigation task", async () => {
+    const fixture = setup("Guide me to New invoice", async input => {
+      const { get } = geoTranscript(input);
+      const found = get("search_interface");
+      const planned = get("plan_navigation");
+      if (!found) return geoTurn([], [geoTool("search_interface", { query: "New invoice", kind: "element" })]);
+      if (!planned) return geoTurn([], [geoTool("plan_navigation", { element: found.items![0].ref })]);
+      return geoTurn([{ kind: "transition", text: "I can guide you there." }], [],
+        interactive("start_task", planned.verifiedPlan!));
+    }, { page: home, navigation: async () => buildNavigationGraph([home, settings, billing]),
+      screen: { available: true, consent: false, current: async () => false } });
+    const result = await fixture.answer();
+    expect(result.taskPlan).toMatchObject({ kind: "workflow", steps: [
+      { page: home.id, completion: { type: "route", destination: settings.id } },
+      { page: settings.id, completion: { type: "route", destination: billing.id } },
+      { page: billing.id, control: invoice.id, completion: { type: "manual" } },
+    ] });
+    expect(result.reasoning.providerCalls).toBe(3);
+  });
+
   it("deduplicates repeated tool calls and reserves a bounded final turn", async () => {
     const fixture = setup("Keep looking", async input => {
       return input.finalOnly ? geoTurn([limitation("I couldn’t verify a matching control.")]) :

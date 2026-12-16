@@ -180,7 +180,10 @@ export async function answerFromKnowledge(options: AgentOptions) {
           fallbackReason = "invalid_guidance_decision";
           break;
         }
-        correction = validation?.error ?? "Use the specified decision and lines schema.";
+        correction = (validation?.error ?? "Use the specified decision and lines schema.") +
+          (checked?.decision.kind === "text_only" && checked.rejectedLines
+            ? ' Use one factual line per independent fact. For each line cite the single supporting document evidence reference (the evidence field, never ref) and set sourceParagraph to the 1-based paragraph number in its excerpt, counting blank-line-separated paragraphs. Geo may display that paragraph verbatim. Choose only complete paragraphs that answer the question and retain applicable qualifications.'
+            : "");
         flags.add("corrected_decision");
         continue;
       }

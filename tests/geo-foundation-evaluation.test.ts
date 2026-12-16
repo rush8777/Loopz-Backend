@@ -1,6 +1,30 @@
 import { expect, it, vi } from "vitest";
 import { clipEvidence, plainEvidence, supportsClaim, type GeoEvidence } from "../src/lib/geoAgent/evidence.js";
 import { requestEmbeddings } from "../src/lib/geoAgent/queryEmbeddings.js";
+import { References, supported, validateResponse, type Evidence } from "../src/lib/geoAgent/agent/grounding.js";
+
+it("uses a complete cited status definition when unrelated limitations prevent verifying the paraphrase", async () => {
+  const approved = "Approved indicates that a purchase order has been authorized.";
+  const received = "Received indicates that the purchased goods have been received.";
+  const limitation = "Creating a purchase order does not immediately increase available inventory.";
+  const terms = { text: [approved, received, limitation].join("\n\n"), sourceParagraphs: [approved, received, limitation] };
+  const docs = new References<Evidence>();
+  const reference = docs.add("terms", terms);
+  const decision = { kind: "text_only", reason: "explanation" };
+  const lines = [
+    { kind: "fact", text: "Approved means the purchase order was authorized.", sourceParagraph: 1, evidence: [reference] },
+    { kind: "fact", text: "Received means the goods arrived.", sourceParagraph: 2, evidence: [reference] },
+    { kind: "fact", text: "Received automatically wires the full amount.", sourceParagraph: 4, evidence: [reference] },
+  ];
+  expect(supported(lines[0].text, [terms])).toBe(false);
+  const response = await validateResponse(JSON.stringify({ decision, lines }), docs, new AbortController().signal);
+  expect(response).toMatchObject({ message: approved + "\n" + received, rejectedLines: 1 });
+  const conditional = docs.add("conditional", { text: approved + " Confirm approval only if funds are available.",
+    sourceParagraphs: [approved] });
+  const constrained = await validateResponse(JSON.stringify({ decision,
+    lines: [{ ...lines[0], evidence: [conditional] }] }), docs, new AbortController().signal);
+  expect(constrained?.message).toBe("");
+});
 
 
 it("requires actual evidence support and keeps statements with their conditions", () => {
