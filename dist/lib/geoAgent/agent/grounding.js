@@ -34,13 +34,15 @@ const decision = z.discriminatedUnion("kind", [
 const finalResponse = z.object({
     lines: z.array(z.discriminatedUnion("kind", [
         z.object({ kind: z.enum(["greeting", "clarification", "limitation", "transition"]), text: z.string().trim().min(1).max(220) }).strict(),
-        z.object({ kind: z.enum(["fact", "live"]), text: z.string().trim().min(1).max(600), evidence: z.array(agentRef).min(1).max(4) }).strict(),
+        z.object({ kind: z.enum(["fact", "live"]), text: z.string().trim().min(1).max(600), evidence: z.array(agentRef).min(1).max(4),
+            sourceParagraph: z.number().int().min(1).max(32).optional() }).strict(),
     ])).min(1).max(8),
     decision,
 }).strict();
 const words = (text) => [...new Set(text.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])];
 const common = new Set("a an the i you to of in is are am it be on this that and your can please for from with as was by here how which my me currently".split(" "));
 const opposite = /\b(?:not|never|without|cannot|disabled|closed|failed|private|unavailable)\b/i;
+const conditions = /\b(?:if|unless|only if|provided|requires|with approval)\b/i;
 // These terms change what a visitor would do or what the application has done.
 const consequential = /\b(?:delete|remove|archive|charge|refund|pay|publish|send|share|export|disable|enable|cancel|completed|succeeded|failed|automatically|always|never|new)\b/gi;
 const liveWording = /\b(?:currently|right now|on (?:your|the current) screen|you(?:’|')re on|appears (?:open|closed|enabled|disabled))\b/i;
@@ -55,7 +57,6 @@ export function supported(text, evidence) {
         return false;
     if (opposite.test(haystack) !== opposite.test(text))
         return false;
-    const conditions = /\b(?:if|unless|only if|provided|requires|with approval)\b/i;
     if (conditions.test(haystack) && !conditions.test(text))
         return false;
     if (evidence.every(item => item.live)) {
@@ -108,14 +109,27 @@ export async function validateResponse(raw, evidence, signal) {
         const found = refs;
         if ((line.kind === "live" || liveWording.test(line.text)) && !found.every(item => item.live))
             continue;
-        if (!supported(line.text, found))
+        let rendered = line.text;
+        if (line.sourceParagraph !== undefined) {
+            // A model can select a complete public source paragraph for a static answer.
+            // Only the verbatim passage can bypass the lexical paraphrase gate.
+            if (result.data.decision.kind !== "text_only" || line.kind !== "fact" || found.length !== 1)
+                continue;
+            const quote = found[0].sourceParagraphs?.[line.sourceParagraph - 1];
+            if (!quote || unsafeMarkup.test(quote) || liveWording.test(quote) ||
+                conditions.test(found[0].text) && !conditions.test(quote))
+                continue;
+            if (!supported(line.text, found) || !supported(line.text, [{ text: quote }]))
+                rendered = quote;
+        }
+        else if (!supported(line.text, found))
             continue;
         for (const item of found)
             if (!freshness.has(item))
                 freshness.set(item, !item.current || await item.current());
         if (found.some(item => !freshness.get(item)))
             continue;
-        lines.push(line.text);
+        lines.push(rendered);
         kinds.add(line.kind);
         line.evidence.forEach(id => approved.add(id));
         for (const { citation } of found)
