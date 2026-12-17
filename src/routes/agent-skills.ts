@@ -1,3 +1,4 @@
+import { executionEnabled } from "../lib/skills/execution.js";
 import type { FastifyInstance } from "fastify";
 import { and, eq, gte, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -23,7 +24,7 @@ export function registerAgentSkills(app: FastifyInstance, db: Db, provider: AiPr
   app.get(prefix, { preHandler }, async (request, reply) => {
     const params = request.params as Params;
     if (!await siteExists(params)) return reply.code(404).send({ error: "site_not_found" });
-    return { skills: await listSkills(db, params) };
+    return { skills: await listSkills(db, params), executionEnabled: executionEnabled(params.siteId) };
   });
 
   const workflowRoute = { preHandler, config: { rateLimit: { max: 20, timeWindow: "1 minute" } } };
