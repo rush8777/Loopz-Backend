@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { agentSkills, experiences, experienceVersions, sites } from "../../db/schema.js";
 import { matchesExperienceAudience } from "../experiences/audience.js";
 import { guideDefinitionSchema } from "../experiences/validation.js";
@@ -6,11 +6,11 @@ import { resolveDeliveryUserId } from "../identity/deliveryIdentity.js";
 import { validateVectors } from "../knowledge/embeddings.js";
 import { rankSkills } from "./ranking.js";
 import { skillScope } from "./registry.js";
-function availableBase(db, scope, ids) {
-    return and(skillScope(scope), inArray(agentSkills.id, ids), eq(agentSkills.enabled, true), eq(agentSkills.indexState, "ready"), inArray(agentSkills.guideId, db.select({ id: experiences.id }).from(experiences)
+function availableBase(db, scope, ids, access) {
+    return and(skillScope(scope), inArray(agentSkills.id, ids), eq(agentSkills.enabled, true), eq(agentSkills.indexState, "ready"), or(access.workflowPage ? isNotNull(agentSkills.workflow) : undefined, inArray(agentSkills.guideId, db.select({ id: experiences.id }).from(experiences)
         .innerJoin(sites, and(eq(sites.id, experiences.siteId), eq(sites.orgId, scope.orgId)))
         .innerJoin(experienceVersions, and(eq(experienceVersions.id, experiences.publishedVersionId), eq(experienceVersions.experienceId, experiences.id), eq(experienceVersions.state, "published")))
-        .where(and(eq(experiences.siteId, scope.siteId), eq(experiences.kind, "guide"), eq(experiences.status, "published"), eq(experiences.publishedVersionId, agentSkills.guideVersionId)))));
+        .where(and(eq(experiences.siteId, scope.siteId), eq(experiences.kind, "guide"), eq(experiences.status, "published"), eq(experiences.publishedVersionId, agentSkills.guideVersionId))))));
 }
 export async function excludeGuide(metadata, definition, access, audience) {
     if (access.permitted === false)
@@ -36,9 +36,9 @@ export async function excludeGuide(metadata, definition, access, audience) {
 async function checkEligibility(db, scope, skills, access) {
     if (!skills.length)
         return new Map();
-    const definitions = await db.select({ id: agentSkills.id, revision: agentSkills.revision, definition: experienceVersions.definition })
-        .from(agentSkills).innerJoin(experienceVersions, eq(experienceVersions.id, agentSkills.guideVersionId))
-        .where(availableBase(db, scope, skills.map(skill => skill.id)));
+    const definitions = await db.select({ id: agentSkills.id, revision: agentSkills.revision, definition: experienceVersions.definition, workflow: agentSkills.workflow })
+        .from(agentSkills).leftJoin(experienceVersions, eq(experienceVersions.id, agentSkills.guideVersionId))
+        .where(availableBase(db, scope, skills.map(skill => skill.id), access));
     const byId = new Map(definitions.map(row => [row.id, row]));
     const outcomes = new Map();
     const memberships = new Map();
@@ -55,6 +55,13 @@ async function checkEligibility(db, scope, skills, access) {
     };
     for (const skill of skills) {
         const current = byId.get(skill.id);
+        if (current?.revision === skill.versionId && current.workflow) {
+            const { pages, mode } = current.workflow;
+            const permitted = access.permitted !== false && !!access.workflowPage && mode === "guide"
+                && (!pages.length || pages.includes(access.workflowPage));
+            outcomes.set(skill.id, permitted ? undefined : "workflow_unavailable");
+            continue;
+        }
         outcomes.set(skill.id, current?.revision !== skill.versionId
             ? "guide_unavailable"
             : await excludeGuide(skill.metadata, current.definition, access, audience).catch(() => "eligibility_unverified"));
@@ -67,7 +74,7 @@ export async function skillStillEligible(db, scope, skill, access) {
 }
 export async function retrieveSkills(db, scope, ids, question, access, embedder, signal, list = false) {
     const started = performance.now();
-    const where = ids.length ? availableBase(db, scope, ids) : undefined;
+    const where = ids.length ? availableBase(db, scope, ids, access) : undefined;
     let embeddingTokens = 0;
     let degraded = false;
     let vector;
@@ -92,7 +99,7 @@ export async function retrieveSkills(db, scope, ids, question, access, embedder,
       WHEN ${agentSkills.embeddingKey} = ${embedder.key} AND ${agentSkills.embedding} IS NOT NULL
       THEN 1.0 - vector_distance_cos(vector32(${agentSkills.embedding}), vector32(${JSON.stringify(vector)}))
       ELSE NULL END` : sql `NULL`;
-        return where ? db.select({ id: agentSkills.id, versionId: agentSkills.revision, metadata: agentSkills.metadata, similarity })
+        return where ? db.select({ id: agentSkills.id, versionId: agentSkills.revision, metadata: agentSkills.metadata, workflow: agentSkills.workflow, similarity })
             .from(agentSkills).where(where).limit(500) : [];
     };
     const matches = await rows(true).catch(error => {
