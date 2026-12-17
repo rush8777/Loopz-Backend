@@ -35,7 +35,7 @@ export const scriptedGeoTurn: NonNullable<AiProvider["agentTurn"]> = async input
   const { question, history, get, guidance, currentPage } = geoTranscript(input);
   const has = (tool: string) => input.tools.some(item => item.name === tool);
   const calls = (name: string, args?: object) => geoTurn([], [geoTool(name, args)]);
-  if (question === "Run the authorized invoice fixture") {
+  if (["Run the authorized invoice fixture", "Run and confirm the authorized invoice fixture"].includes(question)) {
     const plan = get("plan_workflow");
     if (plan?.verifiedPlan) return geoTurn([{ kind: "transition", text: "I can run the approved invoice steps." }], [], interactive("start_task", plan.verifiedPlan));
     if (plan) return geoTurn([limitation("The fixture did not produce a verified plan.")]);
@@ -48,7 +48,7 @@ export const scriptedGeoTurn: NonNullable<AiProvider["agentTurn"]> = async input
     const control = (name: string) => currentPage?.controls.find(item => item.label === name)?.ref;
     const [filter, status, search, billing] = ["Invoice filter", "Outstanding", "Invoice search", "Billing results"].map(control);
     return filter && status && search && billing ? calls("plan_workflow", { skill: workflow.ref, steps: [
-      { element: filter, reveal: status }, { element: status }, { element: search }, { element: billing }, { element: handoff.ref },
+      { element: filter, reveal: status }, { element: status }, { element: search, ...(question.includes("confirm") && { confirmValue: true }) }, { element: billing }, { element: handoff.ref },
     ] }) : geoTurn([limitation("The fixture does not have the required controls.")]);
   }
 
