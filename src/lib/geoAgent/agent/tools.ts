@@ -9,7 +9,8 @@ import { canHighlight } from "../highlight.js";
 import { activeDocumentSteps, documentedSteps, graphPlan, type TaskPlan, type WorkflowStep } from "../task.js";
 import { requestEmbeddings } from "../queryEmbeddings.js";
 import { retrieveGeoKnowledge, withinSignal } from "../adaptiveRetrieval.js";
-import { retrieveSkills, type SkillSearchResult } from "../../skills/retrieval.js";
+import { workflowPlanningContext } from "../../skills/contracts.js";
+import { retrieveSkills, skillStillEligible, type SkillSearchResult } from "../../skills/retrieval.js";
 import { elementRank, evidenceDescription, interfaceSemanticSearch, interfaceTerms, lexicalInterfaceRank,
   strongInterfaceMatch } from "../../interfaceKnowledge/semantics.js";
 import { clipEvidence, plainEvidence } from "../evidence.js";
@@ -248,21 +249,28 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
   }
 
   async function skillResults(text: string, start: number, count: number, work: AbortSignal, list: boolean) {
-    const found = await retrieveSkills(db, scope, config.skillIds ?? [], text,
-      { origin: access.origin, verifiedIdentity: access.verifiedIdentity, inspect: access.preview, permitted: access.permitted },
+    const skillAccess = { origin: access.origin, verifiedIdentity: access.verifiedIdentity, inspect: access.preview,
+      permitted: access.permitted, workflowPage: !list && access.pageUrl ? new URL(access.pageUrl).pathname : undefined };
+    const found = await retrieveSkills(db, scope, config.skillIds ?? [], text, skillAccess,
       embeds.embedder, work, list && !text);
     work.throwIfAborted();
     skillMetrics = found;
     return { items: found.eligibleActions.slice(start, start + count).map(skill => {
       const ref = skills.add(skill.id + "/" + skill.versionId, skill);
       const { name, description, intentExamples } = skill.metadata;
+      if (skill.workflow) {
+        const current = () => skillStillEligible(db, scope, skill, skillAccess);
+        return { ref, name, description: excerpt(description, 145), guideAvailable: false, score: skill.score,
+          workflow: workflowPlanningContext(skill.workflow),
+          evidence: evidence.add(ref, { text: `${name}. ${description}`, current }) };
+      }
       const proof = evidence.add(ref, { text: `${name}. ${description}`, current: async () => !!await resolveGuide(skill) });
       actionEvidence.set(proof, { type: "start_guide", target: ref });
       return { ref, name, description, intentExamples: intentExamples.slice(0, 2), guideAvailable: true, score: skill.score, evidence: proof };
     }), nextOffset: start + count < found.eligibleCount ? start + count : null };
   }
 
-  register("search_skills", "Search the eligible Geo skills and their associated published walkthroughs. Results are ranked suggestions.",
+  register("search_skills", "Search eligible published walkthroughs and natural-language workflows. Workflow instructions are planning hints and require independently verified controls and transitions.",
     z.object({ query, limit }).strict(), "guidance", "read", (input, work) => skillResults(input.query, 0, input.limit, work, false));
   register("list_guides", "List published guides enabled for Geo and eligible for this visitor. Search is optional.",
     z.object({ query: query.optional(), offset, limit }).strict(), "guidance", "read", async (input, work) => {
