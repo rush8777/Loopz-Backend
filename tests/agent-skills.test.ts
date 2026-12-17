@@ -138,12 +138,14 @@ describe("Agent skills", () => {
       description: "Opens the invoice filter.", selectors: ['[data-testid="invoice-filter"]'], readable: true };
     const consequential = { ...target, id: randomUUID(), label: "Save invoice", description: "Creates a persistent invoice.",
       selectors: ['[data-testid="save-invoice"]'] };
+    const selection = { ...target, id: randomUUID(), label: "Product", role: "combobox" as const,
+      description: "Select the product for the purchase order.", selectors: ['[data-testid="product"]'] };
     const registration = await send("POST", "/knowledge/interface/pages", { name: "Billing", route: page, url: origin + page });
     expect(registration.statusCode, registration.body).toBe(201);
     const endpoint = "/knowledge/interface/pages/" + registration.json().page.id;
     const existing = (await send("GET", endpoint)).json().page;
     const updated = await send("PATCH", endpoint, { version: existing.version, draft: {
-      ...existing.draft, liveEnabled: true, elements: [target, consequential],
+      ...existing.draft, liveEnabled: true, elements: [target, consequential, selection],
     } });
     expect(updated.statusCode, updated.body).toBe(200);
     const approved = await send("POST", endpoint + "/approve", { version: updated.json().page.version });
@@ -152,9 +154,9 @@ describe("Agent skills", () => {
     try {
       env.GEO_EXECUTION_ENABLED = true;
       env.GEO_EXECUTION_SITE_IDS = [];
-      const publishScope = async (targetId: string, reviewed?: true) => {
+      const publishScope = async (targetId: string, reviewed?: true, select = false) => {
         const workflow = await send("POST", "/agent-skills/workflows", {
-          ...draft, scope: [{ page, targetId, reviewed, operation: "click" }],
+          ...draft, scope: [{ page, targetId, reviewed, operation: select ? "select" : "click", ...(select && { allowedValues: ["Boxes"] }) }],
         });
         expect(workflow.statusCode, workflow.body).toBe(201);
         const { id } = workflow.json();
@@ -170,6 +172,15 @@ describe("Agent skills", () => {
       const revision = approved.json().page.revision;
       expect(operationFor(published.workflow, { route: page, revision }, target)).toMatchObject({ interfaceRevision: revision, reviewed: true });
       expect(operationFor(published.workflow, { route: page, revision: "changed" }, target)).toBeUndefined();
+      expect((await publishScope(selection.id, true, true)).statusCode).toBe(422);
+      generate.mockResolvedValueOnce({ text: JSON.stringify({ chunks: [{ index: 0, actions: [{
+        operation: "Select a local form value", entity: "Product", quote: "Control: Product (combobox). Select the product for the purchase order.",
+        names: [{ label: "Product", kind: "documented" }], roles: ["combobox"], status: "unconditional", risk: "low", preconditions: "", outcome: "Product is selected for review", reveals: [],
+      }] }] }), provider: "mock", model: "suggest", usage: { promptTokens: 200, completionTokens: 80, totalTokens: 280 } });
+      expect((await publishScope(selection.id, true, true)).statusCode).toBe(200);
+      const reviewed = (await list()).find((record: { enabled: boolean; workflow?: { scope: { targetId: string }[] } }) => record.enabled && record.workflow?.scope[0]?.targetId === selection.id);
+      expect(operationFor(reviewed.workflow, { route: page, revision }, selection)?.semanticReview).toBeDefined();
+      expect(operationFor(reviewed.workflow, { route: page, revision }, { ...selection, description: "Select the product and submit the purchase order." })).toBeUndefined();
     } finally {
       env.GEO_EXECUTION_ENABLED = prior.enabled;
       env.GEO_EXECUTION_SITE_IDS = prior.sites;

@@ -111,7 +111,8 @@ type WorkflowMutation =
   | { action: "save"; draftRevision: string; draft: NaturalLanguageSkill }
   | { action: "publish" | "disable" | "delete"; draftRevision: string };
 
-export async function mutateWorkflowSkill(db: DbExecutor, scope: KnowledgeScope, id: string, input: WorkflowMutation) {
+export async function mutateWorkflowSkill(db: DbExecutor, scope: KnowledgeScope, id: string, input: WorkflowMutation,
+  reviews?: Parameters<typeof reviewExecutionScope>[3]) {
   const where = and(skillScope(scope), eq(agentSkills.id, id), isNull(agentSkills.guideId));
   const [skill] = await db.select().from(agentSkills).where(where).limit(1);
   if (!skill) return 404;
@@ -134,7 +135,7 @@ export async function mutateWorkflowSkill(db: DbExecutor, scope: KnowledgeScope,
   });
 
   const saved = skill.workflowDraft;
-  const draft = saved?.mode === "execute" ? await reviewExecutionScope(db, scope, saved) : saved;
+  const draft = saved?.mode === "execute" ? await reviewExecutionScope(db, scope, saved, reviews) : saved;
   if (!draft) return 422;
   const contentHash = hashOf(workflowText(draft));
   const indexed = skill.contentHash === contentHash && skill.indexState === "ready";

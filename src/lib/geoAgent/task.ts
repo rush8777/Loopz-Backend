@@ -7,7 +7,7 @@ import { clipEvidence } from "./evidence.js";
 
 type LinkStep = { page: string; revision: string; control: string; destination: string };
 export type WorkflowStep = { page: string; revision: string; control: string; instruction: string; confirmValue?: true; knowledge?: string; pendingReveal?: { label: string; role: string; action: number; completion: "selected" | "manual" | "observe" }; temporary?: Pick<import("../interfaceKnowledge/contracts.js").InterfaceElement, "label" | "role" | "container" | "selectors">;
-  completion: { type: "manual" | "observe" | "selected" | "expanded" | "local_value" } | { type: "visible"; target: string } | { type: "route"; destination: string } };
+  completion: { type: "manual" | "observe" | "selected" | "expanded" | "local_value" } | { type: "reviewed_value"; skill: import("../skills/execution.js").ExecutionSkill } | { type: "visible"; target: string } | { type: "route"; destination: string } };
 export type TaskPlan = { kind: "workflow"; steps: WorkflowStep[]; execution?: import("../skills/execution.js").ExecutionSkill; partial?: boolean; location?: boolean } | { kind: "route"; destination: string; steps: LinkStep[] } | { kind: "document"; chunk: string };
 export type AdaptiveTask = {
   schemaVersion: 1;
@@ -50,7 +50,7 @@ export const taskEvent = z.discriminatedUnion("event", [
     identityToken: z.string().max(5000).optional(),
     activation: z.object({ actionId: z.uuid(), source: z.url().max(2000) }).strict().optional(),
   }).strict(),
-  z.object({ event: z.enum(["continue", "pause", "resume", "cancel", "take_control"]), taskId: z.uuid(),
+  z.object({ event: z.enum(["continue", "pause", "resume", "cancel", "take_control", "sync"]), taskId: z.uuid(),
     revision: z.number().int().min(1), identityToken: z.string().max(5000).optional() }).strict(),
 ]);
 

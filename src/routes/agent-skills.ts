@@ -1,4 +1,4 @@
-import { executionEnabled } from "../lib/skills/execution.js";
+import { executionEnabled, prepareExecutionReviews } from "../lib/skills/execution.js";
 import type { FastifyInstance } from "fastify";
 import { and, eq, gte, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -46,7 +46,25 @@ export function registerAgentSkills(app: FastifyInstance, db: Db, provider: AiPr
       z.object({ action: z.enum(["publish", "disable", "delete"]), draftRevision }).strict(),
     ]).safeParse(request.body);
     if (!input.success) return reply.code(400).send({ error: "invalid_workflow", issues: input.error.issues });
-    const status = await runEntitlementTransaction(db, tx => mutateWorkflowSkill(tx, { orgId, siteId }, id, input.data));
+    const scope = { orgId, siteId };
+    const [record] = input.data.action === "publish" && executionEnabled(siteId) ? await db.select({ draft: agentSkills.workflowDraft })
+      .from(agentSkills).where(and(skillScope(scope), eq(agentSkills.id, id), eq(agentSkills.draftRevision, input.data.draftRevision))).limit(1) : [];
+    const reviews = record?.draft?.mode === "execute" ? await prepareExecutionReviews(db, scope, record.draft, provider, async () => {
+      if (!provider) return;
+      const day = new Date(); day.setUTCHours(0, 0, 0, 0);
+      const reserved = 10_000;
+      const usageId = await runEntitlementTransaction(db, async tx => {
+        const [usage] = await tx.select({ tokens: sql<number>`coalesce(sum(${aiProviderUsage.totalTokens}), 0)` }).from(aiProviderUsage)
+          .where(and(eq(aiProviderUsage.orgId, orgId), gte(aiProviderUsage.createdAt, day)));
+        if (Number(usage.tokens) + reserved > env.AI_DAILY_TOKEN_LIMIT) return;
+        const [row] = await tx.insert(aiProviderUsage).values({ orgId, siteId, userId: request.user!.id, provider: provider.name, model: provider.model,
+          promptTokens: reserved, completionTokens: 0, totalTokens: reserved }).returning({ id: aiProviderUsage.id });
+        return row.id;
+      });
+      if (usageId) return async usage => { await db.update(aiProviderUsage).set({ promptTokens: usage.promptTokens, completionTokens: usage.completionTokens,
+        totalTokens: usage.totalTokens }).where(eq(aiProviderUsage.id, usageId)); };
+    }) : undefined;
+    const status = await runEntitlementTransaction(db, tx => mutateWorkflowSkill(tx, scope, id, input.data, reviews));
     if (status === 409) return reply.code(409).send({ error: "skill_revision_changed" });
     if (status === 422) return reply.code(422).send({ error: "execute_publication_unavailable" });
     if (status === 404) return reply.code(404).send({ error: "skill_not_found" });

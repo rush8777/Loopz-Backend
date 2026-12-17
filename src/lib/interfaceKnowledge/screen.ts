@@ -15,6 +15,7 @@ const devObservationInput = observationInput.extend({ page: devInterfaceRoute })
 export async function consumeScreen(
   db: DbExecutor, conversation: Pick<Conversation, "id" | "screenAccess" | "guidanceRevokedAt">, raw: unknown,
   page: { id: string; route: string; launchUrl: string; revision: string; active: InterfaceDefinition }, requestId: string, now: number, objective?: string,
+  expectedValue?: { id: string; value: string },
 ) {
   const access = conversation.screenAccess;
   if (!access || !raw || conversation.guidanceRevokedAt || !page.active.liveEnabled || access.pageId !== page.id
@@ -36,6 +37,7 @@ export async function consumeScreen(
     const approved = permitted.get(element.id);
     if (!approved || seen.has(element.id) || data.complete === false && !approved.selectors.length) return undefined;
     if (element.selected !== undefined && !["option", "tab"].includes(approved.role)) return undefined;
+    if (element.valueMatched !== undefined && approved.id !== expectedValue?.id) return undefined;
     if (element.required !== undefined && !["textbox", "combobox", "checkbox", "radio"].includes(approved.role)) return undefined;
     if (element.expanded !== undefined && !["menu", "menuitem", "button", "combobox", "textbox", "tab", "link"].includes(approved.role)) return undefined;
     if (element.enabled !== undefined && ["navigation", "heading", "table", "form", "note", "option", "menu", "dialog"].includes(approved.role)) return undefined;
@@ -78,7 +80,7 @@ export async function consumeScreen(
   return updated ? { elements, structure: data.structure ?? [], discovered, grounding, trustedContext: access.trustedContext } : undefined;
 }
 
-export function readPolicy(page: { route: string; revision: string; active: InterfaceDefinition }, ticket: string, trustedLabels: TrustedLabel[] = []) {
+export function readPolicy(page: { route: string; revision: string; active: InterfaceDefinition }, ticket: string, trustedLabels: TrustedLabel[] = [], expectedValue?: { id: string; value: string }) {
   return { page: page.route, revision: page.revision, mode: page.active.mode,
     ...(page.active.mode === "live" && page.active.discoverEnabled && { discovery: true }),
     ...(page.active.mode === "live" && page.active.discoverEnabled && page.active.ordinaryDiscovery && {
@@ -86,7 +88,8 @@ export function readPolicy(page: { route: string; revision: string; active: Inte
       excluded: page.active.elements.filter(element => !element.readable).map(({ label, role, selectors }) => ({ label, role, selectors })),
     }),
     elements: page.active.elements.filter(element => element.readable)
-      .map(({ id, role, label, selectors, container }) => ({ id: reference(ticket, id), role, label, selectors, container })) };
+      .map(({ id, role, label, selectors, container }) => ({ id: reference(ticket, id), role, label, selectors, container,
+        ...(id === expectedValue?.id && { expectedValue: expectedValue.value }) })) };
 }
 
 

@@ -615,12 +615,16 @@ describe("adaptive guidance", () => {
       await ctx.db.update(knowledgeSources).set({ enabled: false }).where(eq(knowledgeSources.id, source.json().source.id));
       const blocked = await send("arrive", 3, "/security");
       expect(blocked.json()).toMatchObject({ status: "blocked", reason: "The approved procedure is no longer available." });
-      expect((await send("cancel", blocked.json().revision)).json()).toMatchObject({ status: "cancelled" });
+      const cancelled = await send("cancel", 2);
+      expect(cancelled.statusCode, cancelled.body).toBe(200);
+      expect(cancelled.json()).toMatchObject({ status: "cancelled", revision: blocked.json().revision + 1 });
+      expect((await send("cancel", 2)).json()).toMatchObject({ status: "cancelled", revision: cancelled.json().revision });
       const routeAnswer = await request(path + "/messages", { question: "Guide me to Two-factor authentication", requestId: randomUUID() }, "/account-options");
       const routeResult = JSON.parse(routeAnswer.body.trim().split("\n").at(-1)!).result;
       expect(routeResult.requiresScreen).toBe(true);
       const [routeOffer] = routeResult.actions;
       expect(routeOffer).toMatchObject({ type: "start_task" });
+      expect((await send("cancel", 2)).statusCode).toBe(404);
       const routeEvent = (event: string, route: string, revision?: number) =>
         request(path + "/task", { event, taskId: routeOffer.actionId, revision }, route);
       expect((await routeEvent("accept", "/workspace-tools")).json()).toMatchObject({ error: "task_route_changed" });
@@ -635,6 +639,8 @@ describe("adaptive guidance", () => {
       expect(replanned.json()).toMatchObject({ status: "guiding", revision: 3, reason: "Route updated for your current page." });
       const staleArrival = await routeEvent("arrive", "/security", 2);
       expect(staleArrival.json()).toMatchObject({ status: "guiding", revision: 3, refreshRequired: true });
+      const synced = await routeEvent("sync", "/security", 2);
+      expect(synced.json()).toMatchObject({ status: "guiding", revision: 3 });
       const completed = await routeEvent("arrive", "/security", 3);
       expect(completed.json()).toMatchObject({ status: "completed", instruction: "You reached the requested page." });
       expect(ctx.generate).not.toHaveBeenCalled();

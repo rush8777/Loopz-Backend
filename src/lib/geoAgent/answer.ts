@@ -132,7 +132,13 @@ export async function answerFromKnowledge(options: AgentOptions) {
     localTrace?.record("initial_context", { historyLength: Math.min(options.history.length, 4),
       question: localTrace.fingerprint(options.question), fingerprint: localTrace.fingerprint(initial),
       screenAvailable: options.screen?.available, consent: options.screen?.consent,
-      candidates: pageContext.currentPage?.controls.map(control => control.ref) });
+      candidates: pageContext.currentPage?.controls.map(control => control.ref),
+      systemBytes: Buffer.byteLength(systemPrompt), toolDefinitionBytes: Buffer.byteLength(JSON.stringify(tools.definitions)),
+      historyBytes: Buffer.byteLength(JSON.stringify(options.history.slice(-4).map(({ question, message }) => ({ question: question.slice(0, 350), message: message.slice(0, 480) })))),
+      interfaceBytes: Buffer.byteLength(JSON.stringify(pageContext.currentPage ?? null)),
+      knowledgeBytes: Buffer.byteLength(JSON.stringify(pageContext.relevantKnowledge ?? [])),
+      skillBytes: Buffer.byteLength(JSON.stringify(pageContext.relevantSkills ?? [])),
+    });
     const messages: AiAgentMessage[] = [{ role: "user", text: initial }];
     let contextBytes = Buffer.byteLength(initial);
     for (let round = 0; round < env.GEO_AGENT_MODEL_ROUNDS; round++) {
@@ -166,7 +172,8 @@ export async function answerFromKnowledge(options: AgentOptions) {
           validateDecision(checked, tools, access, !!options.screen?.available, work), work);
         localTrace?.record("decision_validation", { decision: checked?.decision.kind,
           approvedEvidence: checked ? [...checked.approved] : [], rejectedLines: checked?.rejectedLines,
-          error: validation?.error, plan: validation?.proposal?.type });
+          error: validation?.error, plan: validation?.proposal?.type,
+          execution: validation?.proposal?.type === "start_task" && validation.proposal.plan.task.kind === "workflow" && !!validation.proposal.plan.task.execution });
         if (checked?.rejectedLines) flags.add("unsupported_claim");
         if (checked && validation && !validation.error) {
           result = checked;
