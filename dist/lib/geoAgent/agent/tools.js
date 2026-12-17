@@ -1,3 +1,4 @@
+import { currentExecutionSkill, operationFor } from "../../skills/execution.js";
 import { groundedFor, objectiveKey, verifiedReveal } from "../../interfaceKnowledge/trusted.js";
 import { z } from "zod";
 import { shortestPaths } from "../../interfaceKnowledge/navigation.js";
@@ -235,7 +236,7 @@ export function agentTools(options, signal) {
                 if (skill.workflow) {
                     const current = () => skillStillEligible(db, scope, skill, skillAccess);
                     return { ref, name, description: excerpt(description, 145), guideAvailable: false, score: skill.score,
-                        workflow: workflowPlanningContext(skill.workflow),
+                        workflow: { ...workflowPlanningContext(skill.workflow), mode: skill.workflow.mode },
                         evidence: evidence.add(ref, { text: `${name}. ${description}`, current }) };
                 }
                 const proof = evidence.add(ref, { text: `${name}. ${description}`, current: async () => !!await resolveGuide(skill) });
@@ -344,12 +345,18 @@ export function agentTools(options, signal) {
         actionEvidence.set(plan.evidence, { type: "start_task", target: reference });
         return { ref: reference, evidence: plan.evidence, instruction: plan.instruction };
     });
-    register("plan_workflow", "Build a bounded workflow from approved control references in order. For a temporary control supply its exact knowledgeEvidence reference as knowledge. Set reveal to a verified dependent control (next step or final completion evidence) named in the approved description or parent relationship. For a specific option or tab, selected:true verifies selection. Partial final steps without a known transition request a fresh observation; manual confirmation is used for unverifiable outcomes.", z.object({ steps: z.array(z.object({ element: ref, knowledge: ref.optional(), reveal: ref.optional(), selected: z.boolean().optional() }).strict()).min(1).max(6), partial: z.boolean().optional() }).strict(), "interface", "prepare", async (input) => {
+    register("plan_workflow", "Build a bounded workflow from approved control references in order. For a temporary control supply its exact knowledgeEvidence reference as knowledge. Set reveal to a verified dependent control (next step or final completion evidence) named in the approved description or parent relationship. For a specific option or tab, selected:true verifies selection. Use an Execute Skill reference as skill only when the visitor asks Geo to act and the workflow matches. Set expanded:true for a verified expandable control. Partial final Guide steps without a known transition request a fresh observation.", z.object({ steps: z.array(z.object({ element: ref, knowledge: ref.optional(), reveal: ref.optional(), selected: z.boolean().optional(), expanded: z.boolean().optional() }).strict()).min(1).max(6), partial: z.boolean().optional(), skill: ref.optional() }).strict(), "interface", "prepare", async (input) => {
         if (!access.canStart || !page)
             return errors("workflow_unavailable");
         const selected = input.steps.map(step => elements.get(step.element));
         if (selected.some(target => !target || !eligibleHighlight(target)) || !currentPage(selected[0].page))
             return errors("invalid_reference");
+        const skill = input.skill ? skills.get(input.skill) : undefined;
+        const execution = options.continuation?.execution ??
+            (skill?.workflow?.mode === "execute" ? { id: skill.id, revision: skill.versionId } : undefined);
+        const workflow = execution && await currentExecutionSkill(db, scope, config.skillIds, execution);
+        if (input.skill && (!workflow || options.continuation))
+            return errors("execution_unavailable");
         const navigation = selected.some(target => target?.element.destination) ? await graph() : undefined;
         const steps = [];
         for (let i = 0; i < selected.length; i++) {
@@ -370,6 +377,7 @@ export function agentTools(options, signal) {
                 ["button", "menuitem", "tab", "combobox", "link", "option"].includes(target.element.role) &&
                 relationship(next);
             const reveal = input.steps[i].reveal ?? (inferred ? input.steps[i + 1].element : undefined);
+            const rule = workflow && !temporary ? operationFor(workflow, target.page, target.element) : undefined;
             let completion = { type: "manual" };
             if (target.element.destination) {
                 if (!destination || next && next.page.id !== destination.id)
@@ -394,6 +402,12 @@ export function agentTools(options, signal) {
                     return errors("unverified_transition");
                 completion = { type: "selected" };
             }
+            else if (input.steps[i].expanded && ["button", "combobox", "menuitem"].includes(target.element.role)) {
+                completion = { type: "expanded" };
+            }
+            else if (rule && ["type", "select"].includes(rule.operation) && rule.allowedValues.length === 1) {
+                completion = { type: "local_value" };
+            }
             else if (input.partial && !next && ["button", "menuitem", "tab", "combobox", "link", "option", "checkbox", "radio", "switch"].includes(target.element.role)) {
                 completion = { type: "observe" };
             }
@@ -402,7 +416,7 @@ export function agentTools(options, signal) {
         }
         const key = JSON.stringify(input);
         const proof = evidence.add(key, { text: steps.map(step => step.instruction).join(" ") });
-        const reference = plans.add(key, { task: { kind: "workflow", steps, ...(input.partial && { partial: true }) }, evidence: proof, instruction: steps[0].instruction });
+        const reference = plans.add(key, { task: { kind: "workflow", steps, ...(execution && { execution }), ...(input.partial && { partial: true }) }, evidence: proof, instruction: steps[0].instruction });
         actionEvidence.set(proof, { type: "start_task", target: reference });
         return { verifiedPlan: reference, evidence: proof, instructions: steps.map(step => step.instruction) };
     });
