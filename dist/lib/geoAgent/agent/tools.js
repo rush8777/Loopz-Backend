@@ -7,7 +7,8 @@ import { canHighlight } from "../highlight.js";
 import { activeDocumentSteps, documentedSteps, graphPlan } from "../task.js";
 import { requestEmbeddings } from "../queryEmbeddings.js";
 import { retrieveGeoKnowledge, withinSignal } from "../adaptiveRetrieval.js";
-import { retrieveSkills } from "../../skills/retrieval.js";
+import { workflowPlanningContext } from "../../skills/contracts.js";
+import { retrieveSkills, skillStillEligible } from "../../skills/retrieval.js";
 import { elementRank, evidenceDescription, interfaceSemanticSearch, interfaceTerms, lexicalInterfaceRank, strongInterfaceMatch } from "../../interfaceKnowledge/semantics.js";
 import { clipEvidence, plainEvidence } from "../evidence.js";
 import { agentRef as ref, References } from "./grounding.js";
@@ -199,16 +200,23 @@ export function agentTools(options, signal) {
             input.query === options.question.trim().slice(0, 180) && cached.sources === JSON.stringify(config.sourceIds.slice().sort()) &&
             cached.pageId === page?.id && cached.revision === page.revision && cached.revisionKey === await knowledgeRevisionKey(db, { ...scope, sourceIds: config.sourceIds });
         const current = reuse ? await currentKnowledgeMatches(db, { ...scope, sourceIds: config.sourceIds }, cached.chunks) : undefined;
-        const matches = current && current.length === cached.chunks.length && input.limit <= 6 ? current.slice(0, input.limit)
-            : (await retrieveGeoKnowledge(db, embeds.embedder, { ...scope, publicOnly: true, question: input.query, sourceIds: config.sourceIds, topK: input.limit, signal: work }, false, () => { })).matches;
+        const reused = current && current.length === cached.chunks.length && input.limit <= 6;
+        const matches = reused ? current.slice(0, input.limit)
+            : (await retrieveGeoKnowledge(db, embeds.embedder, { ...scope, publicOnly: true, question: input.query, sourceIds: config.sourceIds, topK: input.limit, signal: work,
+                localTrace: options.localTrace }, false, () => { })).matches;
+        options.localTrace?.record("knowledge_cache", { query: options.localTrace.fingerprint(input.query), hit: !!reused });
         work.throwIfAborted();
         return { items: matches.map(item => {
                 knowledge.set(item.chunkId, item);
                 const citation = { documentId: item.documentId, title: item.title, url: item.url };
                 const reference = documents.add(item.chunkId, item);
-                const text = clipEvidence(plainEvidence(item.content), 580);
+                const content = plainEvidence(item.content);
+                const text = clipEvidence(content, 580);
+                const visibleText = text.replace(/\s+/g, " ");
+                const sourceParagraphs = content.split(/\n\s*\n/u).map(paragraph => paragraph.replace(/\s+/g, " ").trim())
+                    .filter(paragraph => paragraph && visibleText.includes(paragraph));
                 return { ref: reference, title: item.title, section: item.heading, excerpt: text, numberedProcedure: documentedSteps(item.content).length > 1,
-                    evidence: evidence.add(reference, { text: `${item.title}. ${text}`, citation,
+                    evidence: evidence.add(reference, { text: `${item.title}. ${text}`, citation, sourceParagraphs,
                         current: () => currentPublicChunk(db, { ...scope, sourceIds: config.sourceIds }, item.chunkId) }) };
             }) };
     });
@@ -216,18 +224,26 @@ export function agentTools(options, signal) {
         return resolveGuidanceGuide(db, scope, { skillId: skill.id, skillRevision: skill.versionId }, config.skillIds, access.origin, access.verifiedIdentity);
     }
     async function skillResults(text, start, count, work, list) {
-        const found = await retrieveSkills(db, scope, config.skillIds ?? [], text, { origin: access.origin, verifiedIdentity: access.verifiedIdentity, inspect: access.preview, permitted: access.permitted }, embeds.embedder, work, list && !text);
+        const skillAccess = { origin: access.origin, verifiedIdentity: access.verifiedIdentity, inspect: access.preview,
+            permitted: access.permitted, workflowPage: !list && access.pageUrl ? new URL(access.pageUrl).pathname : undefined };
+        const found = await retrieveSkills(db, scope, config.skillIds ?? [], text, skillAccess, embeds.embedder, work, list && !text);
         work.throwIfAborted();
         skillMetrics = found;
         return { items: found.eligibleActions.slice(start, start + count).map(skill => {
                 const ref = skills.add(skill.id + "/" + skill.versionId, skill);
                 const { name, description, intentExamples } = skill.metadata;
+                if (skill.workflow) {
+                    const current = () => skillStillEligible(db, scope, skill, skillAccess);
+                    return { ref, name, description: excerpt(description, 145), guideAvailable: false, score: skill.score,
+                        workflow: workflowPlanningContext(skill.workflow),
+                        evidence: evidence.add(ref, { text: `${name}. ${description}`, current }) };
+                }
                 const proof = evidence.add(ref, { text: `${name}. ${description}`, current: async () => !!await resolveGuide(skill) });
                 actionEvidence.set(proof, { type: "start_guide", target: ref });
                 return { ref, name, description, intentExamples: intentExamples.slice(0, 2), guideAvailable: true, score: skill.score, evidence: proof };
             }), nextOffset: start + count < found.eligibleCount ? start + count : null };
     }
-    register("search_skills", "Search the eligible Geo skills and their associated published walkthroughs. Results are ranked suggestions.", z.object({ query, limit }).strict(), "guidance", "read", (input, work) => skillResults(input.query, 0, input.limit, work, false));
+    register("search_skills", "Search eligible published walkthroughs and natural-language workflows. Workflow instructions are planning hints and require independently verified controls and transitions.", z.object({ query, limit }).strict(), "guidance", "read", (input, work) => skillResults(input.query, 0, input.limit, work, false));
     register("list_guides", "List published guides enabled for Geo and eligible for this visitor. Search is optional.", z.object({ query: query.optional(), offset, limit }).strict(), "guidance", "read", async (input, work) => {
         const result = await skillResults(input.query ?? "", input.offset, input.limit, work, true);
         const items = await Promise.all(result.items.map(async (item) => {
@@ -265,8 +281,10 @@ export function agentTools(options, signal) {
         return { page: pageData(selected), items: links.slice(input.offset, input.offset + input.limit).map(element => controlData({ page: selected, element }, navigation)),
             nextOffset: input.offset + input.limit < links.length ? input.offset + input.limit : null };
     });
-    register("plan_navigation", "Find a verified route to an approved destination page. A returned verifiedPlan can be passed directly to start_task.", z.object({ destination: ref }).strict(), "interface", "read", async (input) => {
-        const target = pages.get(input.destination);
+    register("plan_navigation", "Find a verified route. Use destination for a page objective or element for an approved off-page control. An element plan includes the control after arrival. Pass verifiedPlan directly to start_task.", z.object({ destination: ref.optional(), element: ref.optional() }).strict(), "interface", "read", async (input) => {
+        if (!!input.destination === !!input.element)
+            return errors("invalid_arguments");
+        const target = input.element ? elements.get(input.element)?.page : pages.get(input.destination);
         const navigation = await graph();
         if (!target || !page || !navigation?.pages.some(item => currentPage(item)))
             return errors("route_unavailable");
@@ -277,6 +295,13 @@ export function agentTools(options, signal) {
         const steps = shortestPaths(navigation, page.id).get(target.id);
         if (!steps?.length || steps.at(-1)?.to.revision !== target.revision)
             return { reachable: false, limitation: "No verified eligible route." };
+        if (input.element) {
+            const route = steps.map(({ from, control }) => ({
+                element: elements.add(pageRef(from) + "/" + control.id, { page: from, element: control }),
+            }));
+            return execute({ id: "navigation-workflow", name: "plan_workflow",
+                arguments: { steps: [...route, { element: input.element }] } }, false);
+        }
         const planned = { schemaVersion: 1, destination: target, steps };
         const reference = routes.add(input.destination, planned);
         const instructions = steps.map(({ from, to, control }) => `From ${from.name}, select “${control.label}” to open ${to.name}.`);
@@ -536,6 +561,8 @@ export function agentTools(options, signal) {
             config.sourceIds.length ? lookup("search_knowledge", 2) : undefined,
             !options.continuation && config.guidance?.enabled && config.skillIds?.length ? lookup("search_skills", 2) : undefined,
         ]) : [];
+        options.localTrace?.record("initial_lookups", { skippedForInterface: !!confident && !options.trustedContext,
+            permitted: access.permitted, knowledgeItems: Array.isArray(knowledge) ? knowledge.length : 0 });
         return { currentPage, relevantKnowledge: knowledge, relevantSkills: skills, progress: progressResult };
     }
     function bounded(result, size, start) {
@@ -580,6 +607,13 @@ export function agentTools(options, signal) {
                 return resultSchema.safeParse(checked).success ? checked : errors("invalid_tool_output");
             }).catch(() => errors(work.aborted ? "tool_timeout" : "tool_failed")));
         const result = await cache.get(key);
+        if (options.localTrace) {
+            const refs = Array.isArray(result.items) ? result.items.flatMap(item => item && typeof item === "object" && "ref" in item && typeof item.ref === "string" ? [item.ref] : []) : [];
+            const suppliedChunks = call.name === "search_knowledge" ? refs.map(ref => documents.get(ref)?.chunkId ?? "") : [];
+            options.localTrace.record("tool_result", { name: call.name, initial: !record, cached,
+                durationMs: Math.round(performance.now() - started), error: typeof result.error === "string" ? result.error : undefined,
+                refs, suppliedChunks });
+        }
         if (record)
             trace.push({ name: call.name, arguments: keys.filter(key => ["query", "limit", "offset", "kind", "role", "page", "element", "destination", "route", "document", "plan", "guide"].includes(key)),
                 durationMs: Math.round(performance.now() - started), cached, resultCount: Array.isArray(result.items) ? result.items.length : undefined,
