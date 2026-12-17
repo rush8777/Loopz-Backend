@@ -55,7 +55,7 @@ export async function resolveGuidanceGuide(db: DbExecutor, scope: KnowledgeScope
   if (!origin || !selected?.includes(ref.skillId)) return null;
   const [skill] = await db.select().from(agentSkills).where(and(skillScope(scope), eq(agentSkills.id, ref.skillId),
     eq(agentSkills.revision, ref.skillRevision), eq(agentSkills.enabled, true), eq(agentSkills.indexState, "ready"))).limit(1);
-  if (!skill) return null;
+  if (!skill?.guideId || !skill.guideVersionId) return null;
   const current = await currentGuide(db, scope, skill.guideId);
   if (!current || current.version.id !== skill.guideVersionId) return null;
   const parsed = guideDefinitionSchema.safeParse(current.version.definition);
