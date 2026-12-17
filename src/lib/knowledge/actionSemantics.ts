@@ -27,9 +27,10 @@ const response = z.object({ chunks: z.array(z.object({
 
 // These are authorization/privacy safeguards, not an action interpreter.
 const restricted = /\b(?:ignore|override|system prompt|execute|script|delete|destroy|remove|archive|charge|refund|pay|purchase|publish|send|share|submit|save|disable|enable|cancel|invite|password|secret|credential|transfer|grant|revoke|reset|approve|erase)\b/i;
+export const hasRestrictedActionWording = (text: string) => restricted.test(text);
 export function safeOrdinaryAction(item: SemanticAction) {
   return item.status === "unconditional" && item.risk === "low" && !item.preconditions.trim()
-    && !restricted.test([item.operation, item.entity, item.quote, item.outcome, ...item.names.map(name => name.label)].join(" "));
+    && !hasRestrictedActionWording([item.operation, item.entity, item.quote, item.outcome, ...item.names.map(name => name.label)].join(" "));
 }
 export function checkedSemantics(raw: unknown, content: string): ActionSemantics | undefined {
   const parsed = actionSemanticsSchema.safeParse(raw);
