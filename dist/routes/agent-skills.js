@@ -1,3 +1,4 @@
+import { executionEnabled } from "../lib/skills/execution.js";
 import { and, eq, gte, sql } from "drizzle-orm";
 import { z } from "zod";
 import { env } from "../config.js";
@@ -18,7 +19,7 @@ export function registerAgentSkills(app, db, provider) {
         const params = request.params;
         if (!await siteExists(params))
             return reply.code(404).send({ error: "site_not_found" });
-        return { skills: await listSkills(db, params) };
+        return { skills: await listSkills(db, params), executionEnabled: executionEnabled(params.siteId) };
     });
     const workflowRoute = { preHandler, config: { rateLimit: { max: 20, timeWindow: "1 minute" } } };
     app.post(`${prefix}/workflows`, workflowRoute, async (request, reply) => {
