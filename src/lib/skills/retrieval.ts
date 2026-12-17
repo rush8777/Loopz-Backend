@@ -1,3 +1,4 @@
+import { executionEnabled } from "./execution.js";
 import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import type { Db } from "../../db/client.js";
 import { agentSkills, experiences, experienceVersions, sites } from "../../db/schema.js";
@@ -63,7 +64,7 @@ async function checkEligibility(db: Db, scope: KnowledgeScope, skills: RankedSki
     const current = byId.get(skill.id);
     if (current?.revision === skill.versionId && current.workflow) {
       const { pages, mode } = current.workflow;
-      const permitted = access.permitted !== false && !!access.workflowPage && mode === "guide"
+      const permitted = access.permitted !== false && !!access.workflowPage && (mode === "guide" || executionEnabled(scope.siteId))
         && (!pages.length || pages.includes(access.workflowPage));
       outcomes.set(skill.id, permitted ? undefined : "workflow_unavailable");
       continue;
