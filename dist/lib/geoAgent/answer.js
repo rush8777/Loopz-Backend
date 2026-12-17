@@ -15,6 +15,12 @@ const providerMessages = {
     invalid_response: "Geo couldn’t verify the model’s response. Try asking about a specific feature.",
     unavailable: "Geo’s model is temporarily unavailable. Try again shortly.",
 };
+function matchesIntent(proposal, intent) {
+    if (intent === "explain")
+        return true;
+    const location = proposal.type === "start_task" && proposal.plan.task.kind === "workflow" && !!proposal.plan.task.location;
+    return (intent === "locate_element") === location;
+}
 async function validateDecision(result, tools, access, screenAvailable, signal) {
     const { decision, kinds, approved } = result;
     if (!result.message)
@@ -23,7 +29,7 @@ async function validateDecision(result, tools, access, screenAvailable, signal) 
         const proposal = await tools.resolveAction(decision.action, signal, decision.intent);
         if (!proposal)
             return { error: "The action reference is unknown or ineligible. Use a verified action or explain why guidance is unavailable." };
-        if ((decision.intent === "locate_element") !== (proposal.type === "start_task" && proposal.plan.task.kind === "workflow" && !!proposal.plan.task.location)) {
+        if (!matchesIntent(proposal, decision.intent)) {
             return { error: "Use locate_element for a highlight and guide_workflow for a route or walkthrough." };
         }
         if (kinds.has("clarification") || kinds.has("limitation") ||
@@ -55,7 +61,8 @@ async function validateDecision(result, tools, access, screenAvailable, signal) 
     }
     if (reason === "no_verified_match" && decision.intent !== "explain") {
         for (const action of tools.referencedActions(approved)) {
-            if (await tools.resolveAction(action, signal, decision.intent)) {
+            const proposal = await tools.resolveAction(action, signal, decision.intent);
+            if (proposal && matchesIntent(proposal, decision.intent)) {
                 return { error: "The reply cites an eligible action. Offer it, or use text_only when the visitor requested text only." };
             }
         }
@@ -63,7 +70,7 @@ async function validateDecision(result, tools, access, screenAvailable, signal) 
     return {};
 }
 export async function answerFromKnowledge(options) {
-    const { config, provider, signal, onDelta, access } = options;
+    const { config, provider, signal, onDelta, access, localTrace } = options;
     const executionId = randomUUID();
     const started = performance.now();
     const deadline = AbortSignal.timeout(env.GEO_AGENT_REASONING_MS);
@@ -87,10 +94,11 @@ export async function answerFromKnowledge(options) {
         if (!provider.agentTurn)
             throw new AiAgentProviderError("unsupported_tools");
         const contextStarted = performance.now();
+        const pageContext = await tools.initialContext();
         const initial = JSON.stringify({
             site: access.siteName?.slice(0, 100) ?? config.appearance.name,
             preferences: access.permitted ? config.instructions.slice(0, 1000) : "",
-            ...await tools.initialContext(),
+            ...pageContext,
             capabilities: { offerHighlight: access.permitted && access.canStart && !!options.screen?.available,
                 verifiedNavigation: access.permitted && access.canStart && !!options.navigation,
                 publishedGuides: access.permitted && access.canStart && !!config.guidance?.enabled && !!config.skillIds?.length },
@@ -102,6 +110,10 @@ export async function answerFromKnowledge(options) {
             continuation: options.continuation,
         });
         initialContextMs = Math.round(performance.now() - contextStarted);
+        localTrace?.record("initial_context", { historyLength: Math.min(options.history.length, 4),
+            question: localTrace.fingerprint(options.question), fingerprint: localTrace.fingerprint(initial),
+            screenAvailable: options.screen?.available, consent: options.screen?.consent,
+            candidates: pageContext.currentPage?.controls.map(control => control.ref) });
         const messages = [{ role: "user", text: initial }];
         let contextBytes = Buffer.byteLength(initial);
         for (let round = 0; round < env.GEO_AGENT_MODEL_ROUNDS; round++) {
@@ -110,12 +122,17 @@ export async function answerFromKnowledge(options) {
             const remaining = env.GEO_AGENT_REASONING_MS - (performance.now() - started);
             const turnSignal = AbortSignal.any([work, AbortSignal.timeout(Math.max(1, Math.ceil(finalOnly ? remaining : remaining * 0.85)))]);
             providerCalls++;
+            const modelStarted = localTrace ? performance.now() : 0;
             const turn = await withinSignal(provider.agentTurn({
                 system: correction ? systemPrompt + "\n\nThe previous final decision failed validation. " + correction +
                     " Return a corrected final JSON object using only the references already provided." : systemPrompt,
                 messages, tools: tools.definitions, finalOnly,
                 maxOutputTokens: env.GEO_AGENT_OUTPUT_TOKENS, signal: turnSignal,
             }), turnSignal);
+            localTrace?.record("model_turn", { round, finalOnly, contextBytes, corrected: !!correction,
+                durationMs: Math.round(performance.now() - modelStarted), finish: turn.finishReason,
+                inputTokens: turn.usage.promptTokens, outputTokens: turn.usage.completionTokens,
+                tools: turn.calls.map(call => call.name) });
             usage.promptTokens += turn.usage.promptTokens;
             usage.completionTokens += turn.usage.completionTokens;
             usage.totalTokens += turn.usage.totalTokens || turn.usage.promptTokens + turn.usage.completionTokens;
@@ -127,6 +144,9 @@ export async function answerFromKnowledge(options) {
             if (!turn.calls.length) {
                 const checked = await withinSignal(validateResponse(turn.text, tools.evidence, work), work);
                 const validation = checked && await withinSignal(validateDecision(checked, tools, access, !!options.screen?.available, work), work);
+                localTrace?.record("decision_validation", { decision: checked?.decision.kind,
+                    approvedEvidence: checked ? [...checked.approved] : [], rejectedLines: checked?.rejectedLines,
+                    error: validation?.error, plan: validation?.proposal?.type });
                 if (checked?.rejectedLines)
                     flags.add("unsupported_claim");
                 if (checked && validation && !validation.error) {
@@ -143,7 +163,10 @@ export async function answerFromKnowledge(options) {
                     fallbackReason = "invalid_guidance_decision";
                     break;
                 }
-                correction = validation?.error ?? "Use the specified decision and lines schema.";
+                correction = (validation?.error ?? "Use the specified decision and lines schema.") +
+                    (checked?.decision.kind === "text_only" && checked.rejectedLines
+                        ? ' Use one factual line per independent fact. For each line cite the single supporting document evidence reference (the evidence field, never ref) and set sourceParagraph to the 1-based paragraph number in its excerpt, counting blank-line-separated paragraphs. Geo may display that paragraph verbatim. Choose only complete paragraphs that answer the question and retain applicable qualifications.'
+                        : "");
                 flags.add("corrected_decision");
                 continue;
             }
@@ -214,7 +237,7 @@ export async function answerFromKnowledge(options) {
     const reasoning = { executionId, provider: provider?.name ?? null, model: provider?.model ?? null, flags: [...flags],
         providerCalls, toolCalls, tools: tools.trace, retrievalRounds: tools.trace.filter(tool => !tool.cached && /^(?:search_|list_)/.test(tool.name)).length,
         path: providerCalls > 1 ? "adaptive" : proposal?.type === "start_task" && proposal.target ? "fast" : "standard", fallbackReason, embeddingCalls: tools.embeds.usage.calls,
-        initialContextMs, embeddingTokens: tools.embeds.usage.tokens, inputTokens: usage.promptTokens, outputTokens: usage.completionTokens,
+        initialContextMs, localTrace: localTrace?.events, embeddingTokens: tools.embeds.usage.tokens, inputTokens: usage.promptTokens, outputTokens: usage.completionTokens,
         totalTokens: usage.totalTokens + tools.embeds.usage.tokens, firstDeltaMs, firstActionMs, totalMs: Math.round(performance.now() - started) };
     const diagnostics = { recommendation, retrievalMs: metrics?.retrievalMs ?? 0,
         eligibleCount: metrics?.eligibleCount ?? 0, embeddingTokens: tools.embeds.usage.tokens,
