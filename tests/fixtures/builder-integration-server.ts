@@ -123,6 +123,12 @@ const flowProvider: AiProvider = {
 const app = await buildApp(db, env.GUIDE_CAPTURE_ENABLED ? { aiProvider: guideCaptureProvider }
   : process.env.GEO_AGENT_INTEGRATION === "true" ? { aiProvider: geoProvider, knowledgeEmbedder: null }
   : process.env.FLOW_AI_INTEGRATION === "true" ? { aiProvider: flowProvider } : {});
+if (env.GEO_EXECUTION_ENABLED) {
+  app.post('/__test__/execution-site/:siteId', async request => {
+    env.GEO_EXECUTION_SITE_IDS.push((request.params as { siteId: string }).siteId);
+    return { enabled: true };
+  });
+}
 app.get('/__test__/geo-model-calls', async () => ({ calls: geoModelCalls }));
 app.get('/__test__/ready', async () => ({ isolated: true }));
 app.get('/__test__/analytics/:experienceId', async request => {
