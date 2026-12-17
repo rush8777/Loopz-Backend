@@ -3,12 +3,16 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { knowledgeChunks as chunks, knowledgeDocuments as documents, knowledgeSources as sources } from "../../db/schema.js";
 import { clipEvidence } from "./evidence.js";
 export const taskOffer = z.object({
-    type: z.literal("start_task"), actionId: z.uuid(), label: z.literal("Guide me through this"), expiresAt: z.number().int().positive(),
+    type: z.literal("start_task"), actionId: z.uuid(), label: z.enum(["Guide me through this", "Allow Geo to act"]), expiresAt: z.number().int().positive(),
 }).strict();
 export const taskEvent = z.discriminatedUnion("event", [
-    z.object({ event: z.literal("accept"), taskId: z.uuid(), identityToken: z.string().max(5000).optional() }).strict(),
+    z.object({ event: z.literal("accept"), taskId: z.uuid(), executionConsent: z.literal(true).optional(), identityToken: z.string().max(5000).optional() }).strict(),
+    z.object({ event: z.literal("claim_operation"), taskId: z.uuid(), revision: z.number().int().min(1),
+        identityToken: z.string().max(5000).optional() }).strict(),
+    z.object({ event: z.literal("operation_result"), taskId: z.uuid(), revision: z.number().int().min(1),
+        operationId: z.uuid(), outcome: z.enum(["verified", "unknown"]), identityToken: z.string().max(5000).optional() }).strict(),
     z.object({ event: z.literal("observe"), taskId: z.uuid(), revision: z.number().int().min(1),
-        identityToken: z.string().max(5000).optional(), actionId: z.uuid(), requestId: z.uuid(), screen: z.unknown(),
+        identityToken: z.string().max(5000).optional(), operationId: z.uuid().optional(), actionId: z.uuid(), requestId: z.uuid(), screen: z.unknown(),
     }).strict(),
     z.object({ event: z.literal("located"), taskId: z.uuid(), revision: z.number().int().min(1), actionId: z.uuid(),
         identityToken: z.string().max(5000).optional() }).strict(),
@@ -18,7 +22,7 @@ export const taskEvent = z.discriminatedUnion("event", [
         identityToken: z.string().max(5000).optional(),
         activation: z.object({ actionId: z.uuid(), source: z.url().max(2000) }).strict().optional(),
     }).strict(),
-    z.object({ event: z.enum(["continue", "pause", "resume", "cancel"]), taskId: z.uuid(),
+    z.object({ event: z.enum(["continue", "pause", "resume", "cancel", "take_control"]), taskId: z.uuid(),
         revision: z.number().int().min(1), identityToken: z.string().max(5000).optional() }).strict(),
 ]);
 export function graphPlan(plan) {
