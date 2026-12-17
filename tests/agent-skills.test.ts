@@ -1,4 +1,6 @@
-import { generateKeyPairSync, sign } from "node:crypto";
+import { env } from "../src/config.js";
+import { operationFor } from "../src/lib/skills/execution.js";
+import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { InjectOptions } from "fastify";
@@ -127,6 +129,51 @@ describe("Agent skills", () => {
     const [created] = await list();
     expect((await send("PUT", `${path}/${created.id}`, { action: "publish", draftRevision: created.draftRevision })).statusCode).toBe(422);
     expect((await list())[0]).toMatchObject({ status: "draft", workflow: null, enabled: false });
+  });
+
+  it("binds Execute publication to a rollout site, reviewed target, and current interface revision", async () => {
+    const prior = { enabled: env.GEO_EXECUTION_ENABLED, sites: env.GEO_EXECUTION_SITE_IDS };
+    const page = "/billing";
+    const target = { id: randomUUID(), label: "Invoice filter", role: "button" as const, category: "Controls" as const,
+      description: "Opens the invoice filter.", selectors: ['[data-testid="invoice-filter"]'], readable: true };
+    const consequential = { ...target, id: randomUUID(), label: "Save invoice", description: "Creates a persistent invoice.",
+      selectors: ['[data-testid="save-invoice"]'] };
+    const registration = await send("POST", "/knowledge/interface/pages", { name: "Billing", route: page, url: origin + page });
+    expect(registration.statusCode, registration.body).toBe(201);
+    const endpoint = "/knowledge/interface/pages/" + registration.json().page.id;
+    const existing = (await send("GET", endpoint)).json().page;
+    const updated = await send("PATCH", endpoint, { version: existing.version, draft: {
+      ...existing.draft, liveEnabled: true, elements: [target, consequential],
+    } });
+    expect(updated.statusCode, updated.body).toBe(200);
+    const approved = await send("POST", endpoint + "/approve", { version: updated.json().page.version });
+    expect(approved.statusCode, approved.body).toBe(200);
+    const draft = { metadata, mode: "execute", instructions: "Open the invoice filter.", expectedOutcome: "Filter options appear." };
+    try {
+      env.GEO_EXECUTION_ENABLED = true;
+      env.GEO_EXECUTION_SITE_IDS = [];
+      const publishScope = async (targetId: string, reviewed?: true) => {
+        const workflow = await send("POST", "/agent-skills/workflows", {
+          ...draft, scope: [{ page, targetId, reviewed, operation: "click" }],
+        });
+        expect(workflow.statusCode, workflow.body).toBe(201);
+        const { id } = workflow.json();
+        const record = (await list()).find((record: { id: string }) => record.id === id);
+        return send("PUT", `/agent-skills/workflows/${id}`, { action: "publish", draftRevision: record.draftRevision });
+      };
+      expect((await publishScope(target.id, true)).statusCode).toBe(422);
+      env.GEO_EXECUTION_SITE_IDS = [siteId];
+      expect((await publishScope(target.id)).statusCode).toBe(422);
+      expect((await publishScope(consequential.id, true)).statusCode).toBe(422);
+      expect((await publishScope(target.id, true)).statusCode).toBe(200);
+      const published = (await list()).find((record: { enabled: boolean }) => record.enabled);
+      const revision = approved.json().page.revision;
+      expect(operationFor(published.workflow, { route: page, revision }, target)).toMatchObject({ interfaceRevision: revision, reviewed: true });
+      expect(operationFor(published.workflow, { route: page, revision: "changed" }, target)).toBeUndefined();
+    } finally {
+      env.GEO_EXECUTION_ENABLED = prior.enabled;
+      env.GEO_EXECUTION_SITE_IDS = prior.sites;
+    }
   });
 
   it("requires publication and explicit opt-in, validates inputs, isolates orgs, and enforces revision checks", async () => {
