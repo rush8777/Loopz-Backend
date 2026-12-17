@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import type { Db } from "../../db/client.js";
 import { agentSkills, experiences, experienceVersions, sites } from "../../db/schema.js";
 import { matchesExperienceAudience } from "../experiences/audience.js";
@@ -9,17 +9,18 @@ import type { KnowledgeScope } from "../knowledge/retrieval.js";
 import { rankSkills, type RankedSkill } from "./ranking.js";
 import { skillScope } from "./registry.js";
 
-type SkillAccess = { origin?: string; verifiedIdentity?: string; inspect?: boolean; permitted?: boolean };
+type SkillAccess = { origin?: string; verifiedIdentity?: string; inspect?: boolean; permitted?: boolean; workflowPage?: string };
 type Candidate = { id: string; name: string; score: number; eligible: boolean; reason?: string };
 
-function availableBase(db: Db, scope: KnowledgeScope, ids: string[]) {
+function availableBase(db: Db, scope: KnowledgeScope, ids: string[], access: SkillAccess) {
   return and(skillScope(scope), inArray(agentSkills.id, ids), eq(agentSkills.enabled, true), eq(agentSkills.indexState, "ready"),
-    inArray(agentSkills.guideId, db.select({ id: experiences.id }).from(experiences)
+    or(access.workflowPage ? isNotNull(agentSkills.workflow) : undefined,
+      inArray(agentSkills.guideId, db.select({ id: experiences.id }).from(experiences)
       .innerJoin(sites, and(eq(sites.id, experiences.siteId), eq(sites.orgId, scope.orgId)))
       .innerJoin(experienceVersions, and(eq(experienceVersions.id, experiences.publishedVersionId),
         eq(experienceVersions.experienceId, experiences.id), eq(experienceVersions.state, "published")))
       .where(and(eq(experiences.siteId, scope.siteId), eq(experiences.kind, "guide"), eq(experiences.status, "published"),
-        eq(experiences.publishedVersionId, agentSkills.guideVersionId)))));
+        eq(experiences.publishedVersionId, agentSkills.guideVersionId))))));
 }
 
 export async function excludeGuide(
@@ -42,9 +43,9 @@ export async function excludeGuide(
 
 async function checkEligibility(db: Db, scope: KnowledgeScope, skills: RankedSkill[], access: SkillAccess) {
   if (!skills.length) return new Map<string, string | undefined>();
-  const definitions = await db.select({ id: agentSkills.id, revision: agentSkills.revision, definition: experienceVersions.definition })
-    .from(agentSkills).innerJoin(experienceVersions, eq(experienceVersions.id, agentSkills.guideVersionId))
-    .where(availableBase(db, scope, skills.map(skill => skill.id)));
+  const definitions = await db.select({ id: agentSkills.id, revision: agentSkills.revision, definition: experienceVersions.definition, workflow: agentSkills.workflow })
+    .from(agentSkills).leftJoin(experienceVersions, eq(experienceVersions.id, agentSkills.guideVersionId))
+    .where(availableBase(db, scope, skills.map(skill => skill.id), access));
   const byId = new Map(definitions.map(row => [row.id, row]));
   const outcomes = new Map<string, string | undefined>();
   const memberships = new Map<string, Promise<boolean>>();
@@ -60,6 +61,13 @@ async function checkEligibility(db: Db, scope: KnowledgeScope, skills: RankedSki
   };
   for (const skill of skills) {
     const current = byId.get(skill.id);
+    if (current?.revision === skill.versionId && current.workflow) {
+      const { pages, mode } = current.workflow;
+      const permitted = access.permitted !== false && !!access.workflowPage && mode === "guide"
+        && (!pages.length || pages.includes(access.workflowPage));
+      outcomes.set(skill.id, permitted ? undefined : "workflow_unavailable");
+      continue;
+    }
     outcomes.set(skill.id, current?.revision !== skill.versionId
       ? "guide_unavailable"
       : await excludeGuide(skill.metadata, current.definition, access, audience).catch(() => "eligibility_unverified"));
@@ -84,7 +92,7 @@ export type SkillSearchResult = {
 export async function retrieveSkills(db: Db, scope: KnowledgeScope, ids: string[], question: string, access: SkillAccess,
   embedder: KnowledgeEmbedder | null, signal: AbortSignal, list = false): Promise<SkillSearchResult> {
   const started = performance.now();
-  const where = ids.length ? availableBase(db, scope, ids) : undefined;
+  const where = ids.length ? availableBase(db, scope, ids, access) : undefined;
   let embeddingTokens = 0;
   let degraded = false;
   let vector: number[] | undefined;
@@ -105,7 +113,7 @@ export async function retrieveSkills(db: Db, scope: KnowledgeScope, ids: string[
       WHEN ${agentSkills.embeddingKey} = ${embedder!.key} AND ${agentSkills.embedding} IS NOT NULL
       THEN 1.0 - vector_distance_cos(vector32(${agentSkills.embedding}), vector32(${JSON.stringify(vector)}))
       ELSE NULL END` : sql<number | null>`NULL`;
-    return where ? db.select({ id: agentSkills.id, versionId: agentSkills.revision, metadata: agentSkills.metadata, similarity })
+    return where ? db.select({ id: agentSkills.id, versionId: agentSkills.revision, metadata: agentSkills.metadata, workflow: agentSkills.workflow, similarity })
       .from(agentSkills).where(where).limit(500) : [];
   };
   const matches = await rows(true).catch(error => {
