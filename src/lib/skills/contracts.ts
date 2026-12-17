@@ -20,6 +20,8 @@ const interactionScope = z.object({
   page: skillPagePath,
   targetId: bounded(100),
   operation: z.enum(["click", "type", "select", "navigate"]),
+  reviewed: z.literal(true).optional(),
+  interfaceRevision: z.string().max(100).optional(),
   allowedValues: z.array(bounded(160)).max(12).default([]),
 }).strict().superRefine((scope, ctx) => {
   const requiresValue = scope.operation === "type" || scope.operation === "select";
