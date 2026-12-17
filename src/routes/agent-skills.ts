@@ -9,9 +9,9 @@ import { authenticate } from "../middleware/authenticate.js";
 import { requireOrgRole } from "../middleware/requireOrgRole.js";
 import { guideDefinitionSchema } from "../lib/experiences/validation.js";
 import { type AiProvider } from "../lib/ai/providers/types.js";
-import { skillRegistration } from "../lib/skills/contracts.js";
+import { naturalLanguageSkill, skillRegistration } from "../lib/skills/contracts.js";
 import { defaultSkillMetadata, entryPathForGuide, suggestSkillMetadata } from "../lib/skills/metadata.js";
-import { currentGuide, listSkills, registerSkill, skillScope } from "../lib/skills/registry.js";
+import { createWorkflowSkill, currentGuide, listSkills, mutateWorkflowSkill, registerSkill, skillScope } from "../lib/skills/registry.js";
 
 const prefix = "/orgs/:orgId/sites/:siteId/agent-skills";
 type Params = { orgId: string; siteId: string; guideId: string };
@@ -24,6 +24,32 @@ export function registerAgentSkills(app: FastifyInstance, db: Db, provider: AiPr
     const params = request.params as Params;
     if (!await siteExists(params)) return reply.code(404).send({ error: "site_not_found" });
     return { skills: await listSkills(db, params) };
+  });
+
+  const workflowRoute = { preHandler, config: { rateLimit: { max: 20, timeWindow: "1 minute" } } };
+  app.post(`${prefix}/workflows`, workflowRoute, async (request, reply) => {
+    const { orgId, siteId } = request.params as Params;
+    const scope = { orgId, siteId };
+    if (!await siteExists(request.params as Params)) return reply.code(404).send({ error: "site_not_found" });
+    const draft = naturalLanguageSkill.safeParse(request.body);
+    if (!draft.success) return reply.code(400).send({ error: "invalid_workflow", issues: draft.error.issues });
+    const id = await createWorkflowSkill(db, scope, draft.data);
+    return reply.code(201).send({ id });
+  });
+
+  app.put(`${prefix}/workflows/:id`, workflowRoute, async (request, reply) => {
+    const { orgId, siteId, id } = request.params as Params & { id: string };
+    const draftRevision = z.string().uuid();
+    const input = z.discriminatedUnion("action", [
+      z.object({ action: z.literal("save"), draftRevision, draft: naturalLanguageSkill }).strict(),
+      z.object({ action: z.enum(["publish", "disable", "delete"]), draftRevision }).strict(),
+    ]).safeParse(request.body);
+    if (!input.success) return reply.code(400).send({ error: "invalid_workflow", issues: input.error.issues });
+    const status = await runEntitlementTransaction(db, tx => mutateWorkflowSkill(tx, { orgId, siteId }, id, input.data));
+    if (status === 409) return reply.code(409).send({ error: "skill_revision_changed" });
+    if (status === 422) return reply.code(422).send({ error: "execute_publication_unavailable" });
+    if (status === 404) return reply.code(404).send({ error: "skill_not_found" });
+    return { id };
   });
 
   app.put(`${prefix}/:guideId`, { preHandler, config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }, async (request, reply) => {
