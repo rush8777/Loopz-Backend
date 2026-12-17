@@ -6,7 +6,7 @@ import type { NavigationPlan } from "../interfaceKnowledge/navigation.js";
 import { clipEvidence } from "./evidence.js";
 
 type LinkStep = { page: string; revision: string; control: string; destination: string };
-export type WorkflowStep = { page: string; revision: string; control: string; instruction: string; knowledge?: string; pendingReveal?: { label: string; role: string; action: number; completion: "selected" | "manual" | "observe" }; temporary?: Pick<import("../interfaceKnowledge/contracts.js").InterfaceElement, "label" | "role" | "container" | "selectors">;
+export type WorkflowStep = { page: string; revision: string; control: string; instruction: string; confirmValue?: true; knowledge?: string; pendingReveal?: { label: string; role: string; action: number; completion: "selected" | "manual" | "observe" }; temporary?: Pick<import("../interfaceKnowledge/contracts.js").InterfaceElement, "label" | "role" | "container" | "selectors">;
   completion: { type: "manual" | "observe" | "selected" | "expanded" | "local_value" } | { type: "visible"; target: string } | { type: "route"; destination: string } };
 export type TaskPlan = { kind: "workflow"; steps: WorkflowStep[]; execution?: import("../skills/execution.js").ExecutionSkill; partial?: boolean; location?: boolean } | { kind: "route"; destination: string; steps: LinkStep[] } | { kind: "document"; chunk: string };
 export type AdaptiveTask = {
@@ -32,6 +32,9 @@ export type TaskOffer = z.infer<typeof taskOffer>;
 
 export const taskEvent = z.discriminatedUnion("event", [
   z.object({ event: z.literal("accept"), taskId: z.uuid(), executionConsent: z.literal(true).optional(), identityToken: z.string().max(5000).optional() }).strict(),
+  z.object({ event: z.literal("clarify"), taskId: z.uuid(), revision: z.number().int().min(1),
+    clarificationId: z.string().max(100), choice: z.enum(["approved", "manual"]),
+    identityToken: z.string().max(5000).optional() }).strict(),
   z.object({ event: z.literal("claim_operation"), taskId: z.uuid(), revision: z.number().int().min(1),
     identityToken: z.string().max(5000).optional() }).strict(),
   z.object({ event: z.literal("operation_result"), taskId: z.uuid(), revision: z.number().int().min(1),
@@ -50,6 +53,13 @@ export const taskEvent = z.discriminatedUnion("event", [
   z.object({ event: z.enum(["continue", "pause", "resume", "cancel", "take_control"]), taskId: z.uuid(),
     revision: z.number().int().min(1), identityToken: z.string().max(5000).optional() }).strict(),
 ]);
+
+export function taskClarification(task: AdaptiveTask, value: string | undefined) {
+  const step = task.plan.kind === "workflow" && task.plan.steps[task.step];
+  if (!step || !step.confirmValue || typeof value !== "string") return;
+  return { id: `${task.id}:${task.step}:${task.revision}`, prompt: "Which value should this step use?",
+    choices: [{ id: "approved", label: `Use “${value}”` }, { id: "manual", label: "I’ll enter it myself" }] };
+}
 
 export function graphPlan(plan: NavigationPlan): TaskPlan {
   return { kind: "route", destination: plan.destination.id, steps: plan.steps.map(edge => ({
