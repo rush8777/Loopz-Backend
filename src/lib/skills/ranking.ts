@@ -1,7 +1,7 @@
-import type { SkillMetadata } from "./contracts.js";
+import type { NaturalLanguageSkill, SkillMetadata } from "./contracts.js";
 
 export type RankedSkill = {
-  id: string; versionId: string; name: string; metadata: SkillMetadata; similarity: number | null;
+  id: string; versionId: string; name: string; metadata: SkillMetadata; similarity: number | null; workflow?: NaturalLanguageSkill | null;
 };
 
 const common = new Set("a an the my our i you do is are it of to in by and this that for can could would how what where please help me".split(" "));
