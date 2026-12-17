@@ -345,7 +345,7 @@ export function agentTools(options, signal) {
         actionEvidence.set(plan.evidence, { type: "start_task", target: reference });
         return { ref: reference, evidence: plan.evidence, instruction: plan.instruction };
     });
-    register("plan_workflow", "Build a bounded workflow from approved control references in order. For a temporary control supply its exact knowledgeEvidence reference as knowledge. Set reveal to a verified dependent control (next step or final completion evidence) named in the approved description or parent relationship. For a specific option or tab, selected:true verifies selection. Use an Execute Skill reference as skill only when the visitor asks Geo to act and the workflow matches. Set expanded:true for a verified expandable control. Partial final Guide steps without a known transition request a fresh observation.", z.object({ steps: z.array(z.object({ element: ref, knowledge: ref.optional(), reveal: ref.optional(), selected: z.boolean().optional(), expanded: z.boolean().optional() }).strict()).min(1).max(6), partial: z.boolean().optional(), skill: ref.optional() }).strict(), "interface", "prepare", async (input) => {
+    register("plan_workflow", "Build a bounded workflow from approved control references in order. For a temporary control supply its exact knowledgeEvidence reference as knowledge. Set reveal to a verified dependent control (next step or final completion evidence) named in the approved description or parent relationship. For a specific option or tab, selected:true verifies selection. Use an Execute Skill reference as skill only when the visitor asks Geo to act and the workflow matches. Set expanded:true for a verified expandable control. For an Execute input step, set confirmValue:true if it is unclear whether the visitor wants the Skill’s approved fixed value or to supply their own manually. Partial final Guide steps without a known transition request a fresh observation.", z.object({ steps: z.array(z.object({ element: ref, knowledge: ref.optional(), reveal: ref.optional(), selected: z.boolean().optional(), expanded: z.boolean().optional(), confirmValue: z.boolean().optional() }).strict()).min(1).max(6), partial: z.boolean().optional(), skill: ref.optional() }).strict(), "interface", "prepare", async (input) => {
         if (!access.canStart || !page)
             return errors("workflow_unavailable");
         const selected = input.steps.map(step => elements.get(step.element));
@@ -412,7 +412,8 @@ export function agentTools(options, signal) {
                 completion = { type: "observe" };
             }
             steps.push({ page: target.page.id, revision: target.page.revision, control: target.element.id,
-                instruction: `Use “${target.element.label}” on ${target.page.name}.`, completion, ...(knowledge && { knowledge: knowledge.chunk, temporary: { label: target.element.label, role: target.element.role, container: target.element.container, selectors: target.element.selectors } }) });
+                instruction: `Use “${target.element.label}” on ${target.page.name}.`, completion,
+                ...(completion.type === "local_value" && input.steps[i].confirmValue && { confirmValue: true }), ...(knowledge && { knowledge: knowledge.chunk, temporary: { label: target.element.label, role: target.element.role, container: target.element.container, selectors: target.element.selectors } }) });
         }
         const key = JSON.stringify(input);
         const proof = evidence.add(key, { text: steps.map(step => step.instruction).join(" ") });
