@@ -1,3 +1,4 @@
+import { reviewExecutionScope } from "./execution.js";
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, isNotNull, isNull, lt, ne, or } from "drizzle-orm";
 import { agentSkills, experiences, experienceVersions, sites } from "../../db/schema.js";
@@ -122,8 +123,9 @@ export async function mutateWorkflowSkill(db, scope, id, input) {
         return update({
             enabled: false, revision: randomUUID(), leaseId: null, leaseUntil: null,
         });
-    const draft = skill.workflowDraft;
-    if (!draft || draft.mode === "execute")
+    const saved = skill.workflowDraft;
+    const draft = saved?.mode === "execute" ? await reviewExecutionScope(db, scope, saved) : saved;
+    if (!draft)
         return 422;
     const contentHash = hashOf(workflowText(draft));
     const indexed = skill.contentHash === contentHash && skill.indexState === "ready";
