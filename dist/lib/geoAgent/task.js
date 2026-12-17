@@ -7,6 +7,9 @@ export const taskOffer = z.object({
 }).strict();
 export const taskEvent = z.discriminatedUnion("event", [
     z.object({ event: z.literal("accept"), taskId: z.uuid(), executionConsent: z.literal(true).optional(), identityToken: z.string().max(5000).optional() }).strict(),
+    z.object({ event: z.literal("clarify"), taskId: z.uuid(), revision: z.number().int().min(1),
+        clarificationId: z.string().max(100), choice: z.enum(["approved", "manual"]),
+        identityToken: z.string().max(5000).optional() }).strict(),
     z.object({ event: z.literal("claim_operation"), taskId: z.uuid(), revision: z.number().int().min(1),
         identityToken: z.string().max(5000).optional() }).strict(),
     z.object({ event: z.literal("operation_result"), taskId: z.uuid(), revision: z.number().int().min(1),
@@ -25,6 +28,13 @@ export const taskEvent = z.discriminatedUnion("event", [
     z.object({ event: z.enum(["continue", "pause", "resume", "cancel", "take_control"]), taskId: z.uuid(),
         revision: z.number().int().min(1), identityToken: z.string().max(5000).optional() }).strict(),
 ]);
+export function taskClarification(task, value) {
+    const step = task.plan.kind === "workflow" && task.plan.steps[task.step];
+    if (!step || !step.confirmValue || typeof value !== "string")
+        return;
+    return { id: `${task.id}:${task.step}:${task.revision}`, prompt: "Which value should this step use?",
+        choices: [{ id: "approved", label: `Use “${value}”` }, { id: "manual", label: "I’ll enter it myself" }] };
+}
 export function graphPlan(plan) {
     return { kind: "route", destination: plan.destination.id, steps: plan.steps.map(edge => ({
             page: edge.from.id, revision: edge.from.revision, control: edge.control.id, destination: edge.to.id,
