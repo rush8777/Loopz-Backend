@@ -1,3 +1,4 @@
+import { currentExecutionSkill, operationFor } from "../lib/skills/execution.js";
 import { requestEmbeddings } from "../lib/geoAgent/queryEmbeddings.js";
 import { trustedCandidates, objectiveKey, verifiedReveal } from "../lib/interfaceKnowledge/trusted.js";
 import { retrieveGeoKnowledge } from "../lib/geoAgent/adaptiveRetrieval.js";
@@ -292,6 +293,31 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
             return edge ? { valid: true, done: false, instruction: `On ${edge.from.name}, select “${edge.control.label}” to open ${edge.to.name}.`,
                 expected: edge.to.id, target: edge.control.id } : { valid: false, done: false, instruction: "" };
         }
+        async function executionRule(tx, runtime, task, page, access) {
+            if (task.plan.kind !== "workflow" || !task.plan.execution || !task.executionConsent || !page ||
+                !hasScreenAccess(access, page) || task.executionConsent !== access?.consent || task.status !== "guiding")
+                return;
+            const step = task.plan.steps[task.step];
+            if (!step || step.page !== page.id || step.revision !== page.revision || step.temporary)
+                return;
+            const scope = { orgId: runtime.agent.site.orgId, siteId: runtime.agent.site.id };
+            const workflow = await currentExecutionSkill(tx, scope, runtime.agent.definition.geoAgent.skillIds, task.plan.execution);
+            const target = page.active.elements.find(element => element.id === step.control);
+            const rule = workflow && target && operationFor(workflow, page, target);
+            if (!rule || !target || !(await taskInstruction(tx, runtime, task, page, access)).valid)
+                return;
+            const completion = step.completion;
+            if (rule.operation === "navigate" ? completion.type !== "route"
+                : rule.operation === "click" ? !["visible", "expanded"].includes(completion.type)
+                    : completion.type !== "local_value" || rule.allowedValues.length !== 1)
+                return;
+            const expected = completion.type === "visible" ? page.active.elements.find(element => element.id === completion.target) : target;
+            if (!expected || !canHighlight(expected))
+                return;
+            const targetView = ({ label, role, selectors, parentLabel, container, destination }) => ({ label, role, selectors, parentLabel, container, destination });
+            return { rule, target, view: { target: targetView(target), expected: targetView(expected), completion: completion.type,
+                    ...(rule.allowedValues.length === 1 && { value: rule.allowedValues[0] }) } };
+        }
         routes.post("/conversations/:conversationId/task", { config: { rateLimit: { max: 30, timeWindow: "1 minute" } } }, async (request) => {
             const { conversationId } = request.params;
             const { url } = z.object({ url: pageSchema }).parse(request.query);
@@ -336,13 +362,68 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 }
                 if (stale)
                     return { id: task.id, revision: task.revision, status, instruction: "", expiresAt: task.expiresAt, refreshRequired: true };
+                const execution = task.plan.kind === "workflow" ? task.plan.execution : undefined;
+                const scope = { orgId: runtime.agent.site.orgId, siteId: runtime.agent.site.id };
+                const published = execution && await currentExecutionSkill(tx, scope, runtime.agent.definition.geoAgent.skillIds, execution);
+                if (input.event === "accept" && execution) {
+                    if (!input.executionConsent || !published)
+                        throw new GeoError(403, "execution_unavailable");
+                    if (status === "ready") {
+                        const page = await approvedPage(tx, runtime, url);
+                        if (!hasScreenAccess(conversation.screenAccess, page))
+                            throw new GeoError(403, "screen_unavailable");
+                        task.executionConsent = conversation.screenAccess.consent;
+                    }
+                }
+                if (input.event === "claim_operation") {
+                    const page = await approvedPage(tx, runtime, url);
+                    const allowed = await executionRule(tx, runtime, task, page, conversation.screenAccess);
+                    if (!allowed || !page || task.operation || (await activeVisitorGuide(tx, runtime)).length) {
+                        throw new GeoError(409, "execution_unavailable");
+                    }
+                    const operation = { id: randomUUID(), step: task.step, revision: task.revision, page: page.id, pageRevision: page.revision,
+                        target: allowed.target.id, action: allowed.rule.operation, consent: conversation.screenAccess.consent,
+                        state: "claimed", expiresAt: Math.min(Date.now() + 8_000, task.expiresAt, conversation.screenAccess.expiresAt) };
+                    task.operation = operation;
+                    const [saved] = await tx.update(conversations).set({ adaptiveTask: task }).where(and(conversationScope(runtime, conversation.id), sql `json_extract(${conversations.adaptiveTask}, '$.id') = ${task.id}`, sql `json_extract(${conversations.adaptiveTask}, '$.revision') = ${task.revision}`, sql `json_extract(${conversations.adaptiveTask}, '$.operation') IS NULL`)).returning({ id: conversations.id });
+                    if (!saved)
+                        throw new GeoError(409, "operation_already_claimed");
+                    return { ...allowed.view, id: operation.id, expiresAt: operation.expiresAt, action: operation.action,
+                        highlightActionId: taskHighlight(runtime, task, page, allowed.target.id).actionId };
+                }
+                const operation = task.operation;
+                const operationCurrent = !!operation && operation.state === "claimed" && operation.step === task.step &&
+                    operation.revision === task.revision && operation.expiresAt > Date.now() && !!published && task.executionConsent === operation.consent
+                    && operation.consent === conversation.screenAccess?.consent;
+                if (input.event === "operation_result" && (!operation || operation.id !== input.operationId || operation.step !== task.step)) {
+                    throw new GeoError(409, "operation_unavailable");
+                }
+                if (input.event === "observe" && (operation || input.operationId) &&
+                    (!operationCurrent || operation?.id !== input.operationId || operation.action !== "click"))
+                    throw new GeoError(409, "operation_unavailable");
+                if (operation && (input.event === "pause" || input.event === "resume" || input.event === "operation_result" && input.outcome === "unknown")) {
+                    operation.state = "unknown";
+                }
                 const routeStart = input.event === "accept" && status === "ready" && task.plan.kind !== "document" ? task.plan.steps[0] : undefined;
+                if (input.event === "take_control" && task.plan.kind === "workflow" && task.plan.execution) {
+                    delete task.executionConsent;
+                    delete task.operation;
+                    delete task.plan.execution;
+                    for (const step of task.plan.steps) {
+                        if (step.completion.type === "local_value")
+                            step.completion = { type: "manual" };
+                    }
+                    task.status = "guiding";
+                }
                 if (input.event === "cancel")
                     task.status = "cancelled";
                 else if (input.event === "pause")
                     task.status = "paused";
                 else if (input.event === "accept" && task.status === "ready" || input.event === "resume")
                     task.status = "guiding";
+                if (task.operation?.state === "unknown" && task.status !== "cancelled")
+                    task.status = "paused";
+                const priorStep = task.step;
                 let instruction = "";
                 let element;
                 let reason;
@@ -382,9 +463,15 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                         const step = plan.steps[task.step];
                         if (task.status === "guiding" && step) {
                             const current = await taskInstruction(tx, runtime, task, page, conversation.screenAccess);
-                            if (step.completion.type === "route" && input.event === "arrive" && page?.id === task.expectedPage)
+                            if (step.completion.type === "route" && input.event === "arrive" && page?.id === task.expectedPage &&
+                                (!operation || operationCurrent && operation.action === "navigate" && hasScreenAccess(conversation.screenAccess, page)))
                                 task.step++;
-                            else if (current.valid && step.completion.type === "manual" && input.event === "continue")
+                            else if (current.valid && page && step.completion.type === "local_value" && input.event === "operation_result" &&
+                                operationCurrent && operation.page === page.id && operation.pageRevision === page.revision &&
+                                (operation.action === "type" || operation.action === "select") && hasScreenAccess(conversation.screenAccess, page) &&
+                                input.outcome === "verified")
+                                task.step++;
+                            else if (current.valid && (step.completion.type === "manual" || step.completion.type === "local_value" && !operation) && input.event === "continue")
                                 task.step++;
                             else if (current.valid && page && ["visible", "selected", "expanded", "observe"].includes(step.completion.type) && input.event === "observe" &&
                                 input.actionId === taskHighlight(runtime, task, page, step.control).actionId && hasScreenAccess(conversation.screenAccess, page)) {
@@ -424,7 +511,12 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                     else if (!stale && page?.id === plan.steps[task.step]?.destination) {
                         task.step++;
                     }
-                    if (task.status !== "completed") {
+                    if (task.operation && operation && task.step === priorStep && ["arrive", "observe", "operation_result"].includes(input.event)) {
+                        operation.state = "unknown";
+                        task.status = "paused";
+                        reason = "Geo could not verify the interaction. Take control to inspect the result.";
+                    }
+                    if (task.status !== "completed" && task.status !== "paused") {
                         let next = await taskInstruction(tx, runtime, task, page, observed ? (await loadConversation(tx, runtime, conversationId)).screenAccess : conversation.screenAccess);
                         if (routeStart && !next.valid)
                             throw new GeoError(409, "task_route_changed");
@@ -523,6 +615,9 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                         }
                     }
                 }
+                if (task.step !== priorStep)
+                    delete task.operation;
+                const automatic = !stale && !task.operation && !!(await executionRule(tx, runtime, task, page, conversation.screenAccess));
                 if (!stale && JSON.stringify(task) !== JSON.stringify(previous)) {
                     task.revision++;
                     const [updated] = await tx.update(conversations).set({ adaptiveTask: task }).where(and(conversationScope(runtime, conversation.id), sql `json_extract(${conversations.adaptiveTask}, '$.revision') = ${previous.revision}`, sql `json_extract(${conversations.adaptiveTask}, '$.id') = ${previous.id}`)).returning({ id: conversations.id });
@@ -530,8 +625,9 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                         throw new GeoError(409, "task_revision_changed");
                 }
                 return { id: task.id, revision: task.revision, status: task.status, instruction, reason, step: task.step + 1, expiresAt: task.expiresAt,
+                    ...(task.plan.kind === "workflow" && task.plan.execution && { execution: true, automatic, ...(task.operation?.state === "unknown" && { uncertain: true }) }),
                     canConfirm: task.plan.kind === "document" && !task.expectedPage ||
-                        task.plan.kind === "workflow" && task.plan.steps[task.step]?.completion.type === "manual",
+                        task.plan.kind === "workflow" && ["manual", "local_value"].includes(task.plan.steps[task.step]?.completion.type ?? "") && !automatic,
                     ...(needsObservation && { needsObservation: true }), ...(claim && { claim }),
                     screenConsent: siteScreenConsent(conversation.screenAccess, conversation.guidanceRevokedAt),
                     highlight: !stale && page?.active.liveEnabled && element ? taskHighlight(runtime, task, page, element) : undefined,
@@ -557,7 +653,8 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                     const attemptedSteps = task.plan.kind === "workflow" ? task.plan.steps.slice(0, task.step).map(step => step.instruction.slice(0, 160)) : [];
                     result = await answerFromKnowledge({ db, scope: { orgId: agent.site.orgId, siteId: agent.site.id }, config: agent.definition.geoAgent,
                         provider, embedder, question: task.goal, groundingObjective: task.request ?? task.goal, trustedContext: observed.trustedContext, history: [], signal, onDelta() { },
-                        continuation: { attemptedSteps, remainingObjective: task.goal },
+                        continuation: { attemptedSteps, remainingObjective: task.goal,
+                            execution: task.plan.kind === "workflow" && task.executionConsent ? task.plan.execution : undefined },
                         page: { ...page, definition: { ...page.active, elements: [...page.active.elements, ...observed.discovered] },
                             discoveredIds: new Set(observed.discovered.map(element => element.id)), grounding: observed.grounding },
                         navigation: async () => buildNavigationGraph(await taskPages(db, runtime, page.route)),
@@ -597,7 +694,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 let next;
                 if (prior && steps.length && !repeats && prior.steps.length + steps.length <= 10) {
                     const candidate = { ...task, plan: { kind: "workflow", steps: [...prior.steps, ...steps],
-                            partial: planned?.kind === "route" || planned?.kind === "workflow" && planned.partial }, status: "guiding" };
+                            ...(prior.execution && { execution: prior.execution }), partial: planned?.kind === "route" || planned?.kind === "workflow" && planned.partial }, status: "guiding" };
                     const verified = await taskInstruction(tx, runtime, candidate, page, (await loadConversation(tx, runtime, conversationId)).screenAccess);
                     if (verified.valid && verified.target) {
                         task.plan = candidate.plan;
@@ -611,9 +708,11 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 const [saved] = await tx.update(conversations).set({ adaptiveTask: task }).where(and(conversationScope(runtime, conversationId), sql `json_extract(${conversations.adaptiveTask}, '$.id') = ${task.id}`, sql `json_extract(${conversations.adaptiveTask}, '$.revision') = ${revision}`)).returning({ id: conversations.id });
                 if (!saved)
                     throw new GeoError(409, "task_revision_changed");
-                return { ...view, revision: task.revision, status: task.status, instruction: next?.instruction ?? "I couldn’t verify the next step toward your objective.",
+                const automatic = !!next && !!task.executionConsent &&
+                    !!await executionRule(tx, runtime, task, page, (await loadConversation(tx, runtime, conversationId)).screenAccess);
+                return { ...view, automatic, revision: task.revision, status: task.status, instruction: next?.instruction ?? "I couldn’t verify the next step toward your objective.",
                     reason: next ? undefined : "Guidance is paused until a verified next step is available.",
-                    canConfirm: task.plan.kind === "workflow" && task.plan.steps[task.step]?.completion.type === "manual",
+                    canConfirm: task.plan.kind === "workflow" && ["manual", "local_value"].includes(task.plan.steps[task.step]?.completion.type ?? "") && !automatic,
                     highlight: next?.target ? taskHighlight(runtime, task, page, next.target) : undefined };
             });
         });
@@ -1105,7 +1204,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                                     revision: 1, step: 0, status: "ready", expiresAt };
                                 await tx.update(conversations).set({ adaptiveTask: task }).where(eq(conversations.id, conversation.id));
                                 answer.actions = locationOnly && initial && freshPage ? [taskHighlight(runtime, task, freshPage, initial.control)]
-                                    : [taskOffer.parse({ type: "start_task", actionId: task.id, label: "Guide me through this", expiresAt })];
+                                    : [taskOffer.parse({ type: "start_task", actionId: task.id, label: plan.kind === "workflow" && plan.execution ? "Allow Geo to act" : "Guide me through this", expiresAt })];
                                 if (freshPage?.active.liveEnabled)
                                     answer.requiresScreen = true;
                             }
