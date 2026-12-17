@@ -35,6 +35,23 @@ export const scriptedGeoTurn: NonNullable<AiProvider["agentTurn"]> = async input
   const { question, history, get, guidance, currentPage } = geoTranscript(input);
   const has = (tool: string) => input.tools.some(item => item.name === tool);
   const calls = (name: string, args?: object) => geoTurn([], [geoTool(name, args)]);
+  if (question === "Run the authorized invoice fixture") {
+    const plan = get("plan_workflow");
+    if (plan?.verifiedPlan) return geoTurn([{ kind: "transition", text: "I can run the approved invoice steps." }], [], interactive("start_task", plan.verifiedPlan));
+    if (plan) return geoTurn([limitation("The fixture did not produce a verified plan.")]);
+    const workflow = get("search_skills")?.items?.find(item => item.name === "Invoice browser fixture");
+    const handoff = get("search_interface")?.items?.find(item => item.label === "Save invoice");
+    if (!workflow || !handoff) return geoTurn([], [
+      ...(!workflow ? [geoTool("search_skills", { query: "Invoice browser fixture" })] : []),
+      ...(!handoff ? [geoTool("search_interface", { query: "Save invoice", kind: "element" })] : []),
+    ]);
+    const control = (name: string) => currentPage?.controls.find(item => item.label === name)?.ref;
+    const [filter, status, search, billing] = ["Invoice filter", "Outstanding", "Invoice search", "Billing results"].map(control);
+    return filter && status && search && billing ? calls("plan_workflow", { skill: workflow.ref, steps: [
+      { element: filter, reveal: status }, { element: status }, { element: search }, { element: billing }, { element: handoff.ref },
+    ] }) : geoTurn([limitation("The fixture does not have the required controls.")]);
+  }
+
   if (question.includes("slow") && !get("search_knowledge")) await new Promise<void>((resolve, reject) => {
     const abort = () => { clearTimeout(timer); reject(input.signal.reason); };
     const timer = setTimeout(() => { input.signal.removeEventListener("abort", abort); resolve(); }, 3000);
