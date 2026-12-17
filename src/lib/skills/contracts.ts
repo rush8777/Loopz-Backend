@@ -11,6 +11,49 @@ export const skillMetadata = z.object({
   completionEvidence: bounded(160).optional(),
 }).strict();
 
+export const skillPagePath = z.string().max(300).regex(/^\/(?!\/)[^?#\\\s\u0000-\u001f]*$/u)
+  .refine(path => new URL(path, "https://skill.invalid").pathname === path, "Use a canonical page path");
+
+const instructions = z.string().trim().min(1).max(2400)
+  .refine(text => !/[\u0000-\u0008\u000b-\u001f\u007f<>]/.test(text), "Use plain text");
+const interactionScope = z.object({
+  page: skillPagePath,
+  targetId: bounded(100),
+  operation: z.enum(["click", "type", "select", "navigate"]),
+  allowedValues: z.array(bounded(160)).max(12).default([]),
+}).strict().superRefine((scope, ctx) => {
+  const requiresValue = scope.operation === "type" || scope.operation === "select";
+  if (requiresValue !== (scope.allowedValues.length > 0)) {
+    ctx.addIssue({ code: "custom", path: ["allowedValues"], message: "Specify allowed values for text and option entry only" });
+  }
+});
+
+export const workflowPlanningContext = (workflow: {
+  instructions: string; metadata: { preconditions: string[] }; requiredInputs: string[];
+  expectedOutcome: string; handoffConditions: string[];
+}) => ({
+  instructions: workflow.instructions,
+  preconditions: workflow.metadata.preconditions,
+  requiredInputs: workflow.requiredInputs,
+  expectedOutcome: workflow.expectedOutcome,
+  handoffConditions: workflow.handoffConditions,
+});
+
+export const naturalLanguageSkill = z.object({
+  metadata: skillMetadata,
+  instructions,
+  pages: z.array(skillPagePath).max(12).default([]),
+  mode: z.enum(["guide", "execute"]).default("guide"),
+  scope: z.array(interactionScope).max(16).default([]),
+  requiredInputs: z.array(bounded(160)).max(8).default([]),
+  expectedOutcome: bounded(300),
+  completionEvents: z.array(z.string().max(80).regex(/^[\w.:-]+$/u)).max(8).default([]),
+  handoffConditions: z.array(bounded(160)).max(8).default([]),
+}).strict().refine(workflow => Buffer.byteLength(JSON.stringify(workflowPlanningContext(workflow))) <= 2400, {
+  path: ["instructions"], message: "Shorten the instructions, conditions or expected outcome to fit the planning budget",
+});
+export type NaturalLanguageSkill = z.infer<typeof naturalLanguageSkill>;
+
 export const skillRegistration = z.object({ enabled: z.boolean(), metadata: skillMetadata.optional() }).strict()
   .refine(value => !value.enabled || !!value.metadata, "Review metadata before enabling the skill");
 
