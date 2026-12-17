@@ -5,6 +5,8 @@ import type { InjectOptions } from "fastify";
 import { agentSkills, geoAgentConversations, geoAgentTurns, trackedUserProperties, trackedUsers } from "../src/db/schema.js";
 import type { AiProvider } from "../src/lib/ai/providers/types.js";
 import type { KnowledgeEmbedder } from "../src/lib/knowledge/embeddings.js";
+import { agentTools } from "../src/lib/geoAgent/agent/tools.js";
+import { geoAgentConfig } from "../src/lib/geoAgent/config.js";
 import { processSkillIndex } from "../src/lib/skills/registry.js";
 import { retrieveSkills } from "../src/lib/skills/retrieval.js";
 import { scriptedGeoTurn } from "./fixtures/geo-model.js";
@@ -57,6 +59,75 @@ describe("Agent skills", () => {
     expect(response.statusCode, response.body).toBe(200);
     return response.json().skills;
   }
+
+  it("keeps independently authored drafts private and replaces only reviewed published revisions", async () => {
+    const workflow = {
+      metadata, mode: "guide", pages: ["/billing"], instructions: "Open Billing.\nChoose Outstanding.",
+      expectedOutcome: "Outstanding invoices are displayed",
+    };
+    const created = await send("POST", "/agent-skills/workflows", workflow);
+    expect(created.statusCode, created.body).toBe(201);
+    const { id } = created.json();
+    const path = `/agent-skills/workflows/${id}`;
+    const [draft] = await list();
+    expect(draft).toMatchObject({ id, type: "natural_language", status: "draft", guideId: null, workflow: null });
+    const query = (workflowPage = "/billing", ids = [id], permitted = true) =>
+      retrieveSkills(ctx.db, { orgId, siteId }, ids, "bill a customer", { origin, workflowPage, permitted }, null, signal);
+    expect((await query()).eligibleActions).toEqual([]);
+    expect((await send("PUT", path, { action: "publish", draftRevision: draft.draftRevision })).statusCode).toBe(200);
+    expect((await query()).eligibleActions).toEqual([]);
+    await processSkillIndex(ctx.db, null, signal);
+    const [published] = await list();
+    const firstMatch = (await query()).eligibleActions[0];
+    expect(firstMatch).toMatchObject({ id, versionId: published.revision, workflow });
+    const tools = agentTools({
+      db: ctx.db, scope: { orgId, siteId }, embedder: null, provider: null, signal,
+      config: geoAgentConfig.parse({ schemaVersion: 1, appearance: {}, skillIds: [id], guidance: { enabled: true } }),
+      question: "I need to bill a customer", history: [], onDelta: () => {},
+      access: { origin, pageUrl: origin + "/billing", permitted: true, canStart: true },
+    }, signal);
+    expect((await tools.initialContext()).relevantSkills).toMatchObject([{
+      name: metadata.name, guideAvailable: false, workflow: { instructions: workflow.instructions },
+    }]);
+    const other = await signup(ctx.app);
+    const hostile = await ctx.app.inject({
+      method: "PUT", url: `/orgs/${other.org.id}/sites/${siteId}${path}`,
+      headers: { authorization: `Bearer ${other.accessToken}` },
+      payload: { action: "disable", draftRevision: published.draftRevision },
+    });
+    expect(hostile.statusCode).toBe(404);
+    expect((await query("/team")).eligibleActions).toEqual([]);
+    expect((await query("/billing", [])).eligibleActions).toEqual([]);
+    expect((await query("/billing", [id], false)).eligibleActions).toEqual([]);
+    expect((await send("PUT", path, { action: "save", draftRevision: draft.draftRevision, draft: workflow })).statusCode).toBe(409);
+
+    const edit = { ...workflow, instructions: "Use the regional invoice filter." };
+    expect((await send("PUT", path, { action: "save", draftRevision: published.draftRevision, draft: edit })).statusCode).toBe(200);
+    const [edited] = await list();
+    expect(edited.draft).toMatchObject(edit);
+    expect((await query()).eligibleActions[0]).toMatchObject({ versionId: published.revision, workflow });
+    expect((await send("PUT", path, { action: "publish", draftRevision: edited.draftRevision })).statusCode).toBe(200);
+    await processSkillIndex(ctx.db, null, signal);
+    const [republished] = await list();
+    expect(republished.revision).not.toBe(published.revision);
+    expect((await query()).eligibleActions[0]).toMatchObject({ versionId: republished.revision, workflow: edit });
+    expect((await send("PUT", path, { action: "disable", draftRevision: republished.draftRevision })).statusCode).toBe(200);
+    expect((await query()).eligibleActions).toEqual([]);
+    const [disabled] = await list();
+    expect((await send("PUT", path, { action: "delete", draftRevision: disabled.draftRevision })).statusCode).toBe(200);
+    expect(await list()).toEqual([]);
+  });
+
+  it("keeps Execute drafts unpublished and rejects cross-origin paths and unbounded text scope", async () => {
+    const draft = { metadata, mode: "execute", instructions: "Filter invoices.", expectedOutcome: "Filtered invoices are shown" };
+    const path = "/agent-skills/workflows";
+    expect((await send("POST", path, { ...draft, pages: ["//outside.test"] })).statusCode).toBe(400);
+    expect((await send("POST", path, { ...draft, scope: [{ operation: "type", targetId: "search", page: "/billing" }] })).statusCode).toBe(400);
+    expect((await send("POST", path, draft)).statusCode).toBe(201);
+    const [created] = await list();
+    expect((await send("PUT", `${path}/${created.id}`, { action: "publish", draftRevision: created.draftRevision })).statusCode).toBe(422);
+    expect((await list())[0]).toMatchObject({ status: "draft", workflow: null, enabled: false });
+  });
 
   it("requires publication and explicit opt-in, validates inputs, isolates orgs, and enforces revision checks", async () => {
     const draft = await guide();
