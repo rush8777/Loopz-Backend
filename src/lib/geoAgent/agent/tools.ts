@@ -53,7 +53,9 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
   const tools = new Map<string, Tool>();
   const embeds = requestEmbeddings(options.embedder, signal);
   const searchSemantics = interfaceSemanticSearch(db, embeds.embedder);
-  const initialTerms = interfaceTerms(options.question);
+  const pendingClarification = options.history.at(-1)?.clarification ? options.history.at(-1) : undefined;
+  const initialQuery = pendingClarification ? [pendingClarification.question.slice(0, 105), pendingClarification.message.slice(0, 45), options.question.slice(0, 28)].join(" ") : options.question;
+  const initialTerms = interfaceTerms(initialQuery);
   const trace: { name: string; arguments: string[]; durationMs: number; resultCount?: number; error?: string; cached?: boolean }[] = [];
   const knowledge = new Map<string, Document>();
   const actionEvidence = new Map<string, ActionReference>();
@@ -266,11 +268,18 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
         const reviewedInteractions = workflow.mode === "execute" ? workflow.scope.flatMap(rule => {
           const targetPage = catalog.find(item => item.route === rule.page);
           const target = targetPage?.definition.elements.find(element => element.id === rule.targetId);
-          if (!targetPage || !target || !eligibleHighlight({ page: targetPage, element: target }) || !operationFor(workflow, targetPage, target)) return [];
+          if (!targetPage || !target || !eligibleHighlight({ page: targetPage, element: target }) || !operationFor(workflow, targetPage, target) ||
+            ["select", "type"].includes(rule.operation) && rule.allowedValues.length !== 1) return [];
           return [{ element: elements.add(pageRef(targetPage) + "/" + target.id, { page: targetPage, element: target }),
             label: target.label, page: targetPage.route, operation: rule.operation,
             ...(rule.allowedValues.length === 1 && { approvedValue: rule.allowedValues[0] }) }];
         }) : [];
+        const executionFact = access.canStart && reviewedInteractions.length ? `${name}: ${reviewedInteractions.map(item => {
+          if (item.operation === "navigate") return `open “${item.label}”`;
+          if (item.operation === "select") return `select “${item.approvedValue}” in “${item.label}”`;
+          if (item.operation === "type") return `enter “${item.approvedValue}” in “${item.label}”`;
+          return `click “${item.label}”`;
+        }).join(", ")}. These approved steps require screen access and separate execution consent.` : undefined;
         const rule = skill.workflow.mode === "execute" && skill.workflow.scope.length === 1 ? skill.workflow.scope[0] : undefined;
         const target = rule && rule.operation === "navigate" && page?.route === rule.page
           ? page.definition.elements.find(element => element.id === rule.targetId && element.destination) : undefined;
@@ -282,7 +291,9 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
           workflow: { ...workflowPlanningContext(skill.workflow), mode: skill.workflow.mode },
           ...(reviewedInteractions.length && { reviewedInteractions }),
           ...(preplanned && "verifiedPlan" in preplanned && typeof preplanned.verifiedPlan === "string" && { verifiedPlan: preplanned.verifiedPlan }),
-          evidence: evidence.add(ref, { text: `${name}. ${description}`, current }) };
+          evidence: evidence.add(ref, { text: `${name}. ${description}${executionFact ? ` ${executionFact}` : ""}`,
+            ...(executionFact && { renderedFact: executionFact }), current: executionFact ? async () => await current() && !!await currentExecutionSkill(db, scope, config.skillIds, { id: skill.id, revision: skill.versionId }) : current }),
+          ...(executionFact && { capabilityFact: executionFact }) };
       }
       const proof = evidence.add(ref, { text: `${name}. ${description}`, current: async () => !!await resolveGuide(skill) });
       actionEvidence.set(proof, { type: "start_guide", target: ref });
@@ -606,20 +617,23 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
     const progressResult = access.hasActiveGuidance || options.productContext || options.continuation ? await progress() : undefined;
     // Use the same registered searches and cache as progressive tool expansion.
     // An obvious interface match can proceed without speculative document retrieval.
-    const query = options.question.trim().slice(0, 180);
+    const query = initialQuery.trim().slice(0, 180);
     const lookup = async (name: string, count: number) => {
       if (!query) return;
       const result = await execute({ id: "initial-" + name, name, arguments: { query, limit: count } }, false);
       return "items" in result ? result.items : undefined;
     };
-    const [knowledge, skills] = access.permitted ? await Promise.all([
-      config.sourceIds.length && (!confident || !!options.trustedContext) ? lookup("search_knowledge", 2) : undefined,
+    const [knowledge, skills] = access.permitted && !access.hasActiveGuidance && !options.productContext ? await Promise.all([
+      config.sourceIds.length && (!confident || !!options.trustedContext || !!pendingClarification) ? lookup("search_knowledge", 3) : undefined,
       !options.continuation && config.guidance?.enabled && config.skillIds?.length ? lookup("search_skills", 2) : undefined,
     ]) : [];
     options.localTrace?.record("initial_lookups", { skippedForInterface: !!confident && !options.trustedContext,
       permitted: access.permitted, knowledgeItems: Array.isArray(knowledge) ? knowledge.length : 0,
       skillItems: Array.isArray(skills) ? skills.length : 0 });
-    return { currentPage, relevantKnowledge: knowledge, relevantSkills: skills, progress: progressResult };
+    const capabilityText = access.permitted ? `${config.sourceIds.length ? "I can answer questions using the published help content. " : ""}I can guide you through verified controls on eligible pages. Automatic execution is limited to reviewed Skill operations and approved values, with separate visitor consent.` : undefined;
+    const agentCapabilities = capabilityText ? { text: capabilityText,
+      evidence: evidence.add("agent-capabilities", { text: capabilityText, renderedFact: capabilityText }) } : undefined;
+    return { currentPage, relevantKnowledge: knowledge, relevantSkills: skills, progress: progressResult, agentCapabilities };
   }
 
   function bounded(result: ToolResult, size: number, start: number) {

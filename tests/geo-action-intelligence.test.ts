@@ -286,9 +286,59 @@ describe("scoped Geo tools and evidence", () => {
         interactive("highlight_element", "f".repeat(32))));
     const result = await fixture.answer();
     expect(result.highlight).toBeUndefined();
-    expect(result.message).toBe(config.fallback);
+    expect(result.message).toContain("couldn’t verify a reliable response");
     expect(result.reasoning).toMatchObject({ providerCalls: 2, firstActionMs: null,
       flags: expect.arrayContaining(["unsupported_claim", "invalid_action_proposal"]) });
+  });
+
+  it("repairs a malformed clarification once using the original evidence and no tools", async () => {
+    const question = "Create an order for protective packaging from Atlas Packaging with the quantity 1000.";
+    const chunk = { chunkId: "product-chunk", documentId: "product-doc", sourceId: "source", title: "Product options",
+      content: "Available inventory products include packaging boxes, shipping labels, protective wrapping and storage containers." };
+    const rows = { from: () => rows, innerJoin: () => rows, where: () => rows, orderBy: () => rows, limit: async () => [chunk] };
+    const fixture = setup(question, async input => {
+      const context = JSON.parse(input.messages[0].text!);
+      expect(context.question).toBe(question);
+      const evidence = context.relevantKnowledge[0].evidence;
+      const turn = geoTurn([]);
+      if (!input.finalOnly) return { ...turn, text: JSON.stringify({ decision: { kind: "clarification" }, lines: [fact("Protective wrapping is available.", evidence)] }) };
+      expect(input.tools).toHaveLength(0);
+      expect(input.system).toContain("Include a short clarification question");
+      return { ...turn, text: JSON.stringify({ kind: "clarify", question: "Do you mean Protective wrapping?", candidate: { label: "Protective wrapping", evidence } }) };
+    }, { db: { select: () => rows } as unknown as Db, config: { ...config, sourceIds: ["source"] } });
+    const result = await fixture.answer();
+    expect(result.message).toBe("Do you mean Protective wrapping?");
+    expect(result.actionDecision.outcome).toBe("clarification");
+    expect(result.reasoning.providerCalls).toBe(2);
+    expect(result.reasoning.toolCalls).toBe(0);
+    expect(result.taskPlan).toBeUndefined();
+  });
+
+  it("distinguishes response failure from missing knowledge after a bounded correction", async () => {
+    const chunk = { chunkId: "chunk", documentId: "doc", sourceId: "source", title: "Invoice setup", content: "Open Billing to create an invoice." };
+    const rows = { from: () => rows, innerJoin: () => rows, where: () => rows, orderBy: () => rows, limit: async () => [chunk] };
+    const fixture = setup("Where do I create an invoice?", async () => ({ ...geoTurn([]), text: "invalid" }),
+      { db: { select: () => rows } as unknown as Db, config: { ...config, sourceIds: ["source"] } });
+    const result = await fixture.answer();
+    expect(result.retrievedCount).toBe(1);
+    expect(result.message).toContain("found related help content");
+    expect(result.reasoning.providerCalls).toBe(2);
+    expect(result.reasoning.fallbackReason).toBe("invalid_guidance_decision");
+    expect(result.taskPlan).toBeUndefined();
+  });
+
+  it("rejects an Execute decision that references a visitor-controlled plan", async () => {
+    const fixture = setup("Open the invoice for me", async input => {
+      const target = geoTranscript(input).currentPage!.controls[0];
+      const turn = geoTurn([]);
+      if (input.finalOnly) return { ...turn, text: JSON.stringify({ kind: "guide", intent: "locate_element", objective: "Find the invoice control", action: { type: "start_task", target: target.ref }, offer: "I can show you the control.", executionUnavailable: true }) };
+      return { ...turn, text: JSON.stringify({ kind: "execute", objective: "Open the invoice", action: { type: "start_task", target: target.ref }, offer: "I can help." }) };
+    }, { page: billing, screen: { available: true, consent: true, current: async () => true } });
+    const result = await fixture.answer();
+    expect(result.message).toContain("Automatic execution is unavailable");
+    expect(result.taskPlan).toMatchObject({ kind: "workflow", location: true });
+    expect(result.taskPlan).not.toHaveProperty("execution");
+    expect(result.reasoning.providerCalls).toBe(2);
   });
 
   it("uses ranked headings, verified destination and active progress in one initial call", async () => {

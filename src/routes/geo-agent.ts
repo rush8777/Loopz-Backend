@@ -1103,11 +1103,12 @@ export function registerGeoAgentRoutes(
       void (async () => {
         try {
           await event(runtime, "geo_agent_message_sent", turn.id).catch(() => {});
-          const recent = revoked ? [] : await db.select({ question: turns.question, answer: turns.answer }).from(turns).where(and(
+          const recent = revoked ? [] : await db.select({ question: turns.question, answer: turns.answer, diagnostics: turns.skillDiagnostics }).from(turns).where(and(
             eq(turns.conversationId, turn.conversationId), eq(turns.status, "completed"),
           )).orderBy(desc(turns.createdAt)).limit(4);
           const history = recent.reverse().map(row => ({
             question: row.question, message: (row.answer as GeoAgentAnswer).message,
+            ...(row.diagnostics?.action?.outcome === "clarification" && { clarification: true }),
           }));
           const workflow = !revoked && agent.definition.geoAgent.guidance?.enabled ? await latestGuidance(db, runtime, turn.conversationId, true) : null;
           const currentGuide = workflow?.claimedAt && workflow.conversationId === turn.conversationId ? await guideForRuntime(db, runtime, workflow) : null;

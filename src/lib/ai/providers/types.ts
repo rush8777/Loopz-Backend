@@ -11,7 +11,7 @@ export interface AiGenerateResult {
   text: string;
   provider: "vertex" | "gemini" | "openai" | "mock";
   model: string;
-  usage: { promptTokens: number; completionTokens: number; totalTokens: number };
+  usage: { promptTokens: number; completionTokens: number; totalTokens: number; cachedPromptTokens?: number };
   /** Provider HTTP attempts for this logical output call, when observable. */
   httpAttempts?: number;
   finishReason?: "length";

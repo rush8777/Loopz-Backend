@@ -3,6 +3,18 @@ import { clipEvidence, plainEvidence, supportsClaim, type GeoEvidence } from "..
 import { requestEmbeddings } from "../src/lib/geoAgent/queryEmbeddings.js";
 import { References, supported, validateResponse, type Evidence } from "../src/lib/geoAgent/agent/grounding.js";
 
+it("renders only backend-verified capability statements and rejects stale facts", async () => {
+  const evidence = new References<Evidence>();
+  const text = "Approved preparation: select “Boxes” in “Product” and enter “200” in “Quantity”. Separate execution consent is required.";
+  const current = evidence.add("capability", { text, renderedFact: text, current: async () => true });
+  const stale = evidence.add("stale", { text, renderedFact: text, current: async () => false });
+  const ordinary = evidence.add("ordinary", { text });
+  const raw = JSON.stringify({ kind: "answer", reason: "explanation", lines: [
+    { kind: "verified_fact", evidence: current }, { kind: "verified_fact", evidence: stale }, { kind: "verified_fact", evidence: ordinary },
+  ] });
+  expect(await validateResponse(raw, evidence, new AbortController().signal)).toMatchObject({ message: text, rejectedLines: 2 });
+});
+
 it("uses a complete cited status definition when unrelated limitations prevent verifying the paraphrase", async () => {
   const approved = "Approved indicates that a purchase order has been authorized.";
   const received = "Received indicates that the purchased goods have been received.";
@@ -19,11 +31,16 @@ it("uses a complete cited status definition when unrelated limitations prevent v
   expect(supported(lines[0].text, [terms])).toBe(false);
   const response = await validateResponse(JSON.stringify({ decision, lines }), docs, new AbortController().signal);
   expect(response).toMatchObject({ message: approved + "\n" + received, rejectedLines: 1 });
+  const implicit = await validateResponse(JSON.stringify({ decision, lines: lines.slice(0, 2).map(({ sourceParagraph: _, ...line }) => line) }), docs, new AbortController().signal);
+  expect(implicit).toMatchObject({ message: approved + "\n" + received, rejectedLines: 0 });
   const conditional = docs.add("conditional", { text: approved + " Confirm approval only if funds are available.",
     sourceParagraphs: [approved] });
   const constrained = await validateResponse(JSON.stringify({ decision,
     lines: [{ ...lines[0], evidence: [conditional] }] }), docs, new AbortController().signal);
   expect(constrained?.message).toBe("");
+  const missingCondition = await validateResponse(JSON.stringify({ decision,
+    lines: [{ kind: "fact", text: lines[0].text, evidence: [conditional] }] }), docs, new AbortController().signal);
+  expect(missingCondition?.message).toBe("");
 });
 
 

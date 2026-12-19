@@ -17,7 +17,7 @@ export type AgentOptions = {
   question: string;
   groundingObjective?: string;
   trustedContext?: import("../../interfaceKnowledge/trusted.js").TrustedContext;
-  history: readonly { question: string; message: string }[];
+  history: readonly { question: string; message: string; clarification?: boolean }[];
   signal: AbortSignal;
   localTrace?: import("../localTrace.js").GeoLocalTrace;
   onDelta(text: string): void;

@@ -82,7 +82,7 @@ export type SkillDiagnostics = {
       resultCount?: number; error?: string; cached?: boolean }[];
     fallbackReason?: string; firstDeltaMs: number | null; firstActionMs?: number | null; totalMs: number; inputTokens: number;
     localTrace?: import("../geoAgent/localTrace.js").GeoLocalTrace["events"];
-    outputTokens: number; totalTokens: number; embeddingTokens: number; embeddingCalls: number;
+    outputTokens: number; totalTokens: number; embeddingTokens: number; embeddingCalls: number; cachedInputTokens?: number;
   };
   action?: import("../geoAgent/actionDecision.js").ActionDecision & { issued: boolean; rejectedAtIssuance?: boolean };
 };
