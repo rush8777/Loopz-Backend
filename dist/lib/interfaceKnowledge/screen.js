@@ -8,7 +8,7 @@ export const SCREEN_CONSENT_MS = 20 * 60_000;
 export const SCREEN_TICKET_MS = 15_000;
 const reference = (ticket, id) => createHash("sha256").update(JSON.stringify([ticket, id])).digest("hex").slice(0, 32);
 const devObservationInput = observationInput.extend({ page: devInterfaceRoute });
-export async function consumeScreen(db, conversation, raw, page, requestId, now, objective) {
+export async function consumeScreen(db, conversation, raw, page, requestId, now, objective, expectedValue) {
     const access = conversation.screenAccess;
     if (!access || !raw || conversation.guidanceRevokedAt || !page.active.liveEnabled || access.pageId !== page.id
         || access.expiresAt <= now || access.revision !== page.revision || !access.ticket || !access.ticketExpiresAt || access.ticketExpiresAt <= now
@@ -32,6 +32,8 @@ export async function consumeScreen(db, conversation, raw, page, requestId, now,
         if (!approved || seen.has(element.id) || data.complete === false && !approved.selectors.length)
             return undefined;
         if (element.selected !== undefined && !["option", "tab"].includes(approved.role))
+            return undefined;
+        if (element.valueMatched !== undefined && approved.id !== expectedValue?.id)
             return undefined;
         if (element.required !== undefined && !["textbox", "combobox", "checkbox", "radio"].includes(approved.role))
             return undefined;
@@ -82,7 +84,7 @@ export async function consumeScreen(db, conversation, raw, page, requestId, now,
         .returning({ id: conversations.id });
     return updated ? { elements, structure: data.structure ?? [], discovered, grounding, trustedContext: access.trustedContext } : undefined;
 }
-export function readPolicy(page, ticket, trustedLabels = []) {
+export function readPolicy(page, ticket, trustedLabels = [], expectedValue) {
     return { page: page.route, revision: page.revision, mode: page.active.mode,
         ...(page.active.mode === "live" && page.active.discoverEnabled && { discovery: true }),
         ...(page.active.mode === "live" && page.active.discoverEnabled && page.active.ordinaryDiscovery && {
@@ -90,7 +92,8 @@ export function readPolicy(page, ticket, trustedLabels = []) {
             excluded: page.active.elements.filter(element => !element.readable).map(({ label, role, selectors }) => ({ label, role, selectors })),
         }),
         elements: page.active.elements.filter(element => element.readable)
-            .map(({ id, role, label, selectors, container }) => ({ id: reference(ticket, id), role, label, selectors, container })) };
+            .map(({ id, role, label, selectors, container }) => ({ id: reference(ticket, id), role, label, selectors, container,
+            ...(id === expectedValue?.id && { expectedValue: expectedValue.value }) })) };
 }
 export function currentDiscovered(access, page) {
     const snapshot = access?.discovery;

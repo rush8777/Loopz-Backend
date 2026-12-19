@@ -6,16 +6,17 @@ import type { GeoLocalTrace } from "../geoAgent/localTrace.js";
 
 export type KnowledgeScope = { orgId: string; siteId: string };
 export type KnowledgeQuery = KnowledgeScope & {
-  question: string; sourceIds?: string[]; publicOnly?: boolean; includeActionSemantics?: boolean; topK: number; signal?: AbortSignal;
+  question: string; sourceIds?: string[]; documentId?: string; publicOnly?: boolean; includeActionSemantics?: boolean; topK: number; signal?: AbortSignal;
   localTrace?: GeoLocalTrace;
 };
 const commonWords = new Set(["how", "what", "when", "where", "would", "could", "should", "about", "the", "and", "that", "this", "are", "can", "does", "have", "with", "from", "into", "for", "you", "your", "find", "please", "need", "want", "help", "trying", "just", "show", "mine", "some", "tell"]);
 
-function knowledgeQueryScope(query: KnowledgeScope & { sourceIds?: string[]; publicOnly?: boolean }) {
+function knowledgeQueryScope(query: KnowledgeScope & { sourceIds?: string[]; documentId?: string; publicOnly?: boolean }) {
   return and(
     eq(sources.orgId, query.orgId), eq(sources.siteId, query.siteId), eq(sources.enabled, true),
     query.publicOnly ? eq(sources.visibility, "public") : undefined,
     query.sourceIds ? inArray(sources.id, query.sourceIds) : undefined,
+    query.documentId ? eq(documents.id, query.documentId) : undefined,
     eq(documents.revision, sources.activeRevision),
     sql`NOT EXISTS (SELECT 1 FROM json_each(${sources.excludedKeys}) WHERE value = ${documents.key})`,
   );

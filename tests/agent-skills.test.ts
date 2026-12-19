@@ -4,12 +4,13 @@ import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { InjectOptions } from "fastify";
-import { agentSkills, geoAgentConversations, geoAgentTurns, trackedUserProperties, trackedUsers } from "../src/db/schema.js";
+import { agentSkills, guideCaptureCheckpoints, knowledgeDocuments, geoAgentConversations, geoAgentTurns, trackedUserProperties, trackedUsers } from "../src/db/schema.js";
 import type { AiProvider } from "../src/lib/ai/providers/types.js";
 import type { KnowledgeEmbedder } from "../src/lib/knowledge/embeddings.js";
 import { agentTools } from "../src/lib/geoAgent/agent/tools.js";
 import { geoAgentConfig } from "../src/lib/geoAgent/config.js";
 import { processSkillIndex } from "../src/lib/skills/registry.js";
+import { processKnowledgeJob } from "../src/lib/knowledge/jobs.js";
 import { retrieveSkills } from "../src/lib/skills/retrieval.js";
 import { scriptedGeoTurn } from "./fixtures/geo-model.js";
 import { createTestApp, signup } from "./helpers.js";
@@ -61,6 +62,130 @@ describe("Agent skills", () => {
     expect(response.statusCode, response.body).toBe(200);
     return response.json().skills;
   }
+
+  it("generates private drafts, clarifies missing details and rejects invented references", async () => {
+    const usage = { promptTokens: 240, completionTokens: 105, totalTokens: 345 };
+    const response = (value: object) => ({ text: JSON.stringify(value), provider: "mock", model: "suggest", usage });
+    const draft = { kind: "draft", metadata: { name: metadata.name, description: metadata.description,
+      intentExamples: metadata.intentExamples, keywords: metadata.keywords }, instructions: "Open Billing.",
+      expectedOutcome: "Billing is visible.", inputs: [], handoff: [], controls: [] };
+    const input = { objective: "Help people use invoices", mode: "guide" };
+    const endpoint = "/agent-skills/workflows/generate";
+    generate.mockResolvedValueOnce(response({ kind: "clarification", question: "Which invoice task?" }))
+      .mockResolvedValueOnce(response(draft)).mockResolvedValueOnce(response({ ...draft, controls: [99] }));
+    expect((await send("POST", endpoint, input)).json()).toMatchObject({ question: "Which invoice task?" });
+    const generated = await send("POST", endpoint, { ...input, answer: "View open invoices" });
+    expect(generated.statusCode, generated.body).toBe(200);
+    expect(generated.json()).toMatchObject({
+      draft: { mode: "guide", metadata: { name: metadata.name }, scope: [] },
+      metrics: { modelCalls: 1, inputTokens: 240, outputTokens: 105, embeddingTokens: 0 },
+    });
+    expect((await send("POST", endpoint, input)).statusCode).toBe(422);
+    expect(await list()).toEqual([]);
+    expect(generate).toHaveBeenCalledTimes(3);
+  });
+
+  it("uses a selected public article and refuses a private article before generation", async () => {
+    for (const visibility of ["public", "private"]) {
+      const name = visibility === "public" ? "Filter invoices" : "Internal finance notes";
+      const source = await send("POST", "/knowledge/sources", { type: "manual", name, visibility,
+        config: { title: name, content: visibility === "public"
+          ? "Open Billing and choose the Outstanding invoice filter to view invoices due for payment."
+          : "Internal adjustments are reviewed by the Finance team before a weekly settlement." } });
+      expect(source.statusCode, source.body).toBe(201);
+      expect(await processKnowledgeJob(ctx.db, null, signal)).toBe(true);
+    }
+    const documents = await ctx.db.select({ id: knowledgeDocuments.id, title: knowledgeDocuments.title }).from(knowledgeDocuments);
+    const endpoint = "/agent-skills/workflows/generate";
+    const input = { objective: "Help visitors filter invoices that are outstanding", mode: "guide" };
+    const privateArticle = documents.find(document => document.title === "Internal finance notes");
+    const publicArticle = documents.find(document => document.title === "Filter invoices");
+    expect(privateArticle).toBeDefined();
+    expect(publicArticle).toBeDefined();
+    expect((await send("POST", endpoint, { ...input, documentId: privateArticle!.id })).statusCode).toBe(404);
+    expect(generate).not.toHaveBeenCalled();
+    generate.mockImplementationOnce(async ({ prompt }) => {
+      expect(JSON.parse(prompt).knowledge).toEqual([expect.objectContaining({ title: "Filter invoices", excerpt: expect.stringMatching(/Outstanding invoice filter/) })]);
+      return { text: JSON.stringify({ kind: "clarification", question: "Which account?" }),
+        provider: "mock", model: "fixture", usage: { promptTokens: 155, completionTokens: 16, totalTokens: 171 } };
+    });
+    expect((await send("POST", endpoint, { ...input, documentId: publicArticle!.id })).json()).toMatchObject({ question: "Which account?" });
+    expect(generate).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses cross-page capture checkpoints and leaves unresolved, consequential and input controls unapproved", async () => {
+    const previousCapture = env.GUIDE_CAPTURE_ENABLED;
+    const previousExecution = env.GEO_EXECUTION_ENABLED;
+    const previousSites = env.GEO_EXECUTION_SITE_IDS;
+    env.GUIDE_CAPTURE_ENABLED = true;
+    env.GEO_EXECUTION_ENABLED = true;
+    env.GEO_EXECUTION_SITE_IDS = [siteId];
+    try {
+      const recording = await guide();
+      const controls = [
+        { id: randomUUID(), label: "Invoice filter", role: "button", selectors: ['[data-testid="filter"]'], description: "Opens the invoice filter." },
+        { id: randomUUID(), label: "Quantity", role: "textbox", selectors: ['[data-testid="quantity"]'], description: "Quantity for the current item." },
+        { id: randomUUID(), label: "Submit order", role: "button", selectors: ['[data-testid="submit"]'], description: "Submits and places the purchase order." },
+      ];
+      for (const [page, elements] of [["/billing", controls.slice(0, 1)], ["/details", controls.slice(1)]] as const) {
+        const registration = await send("POST", "/knowledge/interface/pages", { name: page, route: page, url: origin + page });
+        expect(registration.statusCode, registration.body).toBe(201);
+        const path = "/knowledge/interface/pages/" + registration.json().page.id;
+        const existing = (await send("GET", path)).json().page;
+        const edit = await send("PATCH", path, { version: existing.version, draft: {
+          ...existing.draft, liveEnabled: true, elements: elements.map(control => ({ ...control, category: "Controls", readable: true })),
+        } });
+        expect(edit.statusCode, edit.body).toBe(200);
+        expect((await send("POST", path + "/approve", { version: edit.json().page.version })).statusCode).toBe(200);
+      }
+      const controlsRecorded = [...controls, { label: "Unknown control", role: "button", selectors: ['[data-testid="unknown"]'] }];
+      const targets = controlsRecorded.map((control, index) => ({ id: `step-${index}`, target: {
+        primarySelector: control.selectors[0], fallbackSelectors: [], label: control.label, role: control.role,
+        tagName: control.role === "textbox" ? "input" : "button", reliability: "reliable",
+        targetContext: { pagePath: index === 0 ? "/billing" : "/details" },
+      } }));
+      await ctx.db.insert(guideCaptureCheckpoints).values({ experienceId: recording.id, revision: 3,
+        checkpoint: { mode: "select", targets, observations: [{ sequence: 1, type: "route", from: "/billing", to: "/details" }] } });
+      const root = "/agent-skills/workflows";
+      expect((await send("GET", root + "/recordings/" + recording.id)).json()).toEqual({ revision: 3, targets: 4 });
+      const input = { objective: "Filter invoices and prepare the required quantity for review", captureId: recording.id, captureRevision: 3 };
+      expect((await send("POST", root + "/generate", { ...input, mode: "guide", captureRevision: 2 })).statusCode).toBe(409);
+      generate.mockImplementation(async ({ prompt }) => {
+        const observed = JSON.parse(prompt);
+        expect(observed.observations).toMatchObject([{ type: "route", from: "/billing", to: "/details" }]);
+        expect(observed.controls.map((control: { label: string }) => control.label)).toEqual(controls.map(control => control.label));
+        expect(prompt).not.toContain("data-testid");
+        return { text: JSON.stringify({ kind: "draft", metadata: { name: "Prepare invoice", description: "Prepare visible invoice fields",
+          intentExamples: ["Prepare an invoice"], keywords: ["invoice"] }, instructions: "Open Invoice filter, then ask the visitor for a quantity.",
+          expectedOutcome: "Invoice details are ready for review.", inputs: [], handoff: ["The visitor enters the quantity."], controls: [0, 1, 2] }),
+        provider: "mock", model: "suggest", usage: { promptTokens: 300, completionTokens: 110, totalTokens: 410 } };
+      });
+      const guided = await send("POST", root + "/generate", { ...input, mode: "guide" });
+      expect(guided.statusCode, guided.body).toBe(200);
+      expect(guided.json()).toMatchObject({ draft: { mode: "guide", pages: ["/billing", "/details"], scope: [] } });
+      const execute = await send("POST", root + "/generate", { ...input, mode: "execute" });
+      expect(execute.statusCode, execute.body).toBe(200);
+      const { draft, proposals } = execute.json();
+      expect(draft.scope).toEqual([{ page: "/billing", targetId: controls[0].id, operation: "click", allowedValues: [], interfaceRevision: expect.any(String) }]);
+      expect(proposals).toEqual(expect.arrayContaining([
+        expect.objectContaining({ label: "Unknown control", issue: expect.stringMatching(/could not be matched/) }),
+        expect.objectContaining({ label: "Quantity", issue: expect.stringMatching(/Keep this input manual/) }),
+        expect.objectContaining({ label: "Submit order", issue: expect.stringMatching(/unavailable/) }),
+      ]));
+      const { id } = (await send("POST", root, draft)).json();
+      const [created] = await list();
+      const publication = { action: "publish", draftRevision: created.draftRevision };
+      expect((await send("PUT", root + "/" + id, publication)).statusCode).toBe(422);
+      expect((await send("PUT", root + "/" + id, { ...publication, action: "save",
+        draft: { ...draft, scope: [{ ...draft.scope[0], reviewed: true, interfaceRevision: randomUUID() }] } })).statusCode).toBe(200);
+      expect((await send("PUT", root + "/" + id, { ...publication, draftRevision: (await list())[0].draftRevision })).statusCode).toBe(422);
+      expect(generate).toHaveBeenCalledTimes(2);
+    } finally {
+      env.GUIDE_CAPTURE_ENABLED = previousCapture;
+      env.GEO_EXECUTION_ENABLED = previousExecution;
+      env.GEO_EXECUTION_SITE_IDS = previousSites;
+    }
+  });
 
   it("keeps independently authored drafts private and replaces only reviewed published revisions", async () => {
     const workflow = {

@@ -8,7 +8,8 @@ const agentReply = z.object({
     choices: z.array(z.object({ finish_reason: z.string(), message: z.object({
             content: z.string().nullish(), tool_calls: z.array(nativeCall).optional(), refusal: z.string().nullish(),
         }) })).min(1),
-    usage: z.object({ prompt_tokens: z.unknown(), completion_tokens: z.unknown(), total_tokens: z.unknown() }).optional(),
+    usage: z.object({ prompt_tokens: z.unknown(), completion_tokens: z.unknown(), total_tokens: z.unknown(),
+        prompt_tokens_details: z.object({ cached_tokens: z.unknown() }).optional() }).optional(),
 });
 const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
 const MAX_ATTEMPTS = 3;
@@ -80,7 +81,8 @@ export class OpenAiProvider {
             finishReason: finish_reason === "length" ? "length" : message.refusal || finish_reason === "content_filter" ? "blocked"
                 : calls.length ? "tool_calls" : finish_reason === "stop" ? "stop" : "blocked",
             usage: { promptTokens: providerTokens(usage?.prompt_tokens), completionTokens: providerTokens(usage?.completion_tokens),
-                totalTokens: providerTokens(usage?.total_tokens) },
+                totalTokens: providerTokens(usage?.total_tokens),
+                ...(usage?.prompt_tokens_details?.cached_tokens !== undefined && { cachedPromptTokens: providerTokens(usage.prompt_tokens_details.cached_tokens) }) },
         };
     }
     async streamText(input, onDelta) {

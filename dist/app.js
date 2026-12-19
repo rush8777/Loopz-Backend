@@ -86,9 +86,9 @@ export async function buildApp(db, options = {}) {
     registerSdkVerificationRoutes(app, db);
     registerThemeRoutes(app, db, aiProvider);
     registerAiRoutes(app, db, aiProvider);
-    registerAgentSkills(app, db, aiProvider);
     let stopKnowledgeWorker;
     const knowledgeEmbedder = options.knowledgeEmbedder === undefined ? createKnowledgeEmbedder() : options.knowledgeEmbedder;
+    registerAgentSkills(app, db, aiProvider, knowledgeEmbedder);
     registerKnowledgeRoutes(app, db, knowledgeEmbedder);
     registerInterfaceKnowledge(app, db, aiProvider, knowledgeEmbedder);
     registerGeoAgentRoutes(app, db, aiProvider, knowledgeEmbedder);

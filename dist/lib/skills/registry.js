@@ -98,7 +98,7 @@ export async function createWorkflowSkill(db, scope, draft) {
     }).returning({ id: agentSkills.id });
     return row.id;
 }
-export async function mutateWorkflowSkill(db, scope, id, input) {
+export async function mutateWorkflowSkill(db, scope, id, input, reviews) {
     const where = and(skillScope(scope), eq(agentSkills.id, id), isNull(agentSkills.guideId));
     const [skill] = await db.select().from(agentSkills).where(where).limit(1);
     if (!skill)
@@ -124,7 +124,7 @@ export async function mutateWorkflowSkill(db, scope, id, input) {
             enabled: false, revision: randomUUID(), leaseId: null, leaseUntil: null,
         });
     const saved = skill.workflowDraft;
-    const draft = saved?.mode === "execute" ? await reviewExecutionScope(db, scope, saved) : saved;
+    const draft = saved?.mode === "execute" ? await reviewExecutionScope(db, scope, saved, reviews) : saved;
     if (!draft)
         return 422;
     const contentHash = hashOf(workflowText(draft));

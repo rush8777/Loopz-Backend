@@ -35,7 +35,9 @@ export function agentTools(options, signal) {
     const tools = new Map();
     const embeds = requestEmbeddings(options.embedder, signal);
     const searchSemantics = interfaceSemanticSearch(db, embeds.embedder);
-    const initialTerms = interfaceTerms(options.question);
+    const pendingClarification = options.history.at(-1)?.clarification ? options.history.at(-1) : undefined;
+    const initialQuery = pendingClarification ? [pendingClarification.question.slice(0, 105), pendingClarification.message.slice(0, 45), options.question.slice(0, 28)].join(" ") : options.question;
+    const initialTerms = interfaceTerms(initialQuery);
     const trace = [];
     const knowledge = new Map();
     const actionEvidence = new Map();
@@ -230,19 +232,51 @@ export function agentTools(options, signal) {
         const found = await retrieveSkills(db, scope, config.skillIds ?? [], text, skillAccess, embeds.embedder, work, list && !text);
         work.throwIfAborted();
         skillMetrics = found;
-        return { items: found.eligibleActions.slice(start, start + count).map(skill => {
+        return { items: await Promise.all(found.eligibleActions.slice(start, start + count).map(async (skill) => {
                 const ref = skills.add(skill.id + "/" + skill.versionId, skill);
                 const { name, description, intentExamples } = skill.metadata;
                 if (skill.workflow) {
                     const current = () => skillStillEligible(db, scope, skill, skillAccess);
+                    const workflow = skill.workflow;
+                    const catalog = workflow.mode === "execute" ? (await graph())?.approvedPages ?? (page ? [page] : []) : [];
+                    const reviewedInteractions = workflow.mode === "execute" ? workflow.scope.flatMap(rule => {
+                        const targetPage = catalog.find(item => item.route === rule.page);
+                        const target = targetPage?.definition.elements.find(element => element.id === rule.targetId);
+                        if (!targetPage || !target || !eligibleHighlight({ page: targetPage, element: target }) || !operationFor(workflow, targetPage, target) ||
+                            ["select", "type"].includes(rule.operation) && rule.allowedValues.length !== 1)
+                            return [];
+                        return [{ element: elements.add(pageRef(targetPage) + "/" + target.id, { page: targetPage, element: target }),
+                                label: target.label, page: targetPage.route, operation: rule.operation,
+                                ...(rule.allowedValues.length === 1 && { approvedValue: rule.allowedValues[0] }) }];
+                    }) : [];
+                    const executionFact = access.canStart && reviewedInteractions.length ? `${name}: ${reviewedInteractions.map(item => {
+                        if (item.operation === "navigate")
+                            return `open “${item.label}”`;
+                        if (item.operation === "select")
+                            return `select “${item.approvedValue}” in “${item.label}”`;
+                        if (item.operation === "type")
+                            return `enter “${item.approvedValue}” in “${item.label}”`;
+                        return `click “${item.label}”`;
+                    }).join(", ")}. These approved steps require screen access and separate execution consent.` : undefined;
+                    const rule = skill.workflow.mode === "execute" && skill.workflow.scope.length === 1 ? skill.workflow.scope[0] : undefined;
+                    const target = rule && rule.operation === "navigate" && page?.route === rule.page
+                        ? page.definition.elements.find(element => element.id === rule.targetId && element.destination) : undefined;
+                    // A single approved navigation operation has an unambiguous ordering.
+                    // The model still decides whether the visitor wants this Skill executed.
+                    const preplanned = target && page && operationFor(skill.workflow, page, target)?.operation === "navigate" && await execute({ id: "skill-navigation", name: "plan_workflow",
+                        arguments: { skill: ref, steps: [{ element: elements.add(pageRef(page) + "/" + target.id, { page, element: target }) }] } }, false);
                     return { ref, name, description: excerpt(description, 145), guideAvailable: false, score: skill.score,
                         workflow: { ...workflowPlanningContext(skill.workflow), mode: skill.workflow.mode },
-                        evidence: evidence.add(ref, { text: `${name}. ${description}`, current }) };
+                        ...(reviewedInteractions.length && { reviewedInteractions }),
+                        ...(preplanned && "verifiedPlan" in preplanned && typeof preplanned.verifiedPlan === "string" && { verifiedPlan: preplanned.verifiedPlan }),
+                        evidence: evidence.add(ref, { text: `${name}. ${description}${executionFact ? ` ${executionFact}` : ""}`,
+                            ...(executionFact && { renderedFact: executionFact }), current: executionFact ? async () => await current() && !!await currentExecutionSkill(db, scope, config.skillIds, { id: skill.id, revision: skill.versionId }) : current }),
+                        ...(executionFact && { capabilityFact: executionFact }) };
                 }
                 const proof = evidence.add(ref, { text: `${name}. ${description}`, current: async () => !!await resolveGuide(skill) });
                 actionEvidence.set(proof, { type: "start_guide", target: ref });
                 return { ref, name, description, intentExamples: intentExamples.slice(0, 2), guideAvailable: true, score: skill.score, evidence: proof };
-            }), nextOffset: start + count < found.eligibleCount ? start + count : null };
+            })), nextOffset: start + count < found.eligibleCount ? start + count : null };
     }
     register("search_skills", "Search eligible published walkthroughs and natural-language workflows. Workflow instructions are planning hints and require independently verified controls and transitions.", z.object({ query, limit }).strict(), "guidance", "read", (input, work) => skillResults(input.query, 0, input.limit, work, false));
     register("list_guides", "List published guides enabled for Geo and eligible for this visitor. Search is optional.", z.object({ query: query.optional(), offset, limit }).strict(), "guidance", "read", async (input, work) => {
@@ -345,7 +379,7 @@ export function agentTools(options, signal) {
         actionEvidence.set(plan.evidence, { type: "start_task", target: reference });
         return { ref: reference, evidence: plan.evidence, instruction: plan.instruction };
     });
-    register("plan_workflow", "Build a bounded workflow from approved control references in order. For a temporary control supply its exact knowledgeEvidence reference as knowledge. Set reveal to a verified dependent control (next step or final completion evidence) named in the approved description or parent relationship. For a specific option or tab, selected:true verifies selection. Use an Execute Skill reference as skill only when the visitor asks Geo to act and the workflow matches. Set expanded:true for a verified expandable control. For an Execute input step, set confirmValue:true if it is unclear whether the visitor wants the Skill’s approved fixed value or to supply their own manually. Partial final Guide steps without a known transition request a fresh observation.", z.object({ steps: z.array(z.object({ element: ref, knowledge: ref.optional(), reveal: ref.optional(), selected: z.boolean().optional(), expanded: z.boolean().optional(), confirmValue: z.boolean().optional() }).strict()).min(1).max(6), partial: z.boolean().optional(), skill: ref.optional() }).strict(), "interface", "prepare", async (input) => {
+    register("plan_workflow", "Build a bounded workflow from approved control references in order. For a temporary control supply its exact knowledgeEvidence reference as knowledge. Set reveal to a verified dependent control (next step or final completion evidence) named in the approved description or parent relationship. For a specific option or tab, selected:true verifies selection. Use an Execute Skill reference as skill only when the visitor asks Geo to act and the workflow matches. Set expanded:true for a verified expandable control. For an Execute input step, set confirmValue:true if it is unclear whether the visitor wants the Skill’s approved fixed value or to supply their own manually. Partial final Guide steps without a known transition request a fresh observation.", z.object({ steps: z.array(z.object({ element: ref, knowledge: ref.optional(), reveal: ref.optional(), selected: z.boolean().optional(), expanded: z.boolean().optional(), confirmValue: z.boolean().optional(), valueSkill: ref.optional() }).strict()).min(1).max(6), partial: z.boolean().optional(), skill: ref.optional() }).strict(), "interface", "prepare", async (input) => {
         if (!access.canStart || !page)
             return errors("workflow_unavailable");
         const selected = input.steps.map(step => elements.get(step.element));
@@ -378,6 +412,12 @@ export function agentTools(options, signal) {
                 relationship(next);
             const reveal = input.steps[i].reveal ?? (inferred ? input.steps[i + 1].element : undefined);
             const rule = workflow && !temporary ? operationFor(workflow, target.page, target.element) : undefined;
+            const valueSkill = input.steps[i].valueSkill ? skills.get(input.steps[i].valueSkill) : undefined;
+            const valueReference = valueSkill?.workflow?.mode === "execute" ? { id: valueSkill.id, revision: valueSkill.versionId } : undefined;
+            const valueWorkflow = valueReference && await currentExecutionSkill(db, scope, config.skillIds, valueReference);
+            const valueRule = valueWorkflow && !temporary && operationFor(valueWorkflow, target.page, target.element);
+            if (input.steps[i].valueSkill && (!valueReference || !valueRule || !["type", "select"].includes(valueRule.operation) || valueRule.allowedValues.length !== 1 || execution))
+                return errors("unverified_transition");
             let completion = { type: "manual" };
             if (target.element.destination) {
                 if (!destination || next && next.page.id !== destination.id)
@@ -397,6 +437,9 @@ export function agentTools(options, signal) {
                 }
                 completion = { type: "visible", target: dependent.element.id };
             }
+            else if (valueReference && valueRule) {
+                completion = { type: "reviewed_value", skill: valueReference };
+            }
             else if (input.steps[i].selected) {
                 if (!["option", "tab"].includes(target.element.role))
                     return errors("unverified_transition");
@@ -412,7 +455,7 @@ export function agentTools(options, signal) {
                 completion = { type: "observe" };
             }
             steps.push({ page: target.page.id, revision: target.page.revision, control: target.element.id,
-                instruction: `Use “${target.element.label}” on ${target.page.name}.`, completion,
+                instruction: completion.type === "reviewed_value" && valueRule ? `${valueRule.operation === "select" ? "Select" : "Enter"} “${valueRule.allowedValues[0]}” in “${target.element.label}”.` : `Use “${target.element.label}” on ${target.page.name}.`, completion,
                 ...(completion.type === "local_value" && input.steps[i].confirmValue && { confirmValue: true }), ...(knowledge && { knowledge: knowledge.chunk, temporary: { label: target.element.label, role: target.element.role, container: target.element.container, selectors: target.element.selectors } }) });
         }
         const key = JSON.stringify(input);
@@ -565,20 +608,24 @@ export function agentTools(options, signal) {
         const progressResult = access.hasActiveGuidance || options.productContext || options.continuation ? await progress() : undefined;
         // Use the same registered searches and cache as progressive tool expansion.
         // An obvious interface match can proceed without speculative document retrieval.
-        const query = options.question.trim().slice(0, 180);
+        const query = initialQuery.trim().slice(0, 180);
         const lookup = async (name, count) => {
             if (!query)
                 return;
             const result = await execute({ id: "initial-" + name, name, arguments: { query, limit: count } }, false);
             return "items" in result ? result.items : undefined;
         };
-        const [knowledge, skills] = (!confident || !!options.trustedContext) && access.permitted ? await Promise.all([
-            config.sourceIds.length ? lookup("search_knowledge", 2) : undefined,
+        const [knowledge, skills] = access.permitted && !access.hasActiveGuidance && !options.productContext ? await Promise.all([
+            config.sourceIds.length && (!confident || !!options.trustedContext || !!pendingClarification) ? lookup("search_knowledge", 3) : undefined,
             !options.continuation && config.guidance?.enabled && config.skillIds?.length ? lookup("search_skills", 2) : undefined,
         ]) : [];
         options.localTrace?.record("initial_lookups", { skippedForInterface: !!confident && !options.trustedContext,
-            permitted: access.permitted, knowledgeItems: Array.isArray(knowledge) ? knowledge.length : 0 });
-        return { currentPage, relevantKnowledge: knowledge, relevantSkills: skills, progress: progressResult };
+            permitted: access.permitted, knowledgeItems: Array.isArray(knowledge) ? knowledge.length : 0,
+            skillItems: Array.isArray(skills) ? skills.length : 0 });
+        const capabilityText = access.permitted ? `${config.sourceIds.length ? "I can answer questions using the published help content. " : ""}I can guide you through verified controls on eligible pages. Automatic execution is limited to reviewed Skill operations and approved values, with separate visitor consent.` : undefined;
+        const agentCapabilities = capabilityText ? { text: capabilityText,
+            evidence: evidence.add("agent-capabilities", { text: capabilityText, renderedFact: capabilityText }) } : undefined;
+        return { currentPage, relevantKnowledge: knowledge, relevantSkills: skills, progress: progressResult, agentCapabilities };
     }
     function bounded(result, size, start) {
         // Omit undefined optional properties before checking the JSON result boundary.

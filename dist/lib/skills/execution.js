@@ -2,13 +2,13 @@ import { and, eq } from "drizzle-orm";
 import { env } from "../../config.js";
 import { agentSkills, interfacePages } from "../../db/schema.js";
 import { currentInterfacePage, pageScope, pageStatus } from "../interfaceKnowledge/registry.js";
-import { hasRestrictedActionWording } from "../knowledge/actionSemantics.js";
+import { enrichActionBatch, hasRestrictedActionWording } from "../knowledge/actionSemantics.js";
+import { descriptionBasis } from "../interfaceKnowledge/semantics.js";
 export const executionEnabled = (siteId) => env.GEO_EXECUTION_ENABLED && env.GEO_EXECUTION_SITE_IDS.includes(siteId);
-export function eligibleExecutionTarget(rule, target) {
-    if (!rule.reviewed || !target.readable || !target.selectors.length)
-        return false;
-    if (hasRestrictedActionWording([target.label, target.description, target.semantic?.basis].join(" ")))
-        return false;
+const reviewKey = (rule) => rule.page + "\0" + rule.targetId;
+const reviewText = (target) => `Control: ${target.label} (${target.role}). ${target.description}`;
+const needsSemanticReview = (target) => hasRestrictedActionWording([target.label, target.description].join(" "));
+function compatibleOperation(rule, target) {
     if (rule.operation === "navigate")
         return target.role === "link" && !!target.destination;
     if (rule.operation === "type")
@@ -17,29 +17,88 @@ export function eligibleExecutionTarget(rule, target) {
         return ["combobox", "option", "radio", "checkbox"].includes(target.role);
     return ["button", "tab", "menuitem", "combobox"].includes(target.role);
 }
-export async function reviewExecutionScope(db, scope, draft) {
+function reviewableOperation(rule, target) {
+    // Clicking a restricted control is outside this pilot. A reviewed link or local
+    // input may describe a consequential product entity while only preparing it.
+    return rule.operation !== "click" && compatibleOperation(rule, target) &&
+        !/^(?:submit|confirm|create|authorize|approve|delete|remove|archive|charge|refund|pay|publish|send|share|save|disable|enable|cancel|grant|revoke|reset|erase)\b/i.test(target.label.trim()) &&
+        !/\b(?:submits?|authorizes?|approves?|deletes?|charges?|refunds?|publishes?|sends?|grants?|revokes?|erases?)\b/i.test(target.description);
+}
+export function eligibleExecutionTarget(rule, target) {
+    if (!rule.reviewed || !target.readable || !target.selectors.length)
+        return false;
+    if (!compatibleOperation(rule, target))
+        return false;
+    return !needsSemanticReview(target) || reviewableOperation(rule, target) &&
+        rule.semanticReview?.basis === descriptionBasis(target) && reviewText(target).includes(rule.semanticReview.quote);
+}
+async function loadExecutionTarget(db, scope, rule) {
+    const [row] = await db.select({ launchUrl: interfacePages.launchUrl }).from(interfacePages)
+        .where(and(pageScope(scope), eq(interfacePages.route, rule.page))).limit(1);
+    if (!row)
+        return;
+    const url = new URL(rule.page, row.launchUrl);
+    const page = await currentInterfacePage(db, scope, url, true);
+    const target = page?.active.elements.find(item => item.id === rule.targetId);
+    if (!page?.active.liveEnabled || pageStatus(page) !== "ready" || !target)
+        return;
+    if (rule.operation === "navigate" && (!target.destination ||
+        !(await currentInterfacePage(db, scope, new URL(target.destination, url), true))?.active.liveEnabled))
+        return;
+    return { page, target };
+}
+/** Classify ambiguous wording once, against the current approved interface, before
+ * the publication transaction. The transaction rechecks every proof and revision. */
+export async function prepareExecutionReviews(db, scope, draft, provider, reserve) {
+    const reviews = new Map();
+    if (!provider || !executionEnabled(scope.siteId) || draft.metadata.preconditions.length || draft.requiredInputs.length)
+        return reviews;
+    const candidates = [];
+    for (const rule of draft.scope) {
+        const found = rule.reviewed && await loadExecutionTarget(db, scope, rule);
+        if (found && needsSemanticReview(found.target) && reviewableOperation(rule, found.target))
+            candidates.push({ rule, target: found.target });
+    }
+    const signal = AbortSignal.timeout(18_000);
+    for (let i = 0; i < candidates.length; i += 4) {
+        const batch = candidates.slice(i, i + 4);
+        try {
+            const settle = await reserve();
+            if (!settle)
+                break;
+            const result = await enrichActionBatch(provider, batch.map(({ target, rule }) => ({ heading: `Reviewed ${rule.operation} interaction`, content: reviewText(target) })), signal, true);
+            await settle(result.usage);
+            for (let index = 0; index < batch.length; index++) {
+                const { rule, target } = batch[index];
+                const actions = result.rows[index]?.actions.filter(action => action.roles.includes(target.role) &&
+                    action.names.some(name => name.kind === "documented" && name.label.toLowerCase() === target.label.toLowerCase()));
+                if (actions?.length === 1 && actions[0].risk === "low" && actions[0].status === "unconditional" && !actions[0].preconditions.trim()) {
+                    reviews.set(reviewKey(rule), { basis: descriptionBasis(target), quote: actions[0].quote });
+                }
+            }
+        }
+        catch { /* Missing or uncertain semantic proof remains ineligible. */ }
+    }
+    return reviews;
+}
+export async function reviewExecutionScope(db, scope, draft, reviews = new Map()) {
     if (!executionEnabled(scope.siteId) || !draft.scope.length || draft.metadata.preconditions.length || draft.requiredInputs.length)
         return;
     const seen = new Set();
     const approved = [];
     for (const rule of draft.scope) {
-        const key = rule.page + "\0" + rule.targetId;
+        const key = reviewKey(rule);
         if (seen.has(key) || (rule.operation === "type" || rule.operation === "select") && rule.allowedValues.length !== 1)
             return;
         seen.add(key);
-        const [row] = await db.select({ launchUrl: interfacePages.launchUrl }).from(interfacePages)
-            .where(and(pageScope(scope), eq(interfacePages.route, rule.page))).limit(1);
-        if (!row)
+        const found = await loadExecutionTarget(db, scope, rule);
+        if (!found || rule.interfaceRevision && rule.interfaceRevision !== found.page.revision)
             return;
-        const url = new URL(rule.page, row.launchUrl);
-        const page = await currentInterfacePage(db, scope, url, true);
-        const target = page?.active.elements.find(item => item.id === rule.targetId);
-        if (!page?.active.liveEnabled || pageStatus(page) !== "ready" || !target || !eligibleExecutionTarget(rule, target))
+        // Never trust a classification provided in the editable draft.
+        const checked = { ...rule, semanticReview: reviews.get(key), interfaceRevision: found.page.revision };
+        if (!eligibleExecutionTarget(checked, found.target))
             return;
-        if (rule.operation === "navigate" && (!target.destination ||
-            !(await currentInterfacePage(db, scope, new URL(target.destination, url), true))?.active.liveEnabled))
-            return;
-        approved.push({ ...rule, interfaceRevision: page.revision });
+        approved.push(checked);
     }
     return { ...draft, scope: approved };
 }

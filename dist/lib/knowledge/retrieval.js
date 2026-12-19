@@ -3,7 +3,7 @@ import { knowledgeChunks as chunks, knowledgeDocuments as documents, knowledgeSo
 import { validateVectors } from "./embeddings.js";
 const commonWords = new Set(["how", "what", "when", "where", "would", "could", "should", "about", "the", "and", "that", "this", "are", "can", "does", "have", "with", "from", "into", "for", "you", "your", "find", "please", "need", "want", "help", "trying", "just", "show", "mine", "some", "tell"]);
 function knowledgeQueryScope(query) {
-    return and(eq(sources.orgId, query.orgId), eq(sources.siteId, query.siteId), eq(sources.enabled, true), query.publicOnly ? eq(sources.visibility, "public") : undefined, query.sourceIds ? inArray(sources.id, query.sourceIds) : undefined, eq(documents.revision, sources.activeRevision), sql `NOT EXISTS (SELECT 1 FROM json_each(${sources.excludedKeys}) WHERE value = ${documents.key})`);
+    return and(eq(sources.orgId, query.orgId), eq(sources.siteId, query.siteId), eq(sources.enabled, true), query.publicOnly ? eq(sources.visibility, "public") : undefined, query.sourceIds ? inArray(sources.id, query.sourceIds) : undefined, query.documentId ? eq(documents.id, query.documentId) : undefined, eq(documents.revision, sources.activeRevision), sql `NOT EXISTS (SELECT 1 FROM json_each(${sources.excludedKeys}) WHERE value = ${documents.key})`);
 }
 export async function currentPublicChunk(db, query, chunkId) {
     if (query.sourceIds?.length === 0)

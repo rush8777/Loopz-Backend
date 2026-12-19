@@ -13,8 +13,9 @@ const safePath = z.string().max(350).refine(value =>
 );
 const safeSelector = z.string().min(1).max(500).refine(value => {
   const attributes = /\[(?:data-testid|data-test|data-qa|data-cy|data-analytics-id|role|name|type)="[a-z_][\w-]{0,30}"\]/gi;
-  const structure = value.replace(attributes, "").replace(/:nth-of-type\(\d+\)/g, "");
-  return /^[a-z\d_# .>-]+$/i.test(structure) && !/[\da-z_-]{40,}|token|password|secret|credential|session[_-]?id/i.test(value);
+  const withoutAttributes = value.replace(attributes, "");
+  const structure = withoutAttributes.replace(/:nth-of-type\(\d+\)/g, "");
+  return (!withoutAttributes || /^[a-z\d_# .>-]+$/i.test(structure)) && !/[\da-z_-]{40,}|token|password|secret|credential|session[_-]?id/i.test(value);
 }, "Selector contains potentially sensitive attributes");
 const safeLabel = z.string().max(100).refine(value => !/[@<>\u0000-\u001f]|https?:|\d{4,}|[\da-z_-]{32,}/i.test(value));
 
@@ -65,6 +66,7 @@ const related = { afterClick: observationFields.sequence.optional() };
 const observation = z.discriminatedUnion("type", [
   z.object({ ...observationFields, type: z.literal("target"), path: safePath, targetId: capturedId }).strict(),
   z.object({ ...observationFields, type: z.literal("click"), path: safePath, targetId: capturedId.optional(), control: z.enum(["link", "button", "choice"]) }).strict(),
+  z.object({ ...observationFields, type: z.literal("field_edit"), path: safePath, targetId: capturedId }).strict(),
   z.object({ ...observationFields, ...related, type: z.literal("route"), from: safePath, to: safePath }).strict(),
   z.object({ ...observationFields, ...related, type: z.literal("ui"), path: safePath, surface: z.enum(["dialog", "menu", "expanded"]) }).strict(),
 ]);
@@ -87,6 +89,7 @@ const workflow = z.object({
 export const captureCheckpointSchema = z.object({
   targets: uniqueTargets,
   mode: z.enum(["select", "navigate"]),
+  paused: z.literal(true).optional(),
   observations: z.array(observation).max(32).refine(events => events.every((event, index) => index === 0 || events[index - 1].sequence < event.sequence)).optional(),
   workflow: workflow.optional(),
 }).strict();

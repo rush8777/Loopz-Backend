@@ -25,7 +25,7 @@ export const taskEvent = z.discriminatedUnion("event", [
         identityToken: z.string().max(5000).optional(),
         activation: z.object({ actionId: z.uuid(), source: z.url().max(2000) }).strict().optional(),
     }).strict(),
-    z.object({ event: z.enum(["continue", "pause", "resume", "cancel", "take_control"]), taskId: z.uuid(),
+    z.object({ event: z.enum(["continue", "pause", "resume", "cancel", "take_control", "sync"]), taskId: z.uuid(),
         revision: z.number().int().min(1), identityToken: z.string().max(5000).optional() }).strict(),
 ]);
 export function taskClarification(task, value) {

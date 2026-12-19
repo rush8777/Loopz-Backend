@@ -150,7 +150,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 const scope = { orgId: runtime.agent.site.orgId, siteId: runtime.agent.site.id, sourceIds: runtime.agent.definition.geoAgent.sourceIds };
                 const sources = JSON.stringify(scope.sourceIds.slice().sort());
                 const revisionKey = page.active.ordinaryDiscovery && page.active.discoverEnabled && objective ? await knowledgeRevisionKey(tx, scope) : "";
-                return { page, access, conversation, objective, scope, sources, revisionKey };
+                return { page, access, conversation, objective, scope, sources, revisionKey, runtime };
             };
             const issue = async (tx, state, matches = [], trustedContext) => {
                 const { page, access, conversation, objective } = state;
@@ -159,7 +159,8 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 await tx.update(conversations).set({ screenAccess: { ...access, pageId: page.id, revision: page.revision,
                         ticket, trustedLabels: labels, trustedContext, requestId: input.requestId, ticketExpiresAt: Date.now() + SCREEN_TICKET_MS } })
                     .where(eq(conversations.id, conversation.id));
-                return { ticket, policy: readPolicy(page, ticket, labels) };
+                const expected = !input.question && conversation.adaptiveTask ? await reviewedGuideValue(tx, state.runtime, conversation.adaptiveTask, page) : undefined;
+                return { ticket, policy: readPolicy(page, ticket, labels, expected) };
             };
             const started = performance.now();
             const prepared = await runEntitlementTransaction(db, async (tx) => {
@@ -318,6 +319,19 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
             return { rule, target, view: { target: targetView(target), expected: targetView(expected), completion: completion.type,
                     ...(rule.allowedValues.length === 1 && { value: rule.allowedValues[0] }) } };
         }
+        async function reviewedGuideValue(tx, runtime, task, page) {
+            if (!page || taskStatus(task) !== "guiding" || task.plan.kind !== "workflow" || task.plan.execution)
+                return;
+            const step = task.plan.steps[task.step];
+            if (step?.completion.type !== "reviewed_value" || step.page !== page.id || step.revision !== page.revision)
+                return;
+            const scope = { orgId: runtime.agent.site.orgId, siteId: runtime.agent.site.id };
+            const workflow = await currentExecutionSkill(tx, scope, runtime.agent.definition.geoAgent.skillIds, step.completion.skill);
+            const target = page.active.elements.find(element => element.id === step.control);
+            const rule = workflow && target && operationFor(workflow, page, target);
+            if (rule && ["type", "select"].includes(rule.operation) && rule.allowedValues.length === 1)
+                return { id: step.control, value: rule.allowedValues[0] };
+        }
         async function executionPresentation(tx, runtime, task, page, access) {
             const allowed = !task.operation && await executionRule(tx, runtime, task, page, access);
             const clarification = allowed ? taskClarification(task, allowed.view.value) : undefined;
@@ -359,7 +373,28 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 if (status === "expired" || status === "completed" || status === "cancelled") {
                     return { id: task.id, revision: task.revision, status, instruction: "", expiresAt: task.expiresAt };
                 }
-                const stale = input.event !== "accept" && input.revision !== task.revision;
+                if (input.event === "sync") {
+                    if (status === "ready")
+                        throw new GeoError(409, "task_conflict");
+                    const page = await approvedPage(tx, runtime, url);
+                    const next = await taskInstruction(tx, runtime, task, page, conversation.screenAccess);
+                    const execution = task.plan.kind === "workflow" && !!task.plan.execution;
+                    const presentation = await executionPresentation(tx, runtime, task, page, conversation.screenAccess);
+                    const pending = !!task.operation;
+                    const step = task.plan.kind === "workflow" ? task.plan.steps[task.step] : undefined;
+                    // A read-only reconciliation never repeats an observation or a claim.
+                    // A claimed operation with a lost result may already have been dispatched.
+                    return { id: task.id, revision: task.revision, status: pending ? "paused" : status,
+                        instruction: next.instruction, step: task.step + 1, expiresAt: task.expiresAt,
+                        ...(execution && { execution: true, ...presentation, automatic: false, ...(pending && { uncertain: true }) }),
+                        canConfirm: !pending && (task.plan.kind === "document" && !task.expectedPage || ["manual", "local_value"].includes(step?.completion.type ?? "") && !presentation.automatic),
+                        screenConsent: siteScreenConsent(conversation.screenAccess, conversation.guidanceRevokedAt),
+                        highlight: !pending && status === "guiding" && page?.active.liveEnabled && next.target ? taskHighlight(runtime, task, page, next.target) : undefined,
+                        screen: page?.active.liveEnabled ? { page: page.route, revision: page.revision } : undefined };
+                }
+                // Cancellation belongs to the authenticated task ID. A lost progression response
+                // must not prevent the visitor from stopping that same, still-active task.
+                const stale = input.event !== "accept" && input.event !== "cancel" && input.revision !== task.revision;
                 if (stale && input.event !== "arrive")
                     throw new GeoError(409, "task_revision_changed");
                 if (input.event !== "accept" && task.status === "ready") {
@@ -490,9 +525,10 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                                 task.step++;
                             else if (current.valid && (step.completion.type === "manual" || step.completion.type === "local_value" && !step.confirmValue && !operation) && input.event === "continue")
                                 task.step++;
-                            else if (current.valid && page && ["visible", "selected", "expanded", "observe"].includes(step.completion.type) && input.event === "observe" &&
+                            else if (current.valid && page && ["visible", "selected", "expanded", "observe", "reviewed_value"].includes(step.completion.type) && input.event === "observe" &&
                                 input.actionId === taskHighlight(runtime, task, page, step.control).actionId && hasScreenAccess(conversation.screenAccess, page)) {
-                                observed = await consumeScreen(tx, conversation, input.screen, page, input.requestId, Date.now(), task.request ?? task.goal);
+                                const expectedValue = await reviewedGuideValue(tx, runtime, task, page);
+                                observed = await consumeScreen(tx, conversation, input.screen, page, input.requestId, Date.now(), task.request ?? task.goal, expectedValue);
                                 // A model explicitly chose a source-backed hidden successor.
                                 // Advance without reasoning only when the fresh screen proves
                                 // that exact dependency, not merely a semantically similar label.
@@ -514,6 +550,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                                     }
                                 }
                                 if (observed && (step.completion.type === "observe" ||
+                                    step.completion.type === "reviewed_value" && !!expectedValue && observed.elements.some(item => item.id === step.control && item.valueMatched === true) ||
                                     step.completion.type === "visible" && observed.elements.some(item => item.id === step.completion.target && item.enabled !== false) ||
                                     step.completion.type === "selected" && observed.elements.some(item => item.id === step.control && item.selected === true) ||
                                     step.completion.type === "expanded" && observed.elements.some(item => item.id === step.control && item.expanded === true)))
@@ -765,7 +802,17 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                         expiresAt = task.expiresAt;
                         canFollowClick = !!next.canFollowClick;
                         const step = task.plan.kind === "workflow" && task.plan.steps[task.step];
-                        observeAfterClick = !!step && ["visible", "selected", "expanded", "observe"].includes(step.completion.type);
+                        observeAfterClick = !!step && ["visible", "selected", "expanded", "observe", "reviewed_value"].includes(step.completion.type);
+                        if (step && step.completion.type === "reviewed_value") {
+                            const expected = await reviewedGuideValue(tx, runtime, task, page);
+                            const control = page.active.elements.find(element => element.id === expected?.id);
+                            if (expected && control) {
+                                const { label, role, selectors, parentLabel, container } = control;
+                                transition = { target: { label, role, selectors, parentLabel, container }, expectedValue: expected.value };
+                            }
+                            else
+                                observeAfterClick = false;
+                        }
                         if (step && (step.completion.type === "visible" || step.completion.type === "selected" || step.completion.type === "expanded")) {
                             const ref = step.completion.type === "visible" ? step.completion.target : step.control;
                             const expected = [...page.active.elements, ...currentDiscovered(access, page)].find(element => element.id === ref && canHighlight(element));
@@ -1112,9 +1159,10 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
             void (async () => {
                 try {
                     await event(runtime, "geo_agent_message_sent", turn.id).catch(() => { });
-                    const recent = revoked ? [] : await db.select({ question: turns.question, answer: turns.answer }).from(turns).where(and(eq(turns.conversationId, turn.conversationId), eq(turns.status, "completed"))).orderBy(desc(turns.createdAt)).limit(4);
+                    const recent = revoked ? [] : await db.select({ question: turns.question, answer: turns.answer, diagnostics: turns.skillDiagnostics }).from(turns).where(and(eq(turns.conversationId, turn.conversationId), eq(turns.status, "completed"))).orderBy(desc(turns.createdAt)).limit(4);
                     const history = recent.reverse().map(row => ({
                         question: row.question, message: row.answer.message,
+                        ...(row.diagnostics?.action?.outcome === "clarification" && { clarification: true }),
                     }));
                     const workflow = !revoked && agent.definition.geoAgent.guidance?.enabled ? await latestGuidance(db, runtime, turn.conversationId, true) : null;
                     const currentGuide = workflow?.claimedAt && workflow.conversationId === turn.conversationId ? await guideForRuntime(db, runtime, workflow) : null;

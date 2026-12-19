@@ -32,6 +32,11 @@ async function validateDecision(result, tools, access, screenAvailable, signal) 
         if (!matchesIntent(proposal, decision.intent)) {
             return { error: "Use locate_element for a highlight and guide_workflow for a route or walkthrough." };
         }
+        const executing = proposal.type === "start_task" && proposal.plan.task.kind === "workflow" && !!proposal.plan.task.execution;
+        if (decision.mode === "execute" && !executing)
+            return { error: "Execute requires an eligible verified Execute plan. Offer Guide if execution is unavailable." };
+        if (decision.mode === "guide" && executing)
+            return { error: "Guide requires a visitor-controlled plan. Do not use an Execute plan." };
         if (kinds.has("clarification") || kinds.has("limitation") ||
             (approved.size > 0 ? !tools.supportsAction(proposal, approved) : !kinds.has("transition"))) {
             return { error: "The offer must match the selected action. Use its supporting evidence or a neutral offer." };
@@ -80,13 +85,17 @@ export async function answerFromKnowledge(options) {
     const flags = new Set();
     let fallbackReason;
     let providerCalls = 0;
+    let cachedInputTokens;
     let toolCalls = 0;
     let result;
     let proposal;
     let correction;
+    let correctionOutput;
     let firstActionMs = null;
     let initialContextMs = 0;
     let fallback = config.fallback;
+    let groundedFallback;
+    let fallbackCitations = [];
     const seenCallIds = new Set();
     try {
         if (!provider)
@@ -95,7 +104,7 @@ export async function answerFromKnowledge(options) {
             throw new AiAgentProviderError("unsupported_tools");
         const contextStarted = performance.now();
         const pageContext = await tools.initialContext();
-        const initial = JSON.stringify({
+        const initialContext = {
             site: access.siteName?.slice(0, 100) ?? config.appearance.name,
             preferences: access.permitted ? config.instructions.slice(0, 1000) : "",
             ...pageContext,
@@ -105,35 +114,58 @@ export async function answerFromKnowledge(options) {
             screen: { available: options.screen?.available ?? false, consent: options.screen?.consent ?? false },
             guidance: options.productContext ? { active: true, step: options.productContext.step, total: options.productContext.total }
                 : { active: !!access.hasActiveGuidance },
-            history: options.history.slice(-4).map(({ question, message }) => ({ question: question.slice(0, 350), message: message.slice(0, 480) })),
+            history: options.history.slice(-3).map(({ question, message, clarification }) => ({ question: question.slice(0, 350), message: message.slice(0, 320), ...(clarification && { clarification }) })),
+            pendingClarification: options.history.at(-1)?.clarification || undefined,
             question: options.question,
             continuation: options.continuation,
-        });
+        };
+        const initial = JSON.stringify(initialContext);
         initialContextMs = Math.round(performance.now() - contextStarted);
-        localTrace?.record("initial_context", { historyLength: Math.min(options.history.length, 4),
+        localTrace?.record("initial_context", { historyLength: initialContext.history.length,
             question: localTrace.fingerprint(options.question), fingerprint: localTrace.fingerprint(initial),
             screenAvailable: options.screen?.available, consent: options.screen?.consent,
-            candidates: pageContext.currentPage?.controls.map(control => control.ref) });
+            candidates: pageContext.currentPage?.controls.map(control => control.ref),
+            systemBytes: Buffer.byteLength(systemPrompt), toolDefinitionBytes: Buffer.byteLength(JSON.stringify(tools.definitions)),
+            historyBytes: Buffer.byteLength(JSON.stringify(initialContext.history)),
+            interfaceBytes: Buffer.byteLength(JSON.stringify(pageContext.currentPage ?? null)),
+            knowledgeBytes: Buffer.byteLength(JSON.stringify(pageContext.relevantKnowledge ?? [])),
+            skillBytes: Buffer.byteLength(JSON.stringify(pageContext.relevantSkills ?? [])),
+        });
         const messages = [{ role: "user", text: initial }];
+        const retrievedResults = [];
         let contextBytes = Buffer.byteLength(initial);
-        for (let round = 0; round < env.GEO_AGENT_MODEL_ROUNDS; round++) {
+        for (let round = 0; round < env.GEO_AGENT_MODEL_ROUNDS || !!correction; round++) {
             work.throwIfAborted();
             const finalOnly = !!correction || round === env.GEO_AGENT_MODEL_ROUNDS - 1 || toolCalls >= env.GEO_AGENT_TOOL_CALLS || contextBytes >= 16_000 || usage.totalTokens >= 15_000;
             const remaining = env.GEO_AGENT_REASONING_MS - (performance.now() - started);
             const turnSignal = AbortSignal.any([work, AbortSignal.timeout(Math.max(1, Math.ceil(finalOnly ? remaining : remaining * 0.85)))]);
             providerCalls++;
             const modelStarted = localTrace ? performance.now() : 0;
+            // Repair only the decision using already retrieved references. Omit tool
+            // schemas/native transcript on recovery; never repeat retrieval.
+            const recovery = correction || finalOnly && contextBytes >= 16_000
+                ? { ...initialContext, retrieved: [], previousOutput: correctionOutput } : undefined;
+            if (recovery) {
+                for (const item of [...retrievedResults].reverse()) {
+                    const entry = { name: item.call.name, result: item.result };
+                    if (Buffer.byteLength(JSON.stringify(recovery)) + Buffer.byteLength(JSON.stringify(entry)) <= 14_000)
+                        recovery.retrieved.unshift(entry);
+                }
+            }
             const turn = await withinSignal(provider.agentTurn({
                 system: correction ? systemPrompt + "\n\nThe previous final decision failed validation. " + correction +
                     " Return a corrected final JSON object using only the references already provided." : systemPrompt,
-                messages, tools: tools.definitions, finalOnly,
+                messages: recovery ? [{ role: "user", text: JSON.stringify(recovery) }] : messages, tools: recovery ? [] : tools.definitions, finalOnly,
                 maxOutputTokens: env.GEO_AGENT_OUTPUT_TOKENS, signal: turnSignal,
             }), turnSignal);
             localTrace?.record("model_turn", { round, finalOnly, contextBytes, corrected: !!correction,
                 durationMs: Math.round(performance.now() - modelStarted), finish: turn.finishReason,
                 inputTokens: turn.usage.promptTokens, outputTokens: turn.usage.completionTokens,
+                cachedInputTokens: turn.usage.cachedPromptTokens,
                 tools: turn.calls.map(call => call.name) });
             usage.promptTokens += turn.usage.promptTokens;
+            if (turn.usage.cachedPromptTokens !== undefined)
+                cachedInputTokens = (cachedInputTokens ?? 0) + turn.usage.cachedPromptTokens;
             usage.completionTokens += turn.usage.completionTokens;
             usage.totalTokens += turn.usage.totalTokens || turn.usage.promptTokens + turn.usage.completionTokens;
             if (turn.finishReason === "length" || turn.finishReason === "blocked") {
@@ -142,13 +174,17 @@ export async function answerFromKnowledge(options) {
                 break;
             }
             if (!turn.calls.length) {
-                const checked = await withinSignal(validateResponse(turn.text, tools.evidence, work), work);
+                let parseError;
+                const checked = await withinSignal(validateResponse(turn.text, tools.evidence, work, error => { parseError = error; }), work);
                 const validation = checked && await withinSignal(validateDecision(checked, tools, access, !!options.screen?.available, work), work);
                 localTrace?.record("decision_validation", { decision: checked?.decision.kind,
                     approvedEvidence: checked ? [...checked.approved] : [], rejectedLines: checked?.rejectedLines,
-                    error: validation?.error, plan: validation?.proposal?.type });
+                    error: validation?.error ?? parseError, plan: validation?.proposal?.type,
+                    execution: validation?.proposal?.type === "start_task" && validation.proposal.plan.task.kind === "workflow" && !!validation.proposal.plan.task.execution });
                 if (checked?.rejectedLines)
                     flags.add("unsupported_claim");
+                if (checked?.message && checked.kinds.size === 1 && checked.kinds.has("fact") && checked.citations.length)
+                    groundedFallback = turn.text;
                 if (checked && validation && !validation.error) {
                     result = checked;
                     proposal = validation.proposal;
@@ -159,15 +195,16 @@ export async function answerFromKnowledge(options) {
                 flags.add(checked ? "guidance_decision_mismatch" : "invalid_provider_output");
                 if (checked?.decision.kind === "interactive")
                     flags.add("invalid_action_proposal");
-                if (correction || round + 1 >= env.GEO_AGENT_MODEL_ROUNDS || usage.totalTokens >= 15_000 || contextBytes >= 16_000) {
+                if (correction || usage.totalTokens >= 19_000 || env.GEO_AGENT_REASONING_MS - (performance.now() - started) < 1_500) {
                     fallbackReason = "invalid_guidance_decision";
                     break;
                 }
-                correction = (validation?.error ?? "Use the specified decision and lines schema.") +
+                correction = (validation?.error ?? parseError ?? "Use the specified decision contract.") +
                     (checked?.decision.kind === "text_only" && checked.rejectedLines
                         ? ' Use one factual line per independent fact. For each line cite the single supporting document evidence reference (the evidence field, never ref) and set sourceParagraph to the 1-based paragraph number in its excerpt, counting blank-line-separated paragraphs. Geo may display that paragraph verbatim. Choose only complete paragraphs that answer the question and retain applicable qualifications.'
                         : "");
                 flags.add("corrected_decision");
+                correctionOutput = turn.text.slice(0, 1800);
                 continue;
             }
             if (finalOnly) {
@@ -190,6 +227,7 @@ export async function answerFromKnowledge(options) {
             for (const call of queue.filter(call => !tools.isRead(call.name)))
                 resolved.set(call.id, await withinSignal(execute(call), work));
             const results = turn.calls.map(call => resolved.get(call.id) ?? { call, result: { error: "tool_budget_exhausted" } });
+            retrievedResults.push(...results);
             if (turn.calls.length > queue.length)
                 flags.add("budget_exhausted");
             contextBytes += Buffer.byteLength(JSON.stringify({ native: turn.native, calls: turn.calls, results }));
@@ -214,7 +252,19 @@ export async function answerFromKnowledge(options) {
         tools.embeds.finish();
     }
     signal.throwIfAborted();
-    const message = result?.message || fallback;
+    if (!result && (fallbackReason === "invalid_guidance_decision" || fallbackReason === "tool_or_model_budget" || fallbackReason === "length" || fallbackReason === "blocked")) {
+        fallback = tools.knowledge.size ? "I found related help content, but couldn’t verify a reliable response. Which part of your request would you like help with?"
+            : "I couldn’t verify a reliable response to your request. Could you clarify what you’d like help with?";
+        if (groundedFallback && !work.aborted) {
+            const checked = await withinSignal(validateResponse(groundedFallback, tools.evidence, work), work).catch(() => undefined);
+            if (checked?.message && checked.kinds.size === 1 && checked.kinds.has("fact") && checked.citations.length) {
+                fallback = `${checked.message}\nI couldn’t verify the next action. Could you clarify what you want to do?`;
+                fallbackCitations = checked.citations;
+            }
+        }
+    }
+    const message = result?.decision.kind === "interactive" && result.decision.executionUnavailable && result.decision.mode === "guide"
+        ? `${result.message} Automatic execution is unavailable for the requested steps; you can follow the guidance yourself.` : result?.message || fallback;
     const firstDeltaMs = Math.round(performance.now() - started);
     onDelta(message);
     if (tools.embeds.usage.failed)
@@ -237,13 +287,13 @@ export async function answerFromKnowledge(options) {
     const reasoning = { executionId, provider: provider?.name ?? null, model: provider?.model ?? null, flags: [...flags],
         providerCalls, toolCalls, tools: tools.trace, retrievalRounds: tools.trace.filter(tool => !tool.cached && /^(?:search_|list_)/.test(tool.name)).length,
         path: providerCalls > 1 ? "adaptive" : proposal?.type === "start_task" && proposal.target ? "fast" : "standard", fallbackReason, embeddingCalls: tools.embeds.usage.calls,
-        initialContextMs, localTrace: localTrace?.events, embeddingTokens: tools.embeds.usage.tokens, inputTokens: usage.promptTokens, outputTokens: usage.completionTokens,
+        initialContextMs, localTrace: localTrace?.events, embeddingTokens: tools.embeds.usage.tokens, inputTokens: usage.promptTokens, cachedInputTokens, outputTokens: usage.completionTokens,
         totalTokens: usage.totalTokens + tools.embeds.usage.tokens, firstDeltaMs, firstActionMs, totalMs: Math.round(performance.now() - started) };
     const diagnostics = { recommendation, retrievalMs: metrics?.retrievalMs ?? 0,
         eligibleCount: metrics?.eligibleCount ?? 0, embeddingTokens: tools.embeds.usage.tokens,
         degraded: metrics?.degraded ?? tools.embeds.usage.failed, agent: reasoning };
     return {
-        message, citations: result?.citations ?? [], tokens: usage.totalTokens + tools.embeds.usage.tokens,
+        message, citations: result?.citations ?? fallbackCitations, tokens: usage.totalTokens + tools.embeds.usage.tokens,
         provider: provider?.name ?? null, model: provider?.model ?? null, reasoning, diagnostics, actionDecision,
         retrievedCount: tools.knowledge.size, retrievalMs, candidates: metrics?.candidates ?? [],
         documentation: access.preview ? [...tools.knowledge.values()].map(({ title, url, heading, score, content }) => ({ title, url, heading, score, excerpt: content.slice(0, 400) })) : [],

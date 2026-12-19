@@ -17,7 +17,15 @@ await runMigrations(db);
 const guideCaptureProvider: AiProvider = {
   name: "mock", model: "guide-capture-integration",
   async generate({ prompt }) {
-    const { captured } = JSON.parse(prompt) as { captured: Array<{ id: string }> };
+    const payload = JSON.parse(prompt) as { captured?: Array<{ id: string }>; objective?: string; controls?: Array<{ ref: number; recorded: boolean }> };
+    if (payload.objective && payload.controls) return {
+      text: JSON.stringify({ kind: "draft", metadata: { name: "Find project features", description: "Open Features and locate project details.",
+        intentExamples: ["Where are my project features?"], keywords: ["features"] },
+        instructions: "Open Features and find the project details heading.", expectedOutcome: "Project details are visible.",
+        inputs: [], handoff: [], controls: payload.controls.filter(control => control.recorded).map(control => control.ref) }),
+      provider: "mock", model: this.model, usage: { promptTokens: 310, completionTokens: 92, totalTokens: 402 },
+    };
+    const captured = payload.captured ?? [];
     if (captured.length !== 4) throw new Error("The integration journey expects four targets");
     const [navigation, heading, create, finish] = captured;
     const modal = { pattern: "modal", targetId: null, purpose: "Explain the journey", body: "Follow these steps to create a project.", delayMs: 0, missingTarget: null, advance: { type: "button" } };

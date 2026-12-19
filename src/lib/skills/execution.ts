@@ -95,7 +95,7 @@ export async function reviewExecutionScope(db: DbExecutor, scope: KnowledgeScope
     if (seen.has(key) || (rule.operation === "type" || rule.operation === "select") && rule.allowedValues.length !== 1) return;
     seen.add(key);
     const found = await loadExecutionTarget(db, scope, rule);
-    if (!found) return;
+    if (!found || rule.interfaceRevision && rule.interfaceRevision !== found.page.revision) return;
     // Never trust a classification provided in the editable draft.
     const checked = { ...rule, semanticReview: reviews.get(key), interfaceRevision: found.page.revision };
     if (!eligibleExecutionTarget(checked, found.target)) return;
