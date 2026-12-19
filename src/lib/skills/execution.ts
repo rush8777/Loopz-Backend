@@ -34,10 +34,18 @@ function reviewableOperation(rule: ExecutionScope, target: InterfaceElement) {
     !/\b(?:submits?|authorizes?|approves?|deletes?|charges?|refunds?|publishes?|sends?|grants?|revokes?|erases?)\b/i.test(target.description);
 }
 
+/** Proposal eligibility shares the runtime's deterministic restrictions, but does
+ * not grant permission before administrator and publication review. */
+export function executionProposalStatus(rule: ExecutionScope, target: InterfaceElement) {
+  if (!target.readable || !target.selectors.length || !compatibleOperation(rule, target)) return "unavailable";
+  if (!needsSemanticReview(target)) return "proposed";
+  return reviewableOperation(rule, target) ? "semantic_review_required" : "unavailable";
+}
+
 export function eligibleExecutionTarget(rule: ExecutionScope, target: InterfaceElement) {
-  if (!rule.reviewed || !target.readable || !target.selectors.length) return false;
-  if (!compatibleOperation(rule, target)) return false;
-  return !needsSemanticReview(target) || reviewableOperation(rule, target) &&
+  if (!rule.reviewed) return false;
+  const status = executionProposalStatus(rule, target);
+  return status === "proposed" || status === "semantic_review_required" &&
     rule.semanticReview?.basis === descriptionBasis(target) && reviewText(target).includes(rule.semanticReview.quote);
 }
 

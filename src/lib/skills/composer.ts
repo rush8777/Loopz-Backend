@@ -10,7 +10,7 @@ import { elementRank, interfaceTerms } from "../interfaceKnowledge/semantics.js"
 import type { KnowledgeEmbedder } from "../knowledge/embeddings.js";
 import { currentKnowledgeMatches, retrieveKnowledge, type KnowledgeScope } from "../knowledge/retrieval.js";
 import { naturalLanguageSkill, skillMetadata, type NaturalLanguageSkill } from "./contracts.js";
-import { eligibleExecutionTarget } from "./execution.js";
+import { executionProposalStatus } from "./execution.js";
 
 export const compositionRequest = z.object({
   objective: z.string().trim().min(1).max(1500),
@@ -18,12 +18,12 @@ export const compositionRequest = z.object({
   captureId: z.string().max(100).optional(),
   captureRevision: z.number().int().nonnegative().optional(),
   documentId: z.string().max(100).optional(),
-  answer: z.string().trim().max(500).optional(),
+  answer: z.string().trim().max(1500).optional(),
 }).strict().refine(input => !!input.captureId === (input.captureRevision !== undefined));
 
 export type CompositionRequest = z.infer<typeof compositionRequest>;
 type Candidate = { page: string; revision: string; launchUrl: string; target: InterfaceElement };
-type Proposal = { targetId?: string; label: string; page: string; operation?: string; issue?: string };
+type Proposal = { targetId?: string; label: string; page: string; operation?: string; issue?: string; status?: "proposed" | "semantic_review_required" | "unavailable" };
 
 const generated = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("clarification"), question: z.string().trim().min(1).max(180) }).strict(),
@@ -154,12 +154,13 @@ Return JSON only. Either {"kind":"clarification","question":"..."} or {"kind":"d
     const manualInput = operation === "type" || operation === "select";
     const destination = operation === "navigate" && item.target.destination
       ? await currentInterfacePage(db, scope, new URL(item.target.destination, item.launchUrl), true) : undefined;
-    const issue = manualInput ? "Keep this input manual, or edit the interaction to review one fixed value." :
-      operation === "navigate" && (!destination?.active.liveEnabled || pageStatus(destination) !== "ready") ?
-        "The destination is not available for execution." :
-      !eligibleExecutionTarget({ ...entry, reviewed: true }, item.target) ? "Execution is unavailable for this control." : undefined;
-    proposals.push({ targetId: item.target.id, label: item.target.label, page: item.page, operation, issue });
-    if (!issue) permissions.push(entry);
+    const status = operation === "navigate" && (!destination?.active.liveEnabled || pageStatus(destination) !== "ready")
+      ? "unavailable" : executionProposalStatus(entry, item.target);
+    const issue = status === "unavailable" ? "Execution is unavailable for this control." : manualInput
+      ? "Keep this input manual, or review one fixed value." : status === "semantic_review_required"
+      ? "Semantic authorization will be checked at publication." : undefined;
+    proposals.push({ targetId: item.target.id, label: item.target.label, page: item.page, operation, issue, status });
+    if (status !== "unavailable" && !manualInput) permissions.push(entry);
   }
   for (const item of new Set(captured)) {
     if (!selected.some(candidate => candidate.page === item.page && candidate.target.id === item.target.id)) proposals.push({ targetId: item.target.id, label: item.target.label, page: item.page,

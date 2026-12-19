@@ -1,3 +1,4 @@
+import { explicitNumericValue } from "../lib/geoAgent/task.js";
 import { currentExecutionSkill, operationFor } from "../lib/skills/execution.js";
 import { requestEmbeddings } from "../lib/geoAgent/queryEmbeddings.js";
 import { trustedCandidates, objectiveKey, verifiedReveal, type TrustedContext } from "../lib/interfaceKnowledge/trusted.js";
@@ -273,7 +274,7 @@ export function registerGeoAgentRoutes(
       }
       if (task.plan.kind === "workflow") {
         const step = task.plan.steps[task.step];
-        if (!step) return { valid: true, done: true, instruction: "" };
+        if (!step) return { valid: true, done: true, instruction: task.reviewPending ? task.plan.review?.instruction ?? "Review the outcome and confirm." : "" };
         if (!page || step.page !== page.id || step.revision !== page.revision || !page.active.liveEnabled ||
           ![...page.active.elements, ...currentDiscovered(access ?? null, page)].some(control => control.id === step.control && canHighlight(control))) return { valid: false, done: false, instruction: "" };
         const temporary = !page.active.elements.some(control => control.id === step.control);
@@ -284,6 +285,11 @@ export function registerGeoAgentRoutes(
           }, proof.chunk)) return { valid: false, done: false, instruction: "" };
         }
         if (task.plan.location) return { valid: true, done: false, instruction: step.instruction, target: step.control };
+        if (step.completion.type === "review_arrival") {
+          const review = task.plan.review;
+          if (task.plan.execution || review?.page !== step.completion.destination || review.revision !== step.completion.destinationRevision) return { valid: false, done: false, instruction: "" };
+          return { valid: true, done: false, instruction: step.instruction, target: step.control, expected: review.page };
+        }
         if (step.completion.type === "route") {
           const destination = page.active.elements.find(control => control.id === step.control)?.destination;
           const graph = destination && buildNavigationGraph(await taskPages(tx, runtime, page.route, [page.id, step.completion.destination]));
@@ -328,12 +334,16 @@ export function registerGeoAgentRoutes(
     async function reviewedGuideValue(tx: DbExecutor, runtime: Runtime, task: AdaptiveTask, page: Awaited<ReturnType<typeof approvedPage>>) {
       if (!page || taskStatus(task) !== "guiding" || task.plan.kind !== "workflow" || task.plan.execution) return;
       const step = task.plan.steps[task.step];
-      if (step?.completion.type !== "reviewed_value" || step.page !== page.id || step.revision !== page.revision) return;
+      if (!step || (step.completion.type !== "reviewed_value" && step.completion.type !== "visitor_value") || step.page !== page.id || step.revision !== page.revision) return;
       const scope = { orgId: runtime.agent.site.orgId, siteId: runtime.agent.site.id };
       const workflow = await currentExecutionSkill(tx, scope, runtime.agent.definition.geoAgent.skillIds, step.completion.skill);
       const target = page.active.elements.find(element => element.id === step.control);
       const rule = workflow && target && operationFor(workflow, page, target);
-      if (rule && ["type", "select"].includes(rule.operation) && rule.allowedValues.length === 1) return { id: step.control, value: rule.allowedValues[0] };
+      if (rule && ["type", "select"].includes(rule.operation) && rule.allowedValues.length === 1) {
+        if (step.completion.type === "visitor_value") return rule.operation === "type" && explicitNumericValue(task.request ?? task.goal, step.completion.value)
+          ? { id: step.control, value: step.completion.value } : undefined;
+        return { id: step.control, value: rule.allowedValues[0] };
+      }
     }
 
     async function executionPresentation(tx: DbExecutor, runtime: Runtime, task: AdaptiveTask,
@@ -386,7 +396,7 @@ export function registerGeoAgentRoutes(
           return { id: task.id, revision: task.revision, status: pending ? "paused" : status,
             instruction: next.instruction, step: task.step + 1, expiresAt: task.expiresAt,
             ...(execution && { execution: true, ...presentation, automatic: false, ...(pending && { uncertain: true }) }),
-            canConfirm: !pending && (task.plan.kind === "document" && !task.expectedPage || ["manual", "local_value"].includes(step?.completion.type ?? "") && !presentation.automatic),
+            canConfirm: !pending && (!!task.reviewPending || task.plan.kind === "document" && !task.expectedPage || ["manual", "local_value"].includes(step?.completion.type ?? "") && !presentation.automatic),
             screenConsent: siteScreenConsent(conversation.screenAccess, conversation.guidanceRevokedAt),
             highlight: !pending && status === "guiding" && page?.active.liveEnabled && next.target ? taskHighlight(runtime, task, page, next.target) : undefined,
             screen: page?.active.liveEnabled ? { page: page.route, revision: page.revision } : undefined };
@@ -502,14 +512,16 @@ export function registerGeoAgentRoutes(
             const step = plan.steps[task.step];
             if (task.status === "guiding" && step) {
               const current = await taskInstruction(tx, runtime, task, page, conversation.screenAccess);
-              if (step.completion.type === "route" && input.event === "arrive" && page?.id === task.expectedPage &&
+              if (step.completion.type === "review_arrival" && input.event === "arrive" && page?.id === step.completion.destination &&
+                page.revision === step.completion.destinationRevision && hasScreenAccess(conversation.screenAccess, page) && !operation) task.step++;
+              else if (step.completion.type === "route" && input.event === "arrive" && page?.id === task.expectedPage &&
                 (!operation || operationCurrent && operation.action === "navigate" && hasScreenAccess(conversation.screenAccess, page))) task.step++;
               else if (current.valid && page && step.completion.type === "local_value" && input.event === "operation_result" &&
                 operationCurrent && operation!.page === page.id && operation!.pageRevision === page.revision &&
                 (operation!.action === "type" || operation!.action === "select") && hasScreenAccess(conversation.screenAccess, page) &&
                 input.outcome === "verified") task.step++;
               else if (current.valid && (step.completion.type === "manual" || step.completion.type === "local_value" && !step.confirmValue && !operation) && input.event === "continue") task.step++;
-              else if (current.valid && page && ["visible", "selected", "expanded", "observe", "reviewed_value"].includes(step.completion.type) && input.event === "observe" &&
+              else if (current.valid && page && ["visible", "selected", "expanded", "observe", "reviewed_value", "visitor_value"].includes(step.completion.type) && input.event === "observe" &&
                 input.actionId === taskHighlight(runtime, task, page, step.control).actionId && hasScreenAccess(conversation.screenAccess, page)) {
                 const expectedValue = await reviewedGuideValue(tx, runtime, task, page);
                 observed = await consumeScreen(tx, conversation, input.screen, page, input.requestId, Date.now(), task.request ?? task.goal, expectedValue);
@@ -534,7 +546,7 @@ export function registerGeoAgentRoutes(
                   }
                 }
                 if (observed && (step.completion.type === "observe" ||
-                  step.completion.type === "reviewed_value" && !!expectedValue && observed.elements.some(item => item.id === step.control && item.valueMatched === true) ||
+                  (step.completion.type === "reviewed_value" || step.completion.type === "visitor_value") && !!expectedValue && observed.elements.some(item => item.id === step.control && item.valueMatched === true) ||
                   step.completion.type === "visible" && observed.elements.some(item => item.id === (step.completion as { target: string }).target && item.enabled !== false) ||
                   step.completion.type === "selected" && observed.elements.some(item => item.id === step.control && item.selected === true) ||
                   step.completion.type === "expanded" && observed.elements.some(item => item.id === step.control && item.expanded === true))) task.step++;
@@ -552,6 +564,23 @@ export function registerGeoAgentRoutes(
             reason = "Geo could not verify the interaction. Take control to inspect the result.";
           }
           if (task.status !== "completed" && task.status !== "paused") {
+            // An unregistered outgoing link may lead to an approved page, but that
+            // arrival is not evidence that the original objective was achieved.
+            // For a final unresolved link offer explicit human review rather than
+            // routing the visitor back to the old page or claiming completion.
+            if (input.event === "arrive" && page && plan.kind === "workflow" && plan.partial && !plan.execution &&
+              task.step === plan.steps.length - 1 && plan.steps[task.step]?.completion.type === "observe" &&
+              plan.steps[task.step].page !== page.id && hasScreenAccess(conversation.screenAccess, page)) {
+              const pending = plan.steps[task.step];
+              const catalog = await taskPages(tx, runtime, page.route, [pending.page]);
+              const source = catalog.find(item => item.id === pending.page && item.revision === pending.revision);
+              if (source?.definition.elements.some(control => control.id === pending.control && control.role === "link" && !control.destination)) {
+                plan.partial = false;
+                plan.review = { page: page.id, revision: page.revision,
+                  instruction: `Review this page for your original request: ${task.goal}. Confirm only if the goal is satisfied; otherwise cancel.` };
+                task.step = plan.steps.length;
+              }
+            }
             let next = await taskInstruction(tx, runtime, task, page, observed ? (await loadConversation(tx, runtime, conversationId!)).screenAccess : conversation.screenAccess);
             if (routeStart && !next.valid) throw new GeoError(409, "task_route_changed");
             if (!stale && !next.valid && page && plan.kind === "route") {
@@ -568,7 +597,9 @@ export function registerGeoAgentRoutes(
               const pending = plan.steps[task.step];
               const graph = pending && buildNavigationGraph(await taskPages(tx, runtime, page.route));
               const detour = graph && shortestPaths(graph, page.id).get(pending.page);
-              if (detour?.length && detour.at(-1)?.to.revision === pending.revision && plan.steps.length + detour.length <= 10) {
+              const visited = new Set(plan.steps.slice(0, task.step).map(step => step.page));
+              if (pending?.completion.type !== "observe" && pending?.completion.type !== "review_arrival" && detour?.length &&
+                !detour.some(edge => visited.has(edge.to.id)) && detour.at(-1)?.to.revision === pending.revision && plan.steps.length + detour.length <= 10) {
                 const inserted = detour.map(edge => ({ page: edge.from.id, revision: edge.from.revision,
                   control: edge.control.id, instruction: `Select “${edge.control.label}” to open ${edge.to.name}.`,
                   completion: { type: "route" as const, destination: edge.to.id } }));
@@ -623,6 +654,20 @@ export function registerGeoAgentRoutes(
                 } else reason = pending ? "Geo is checking the next step." : attempts >= 3 || plan.steps.length >= 10
                   ? "Geo reached the bounded workflow planning limit." : "Screen access or approved interface knowledge is unavailable.";
                 if (!claim && !needsObservation) instruction = reason ?? "No verified next step is available.";
+              } else if (plan.kind === "workflow" && plan.review) {
+                const review = plan.review;
+                if (review.page && (page?.id !== review.page || page.revision !== review.revision) || !hasScreenAccess(conversation.screenAccess, page)) {
+                  task.status = "blocked";
+                  instruction = "The review page could not be verified. Return to the review page.";
+                } else if (task.reviewPending && input.event === "continue") {
+                  delete task.reviewPending;
+                  task.status = "completed";
+                  instruction = "You confirmed the final review.";
+                } else {
+                  task.reviewPending = true;
+                  task.status = "guiding";
+                  instruction = review.instruction;
+                }
               } else {
                 task.status = "completed";
                 instruction = plan.kind === "workflow" ? (plan.steps.at(-1)?.completion.type === "route" ? "You reached the requested page." : "The verified guidance steps have ended.") : "You confirmed the documented steps.";
@@ -646,7 +691,7 @@ export function registerGeoAgentRoutes(
         const presentation = await executionPresentation(tx, runtime, task, page, conversation.screenAccess);
         return { id: task.id, revision: task.revision, status: task.status, instruction, reason, step: task.step + 1, expiresAt: task.expiresAt,
           ...(task.plan.kind === "workflow" && task.plan.execution && { execution: true, ...presentation, ...(task.operation?.state === "unknown" && { uncertain: true }) }),
-          canConfirm: task.plan.kind === "document" && !task.expectedPage ||
+          canConfirm: !!task.reviewPending || task.plan.kind === "document" && !task.expectedPage ||
             task.plan.kind === "workflow" && ["manual", "local_value"].includes(task.plan.steps[task.step]?.completion.type ?? "") && !presentation.automatic && !presentation.clarification,
           ...(needsObservation && { needsObservation: true }), ...(claim && { claim }),
           screenConsent: siteScreenConsent(conversation.screenAccess, conversation.guidanceRevokedAt),
@@ -709,7 +754,7 @@ export function registerGeoAgentRoutes(
         let next: Awaited<ReturnType<typeof taskInstruction>> | undefined;
         if (prior && steps.length && !repeats && prior.steps.length + steps.length <= 10) {
           const candidate: AdaptiveTask = { ...task, plan: { kind: "workflow", steps: [...prior.steps, ...steps],
-            ...(prior.execution && { execution: prior.execution }), partial: planned?.kind === "route" || planned?.kind === "workflow" && planned.partial }, status: "guiding" };
+            ...(prior.execution && { execution: prior.execution }), ...(planned?.kind === "workflow" && planned.review && { review: planned.review }), partial: planned?.kind === "route" || planned?.kind === "workflow" && planned.partial }, status: "guiding" };
           const verified = await taskInstruction(tx, runtime, candidate, page, (await loadConversation(tx, runtime, conversationId!)).screenAccess);
           if (verified.valid && verified.target) {
             task.plan = candidate.plan;
@@ -763,8 +808,8 @@ export function registerGeoAgentRoutes(
             expiresAt = task.expiresAt;
             canFollowClick = !!next.canFollowClick;
             const step = task.plan.kind === "workflow" && task.plan.steps[task.step];
-            observeAfterClick = !!step && ["visible", "selected", "expanded", "observe", "reviewed_value"].includes(step.completion.type);
-            if (step && step.completion.type === "reviewed_value") {
+            observeAfterClick = !!step && ["visible", "selected", "expanded", "observe", "reviewed_value", "visitor_value"].includes(step.completion.type);
+            if (step && (step.completion.type === "reviewed_value" || step.completion.type === "visitor_value")) {
               const expected = await reviewedGuideValue(tx, runtime, task, page);
               const control = page.active.elements.find(element => element.id === expected?.id);
               if (expected && control) {

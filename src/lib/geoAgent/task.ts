@@ -7,8 +7,8 @@ import { clipEvidence } from "./evidence.js";
 
 type LinkStep = { page: string; revision: string; control: string; destination: string };
 export type WorkflowStep = { page: string; revision: string; control: string; instruction: string; confirmValue?: true; knowledge?: string; pendingReveal?: { label: string; role: string; action: number; completion: "selected" | "manual" | "observe" }; temporary?: Pick<import("../interfaceKnowledge/contracts.js").InterfaceElement, "label" | "role" | "container" | "selectors">;
-  completion: { type: "manual" | "observe" | "selected" | "expanded" | "local_value" } | { type: "reviewed_value"; skill: import("../skills/execution.js").ExecutionSkill } | { type: "visible"; target: string } | { type: "route"; destination: string } };
-export type TaskPlan = { kind: "workflow"; steps: WorkflowStep[]; execution?: import("../skills/execution.js").ExecutionSkill; partial?: boolean; location?: boolean } | { kind: "route"; destination: string; steps: LinkStep[] } | { kind: "document"; chunk: string };
+  completion: { type: "manual" | "observe" | "selected" | "expanded" | "local_value" } | { type: "visitor_value"; skill: import("../skills/execution.js").ExecutionSkill; value: string } | { type: "review_arrival"; destination: string; destinationRevision: string } | { type: "reviewed_value"; skill: import("../skills/execution.js").ExecutionSkill } | { type: "visible"; target: string } | { type: "route"; destination: string } };
+export type TaskPlan = { kind: "workflow"; steps: WorkflowStep[]; execution?: import("../skills/execution.js").ExecutionSkill; partial?: boolean; location?: boolean; review?: { page?: string; revision?: string; instruction: string } } | { kind: "route"; destination: string; steps: LinkStep[] } | { kind: "document"; chunk: string };
 export type AdaptiveTask = {
   schemaVersion: 1;
   id: string;
@@ -20,11 +20,17 @@ export type AdaptiveTask = {
   status: "ready" | "guiding" | "paused" | "blocked" | "completed" | "cancelled";
   expiresAt: number;
   expectedPage?: string;
+  reviewPending?: true;
   executionConsent?: string;
   operation?: { id: string; step: number; revision: number; page: string; pageRevision: string; target: string;
     action: "click" | "type" | "select" | "navigate"; consent: string; expiresAt: number; state: "claimed" | "unknown" };
   extension?: { attempts: number; pending?: string; until?: number };
 };
+export function explicitNumericValue(question: string, value: string) {
+  if (!/^\d{1,12}(?:\.\d{1,4})?$/.test(value)) return false;
+  return (question.match(/\d+(?:,\d{3})*(?:\.\d+)?/g) ?? []).some(candidate => candidate.replace(/,/g, "") === value);
+}
+
 export const taskOffer = z.object({
   type: z.literal("start_task"), actionId: z.uuid(), label: z.enum(["Guide me through this", "Allow Geo to act"]), expiresAt: z.number().int().positive(),
 }).strict();

@@ -26,7 +26,11 @@ export function rankSkills(query: string, candidates: RankedSkill[]) {
     const profile = terms([candidate.metadata.description, ...candidate.metadata.keywords, ...candidate.metadata.intentExamples].join(" "));
     const lexical = search.reduce((score, word) => score + (title.includes(word) ? 3 : profile.includes(word) ? 1
       : title.some(term => sameWithTypo(word, term)) ? 1 : profile.some(term => sameWithTypo(word, term)) ? 0.25 : 0), 0);
-    return { ...candidate, score: lexical + Math.max(0, candidate.similarity ?? 0) };
+    const workflow = candidate.workflow;
+    const objective = workflow ? terms(`${workflow.instructions} ${workflow.expectedOutcome}`) : [];
+    const values = workflow?.scope.flatMap(rule => rule.allowedValues).flatMap(terms) ?? [];
+    const relevance = search.reduce((score, word) => score + (objective.includes(word) ? 0.4 : 0) + (values.includes(word) ? 0.6 : 0), 0);
+    return { ...candidate, score: lexical + relevance + Math.max(0, candidate.similarity ?? 0) };
   }).filter(skill => !search.length || skill.score > 0)
     .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
 }

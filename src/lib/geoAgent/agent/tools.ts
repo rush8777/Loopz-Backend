@@ -1,3 +1,4 @@
+import { explicitNumericValue } from "../task.js";
 import { currentExecutionSkill, operationFor } from "../../skills/execution.js";
 import { groundedFor, objectiveKey, verifiedReveal } from "../../interfaceKnowledge/trusted.js";
 import { z } from "zod";
@@ -280,20 +281,20 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
           if (item.operation === "type") return `enter “${item.approvedValue}” in “${item.label}”`;
           return `click “${item.label}”`;
         }).join(", ")}. These approved steps require screen access and separate execution consent.` : undefined;
-        const rule = skill.workflow.mode === "execute" && skill.workflow.scope.length === 1 ? skill.workflow.scope[0] : undefined;
-        const target = rule && rule.operation === "navigate" && page?.route === rule.page
-          ? page.definition.elements.find(element => element.id === rule.targetId && element.destination) : undefined;
-        // A single approved navigation operation has an unambiguous ordering.
-        // The model still decides whether the visitor wants this Skill executed.
-        const preplanned = target && page && operationFor(skill.workflow, page, target)?.operation === "navigate" && await execute({ id: "skill-navigation", name: "plan_workflow",
-          arguments: { skill: ref, steps: [{ element: elements.add(pageRef(page) + "/" + target.id, { page, element: target }) }] } }, false);
+        // A bounded reviewed scope can supply a candidate in administrator-listed order.
+        // The existing planner rejects incompatible routes/revisions; the model must
+        // independently choose whether that candidate matches the visitor objective.
+        const preplanned = workflow.mode === "execute" && reviewedInteractions.length === workflow.scope.length &&
+          reviewedInteractions.length > 0 && reviewedInteractions.length <= 6 && reviewedInteractions[0].page === page?.route &&
+          await execute({ id: "skill-navigation", name: "plan_workflow", arguments: { skill: ref,
+            steps: reviewedInteractions.map(item => ({ element: item.element })) } }, false);
         return { ref, name, description: excerpt(description, 145), guideAvailable: false, score: skill.score,
           workflow: { ...workflowPlanningContext(skill.workflow), mode: skill.workflow.mode },
           ...(reviewedInteractions.length && { reviewedInteractions }),
           ...(preplanned && "verifiedPlan" in preplanned && typeof preplanned.verifiedPlan === "string" && { verifiedPlan: preplanned.verifiedPlan }),
           evidence: evidence.add(ref, { text: `${name}. ${description}${executionFact ? ` ${executionFact}` : ""}`,
             ...(executionFact && { renderedFact: executionFact }), current: executionFact ? async () => await current() && !!await currentExecutionSkill(db, scope, config.skillIds, { id: skill.id, revision: skill.versionId }) : current }),
-          ...(executionFact && { capabilityFact: executionFact }) };
+          ...(executionFact && { capabilityFact: true }) };
       }
       const proof = evidence.add(ref, { text: `${name}. ${description}`, current: async () => !!await resolveGuide(skill) });
       actionEvidence.set(proof, { type: "start_guide", target: ref });
@@ -343,9 +344,9 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
         nextOffset: input.offset + input.limit < links.length ? input.offset + input.limit : null };
     });
 
-  register("plan_navigation", "Find a verified route. Use destination for a page objective or element for an approved off-page control. An element plan includes the control after arrival. Pass verifiedPlan directly to start_task.",
-    z.object({ destination: ref.optional(), element: ref.optional() }).strict(), "interface", "read", async input => {
-      if (!!input.destination === !!input.element) return errors("invalid_arguments");
+  register("plan_navigation", "Find a verified route to a page or off-page control. Set review:true for a page where the visitor must review information; arrival alone does not complete review. Pass verifiedPlan directly to start_task.",
+    z.object({ destination: ref.optional(), element: ref.optional(), review: z.boolean().optional() }).strict(), "interface", "read", async input => {
+      if (!!input.destination === !!input.element || input.review && input.element) return errors("invalid_arguments");
       const target = input.element ? elements.get(input.element)?.page : pages.get(input.destination!);
       const navigation = await graph();
       if (!target || !page || !navigation?.pages.some(item => currentPage(item))) return errors("route_unavailable");
@@ -366,7 +367,11 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
       const reference = routes.add(input.destination!, planned);
       const instructions = steps.map(({ from, to, control }) => `From ${from.name}, select “${control.label}” to open ${to.name}.`);
       const proof = evidence.add(reference, { text: instructions.join(" ") });
-      const verifiedPlan = access.canStart ? plans.add(reference, { task: graphPlan(planned), evidence: proof,
+      const task = input.review ? { kind: "workflow" as const, steps: steps.map(({ from, to, control }, index) => ({
+        page: from.id, revision: from.revision, control: control.id, instruction: instructions[index],
+        completion: { type: "route" as const, destination: to.id },
+      })), review: { page: target.id, revision: target.revision, instruction: "Review the information on this page for your requested objective, then confirm that you have finished." } } : graphPlan(planned);
+      const verifiedPlan = access.canStart ? plans.add(reference, { task, evidence: proof,
         instruction: instructions[0], navigation: planned }) : undefined;
       if (verifiedPlan) actionEvidence.set(proof, { type: "start_task", target: verifiedPlan });
       return { reachable: true, ref: reference, verifiedPlan, destination: pageData(target), evidence: proof,
@@ -401,8 +406,8 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
       return { ref: reference, evidence: plan.evidence, instruction: plan.instruction };
     });
 
-  register("plan_workflow", "Build a bounded workflow from approved control references in order. For a temporary control supply its exact knowledgeEvidence reference as knowledge. Set reveal to a verified dependent control (next step or final completion evidence) named in the approved description or parent relationship. For a specific option or tab, selected:true verifies selection. Use an Execute Skill reference as skill only when the visitor asks Geo to act and the workflow matches. Set expanded:true for a verified expandable control. For an Execute input step, set confirmValue:true if it is unclear whether the visitor wants the Skill’s approved fixed value or to supply their own manually. Partial final Guide steps without a known transition request a fresh observation.",
-    z.object({ steps: z.array(z.object({ element: ref, knowledge: ref.optional(), reveal: ref.optional(), selected: z.boolean().optional(), expanded: z.boolean().optional(), confirmValue: z.boolean().optional(), valueSkill: ref.optional() }).strict()).min(1).max(6), partial: z.boolean().optional(), skill: ref.optional() }).strict(),
+  register("plan_workflow", "Build a bounded workflow from approved control references in order. For a temporary control supply its exact knowledgeEvidence reference as knowledge. Set reveal to a verified dependent control (next step or final completion evidence) named in the approved description or parent relationship. For a specific option or tab, selected:true verifies selection. Use an Execute Skill reference as skill only when the visitor asks Geo to act and the workflow matches. Set expanded:true for a verified expandable control. For an Execute input step, set confirmValue:true if it is unclear whether the visitor wants the Skill’s approved fixed value or to supply their own manually. For a terminal read-only review use reviewPage (approved page ref) with the last navigation link, even if its destination is not registered; only visitor-controlled arrival can confirm that page. For Guide-only numeric inputs use visitorValue with the exact visitor-supplied number and valueSkill for its approved input control. Never use visitorValue for Execute. Partial steps request fresh observation.",
+    z.object({ steps: z.array(z.object({ element: ref, knowledge: ref.optional(), reveal: ref.optional(), selected: z.boolean().optional(), expanded: z.boolean().optional(), confirmValue: z.boolean().optional(), valueSkill: ref.optional(), visitorValue: z.string().max(20).optional() }).strict()).min(1).max(6), partial: z.boolean().optional(), skill: ref.optional(), reviewPage: ref.optional() }).strict(),
     "interface", "prepare", async input => {
       if (!access.canStart || !page) return errors("workflow_unavailable");
       const selected = input.steps.map(step => elements.get(step.element));
@@ -412,6 +417,8 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
         (skill?.workflow?.mode === "execute" ? { id: skill.id, revision: skill.versionId } : undefined);
       const workflow = execution && await currentExecutionSkill(db, scope, config.skillIds, execution);
       if (input.skill && (!workflow || options.continuation)) return errors("execution_unavailable");
+      const reviewPage = input.reviewPage && pages.get(input.reviewPage);
+      if (input.reviewPage && (!reviewPage || execution || !reviewPage.definition.liveEnabled || input.partial)) return errors("invalid_review_page");
       const navigation = selected.some(target => target?.element.destination) ? await graph() : undefined;
       const steps: WorkflowStep[] = [];
       for (let i = 0; i < selected.length; i++) {
@@ -437,11 +444,17 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
         const valueWorkflow = valueReference && await currentExecutionSkill(db, scope, config.skillIds, valueReference);
         const valueRule = valueWorkflow && !temporary && operationFor(valueWorkflow, target.page, target.element);
         if (input.steps[i].valueSkill && (!valueReference || !valueRule || !["type", "select"].includes(valueRule.operation) || valueRule.allowedValues.length !== 1 || execution)) return errors("unverified_transition");
+        const visitorValue = input.steps[i].visitorValue;
+        if (visitorValue !== undefined && (!valueReference || !valueRule || valueRule.operation !== "type" || execution || temporary ||
+          !explicitNumericValue(options.question, visitorValue))) return errors("unverified_visitor_value");
         let completion: WorkflowStep["completion"] = { type: "manual" };
         if (target.element.destination) {
-          if (!destination || next && next.page.id !== destination.id) return errors("unverified_transition");
+          if (!destination || next && next.page.id !== destination.id || !next && reviewPage && destination.id !== reviewPage.id) return errors("unverified_transition");
           completion = { type: "route", destination: destination.id };
-        } else if (next && next.page.id !== target.page.id) return errors("unverified_transition");
+        } else if (!next && reviewPage && target.element.role === "link" && target.page.id !== reviewPage.id) {
+          completion = { type: "review_arrival", destination: reviewPage.id, destinationRevision: reviewPage.revision };
+        } else if (!next && reviewPage && target.page.id !== reviewPage.id) return errors("invalid_review_page");
+        else if (next && next.page.id !== target.page.id) return errors("unverified_transition");
         else if (reveal) {
           const dependent = elements.get(reveal);
           if (input.steps[i].selected || !dependent || next && dependent !== next || dependent.page.id !== target.page.id ||
@@ -452,6 +465,8 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
             return errors("unverified_transition");
           }
           completion = { type: "visible", target: dependent.element.id };
+        } else if (visitorValue !== undefined && valueReference) {
+          completion = { type: "visitor_value", skill: valueReference, value: visitorValue };
         } else if (valueReference && valueRule) {
           completion = { type: "reviewed_value", skill: valueReference };
         } else if (input.steps[i].selected) {
@@ -465,12 +480,19 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
           completion = { type: "observe" };
         }
         steps.push({ page: target.page.id, revision: target.page.revision, control: target.element.id,
-          instruction: completion.type === "reviewed_value" && valueRule ? `${valueRule.operation === "select" ? "Select" : "Enter"} “${valueRule.allowedValues[0]}” in “${target.element.label}”.` : `Use “${target.element.label}” on ${target.page.name}.`, completion,
+          instruction: completion.type === "visitor_value" ? `Enter ${completion.value} in ${target.element.label}.` : completion.type === "reviewed_value" && valueRule ? `${valueRule.operation === "select" ? "Select" : "Enter"} “${valueRule.allowedValues[0]}” in “${target.element.label}”.` : `Use “${target.element.label}” on ${target.page.name}.`, completion,
           ...(completion.type === "local_value" && input.steps[i].confirmValue && { confirmValue: true }), ...(knowledge && { knowledge: knowledge.chunk, temporary: { label: target.element.label, role: target.element.role, container: target.element.container, selectors: target.element.selectors } }) });
       }
+      const navigationPages = steps.filter(step => step.completion.type === "route").map(step => step.page);
+      if (new Set(navigationPages).size !== navigationPages.length) return errors("repeated_route");
+      const review = reviewPage ? { page: reviewPage.id, revision: reviewPage.revision,
+        instruction: "Review the information on this page for your requested objective, then confirm that you have finished." } :
+        workflow && !input.partial && steps.length > 1 && workflow.handoffConditions.length && steps.some(step => step.completion.type === "local_value")
+          ? { page: steps.at(-1)!.page, revision: steps.at(-1)!.revision,
+            instruction: `The approved steps are verified. Please review the outcome: ${workflow.expectedOutcome} Confirm only if it matches.` } : undefined;
       const key = JSON.stringify(input);
       const proof = evidence.add(key, { text: steps.map(step => step.instruction).join(" ") });
-      const reference = plans.add(key, { task: { kind: "workflow", steps, ...(execution && { execution }), ...(input.partial && { partial: true }) }, evidence: proof, instruction: steps[0].instruction });
+      const reference = plans.add(key, { task: { kind: "workflow", steps, ...(execution && { execution }), ...(review && { review }), ...(input.partial && { partial: true }) }, evidence: proof, instruction: steps[0].instruction });
       actionEvidence.set(proof, { type: "start_task", target: reference });
       return { verifiedPlan: reference, evidence: proof, instructions: steps.map(step => step.instruction) };
     });
@@ -598,11 +620,11 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
     const semantic = candidates.some(({ element }) => strongInterfaceMatch(terms, element)) ? undefined
       : await searchSemantics(options.question, candidates.filter(({ element }) => !page.discoveredIds?.has(element.id)), signal);
     candidates.sort((a, b) => (b.lexical + (semantic?.get(b.element) ?? 0) + Number(!!page.grounding?.[b.element.id]) * 3) - (a.lexical + (semantic?.get(a.element) ?? 0) + Number(!!page.grounding?.[a.element.id]) * 3));
-    const selected = candidates.slice(0, 8);
+    const selected = candidates.slice(0, 6);
     const navigation = selected.some(({ element, lexical }) => element.destination && lexical > 0) ? await graph() : undefined;
     const live = await liveAllowed();
     const controls = selected.map(({ element }) => controlData({ page, element }, navigation, live, true));
-    while (Buffer.byteLength(JSON.stringify(controls)) > 2_800) controls.pop();
+    while (Buffer.byteLength(JSON.stringify(controls)) > 2_200) controls.pop();
     const heading = page.definition.elements.filter(item => item.readable && item.role === "heading")
       .sort((a, b) => elementRank(terms, b) - elementRank(terms, a)).slice(0, 4).map(item => item.label);
     const description = excerpt(page.definition.description, 240);

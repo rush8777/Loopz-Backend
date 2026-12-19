@@ -131,7 +131,7 @@ export async function answerFromKnowledge(options: AgentOptions) {
       screen: { available: options.screen?.available ?? false, consent: options.screen?.consent ?? false },
       guidance: options.productContext ? { active: true, step: options.productContext.step, total: options.productContext.total }
         : { active: !!access.hasActiveGuidance },
-      history: options.history.slice(-3).map(({ question, message, clarification }) => ({ question: question.slice(0, 350), message: message.slice(0, 320), ...(clarification && { clarification }) })),
+      history: (options.continuation ? [] : options.history.slice(-2)).map(({ question, message, clarification }) => ({ question: question.slice(0, 350), message: message.slice(0, 320), ...(clarification && { clarification }) })),
       pendingClarification: options.history.at(-1)?.clarification || undefined,
       question: options.question,
       continuation: options.continuation,
@@ -171,7 +171,8 @@ export async function answerFromKnowledge(options: AgentOptions) {
       const turn = await withinSignal(provider.agentTurn({
         system: correction ? systemPrompt + "\n\nThe previous final decision failed validation. " + correction +
           " Return a corrected final JSON object using only the references already provided." : systemPrompt,
-        messages: recovery ? [{ role: "user", text: JSON.stringify(recovery) }] : messages, tools: recovery ? [] : tools.definitions, finalOnly,
+        messages: recovery ? [{ role: "user", text: JSON.stringify(recovery) }] : messages,
+        tools: recovery || finalOnly ? [] : round === 0 ? tools.definitions.filter(tool => ["search_knowledge", "search_skills", "search_interface", "plan_navigation", "create_guidance_plan", "get_page_content", "get_task_progress", "get_guide_details"].includes(tool.name)) : tools.definitions, finalOnly,
         maxOutputTokens: env.GEO_AGENT_OUTPUT_TOKENS, signal: turnSignal,
       }), turnSignal);
       localTrace?.record("model_turn", { round, finalOnly, contextBytes, corrected: !!correction,
@@ -190,7 +191,28 @@ export async function answerFromKnowledge(options: AgentOptions) {
       }
       if (!turn.calls.length) {
         let parseError: string | undefined;
-        const checked = await withinSignal(validateResponse(turn.text, tools.evidence, work, error => { parseError = error; }), work);
+        let finalText = turn.text;
+        // The model can propose a workflow directly in its final decision. The
+        // existing planner still validates every reference, transition and permission.
+        // Only the verified plan ref reaches the regular response validator.
+        let inline: { kind?: unknown; action?: { type?: unknown; workflow?: unknown; target?: unknown } } | undefined;
+        try { inline = JSON.parse(turn.text.replace(/^\s*```(?:json)?\s*\n|\n\s*```\s*$/g, "")); } catch { /* Normal validation reports malformed JSON. */ }
+        if (inline && (inline.kind === "guide" || inline.kind === "execute") && inline.action?.type === "start_task" && inline.action.workflow !== undefined) {
+          const action = inline.action;
+          if (action.target !== undefined || Object.keys(action).some(key => key !== "type" && key !== "workflow") || toolCalls >= env.GEO_AGENT_TOOL_CALLS) {
+            parseError = "Invalid inline workflow proposal.";
+          } else {
+            toolCalls++;
+            const call = { id: "inline-workflow-" + round, name: "plan_workflow", arguments: action.workflow };
+            const planned = await withinSignal(tools.execute(call), work);
+            retrievedResults.push({ call, result: planned });
+            if ("verifiedPlan" in planned && typeof planned.verifiedPlan === "string") {
+              inline.action = { type: "start_task", target: planned.verifiedPlan };
+              finalText = JSON.stringify(inline);
+            } else parseError = `Workflow proposal rejected: ${typeof planned.error === "string" ? planned.error : "invalid_plan"}.`;
+          }
+        }
+        const checked = parseError ? undefined : await withinSignal(validateResponse(finalText, tools.evidence, work, error => { parseError = error; }), work);
         const validation = checked && await withinSignal(
           validateDecision(checked, tools, access, !!options.screen?.available, work), work);
         localTrace?.record("decision_validation", { decision: checked?.decision.kind,
