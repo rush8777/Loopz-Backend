@@ -54,14 +54,6 @@ it("retrieves and grounds distinct descriptions across eight controls without re
     const draft = { ...page, draft: { ...page.draft, elements: targets } };
     const generate = vi.fn(async (input: AiGenerateInput) => {
       const payload = JSON.parse(input.prompt);
-      if (payload.purpose === "interface_description_verification") {
-        const verdicts = payload.proposals.map((row: { control: number; evidence: number; description: string }) => {
-          const evidence = payload.evidence.find((proof: { n: number }) => proof.n === row.evidence);
-          const fixture = fixtures[row.control - 1];
-          return { control: row.control, evidence: row.evidence, accepted: evidence?.text === fixture.doc && row.description === fixture.description };
-        });
-        return { text: JSON.stringify({ verdicts }), provider: "mock" as const, model: "scanner-test", usage: { promptTokens: 500, completionTokens: 100, totalTokens: 600 } };
-      }
       expect(input.prompt).not.toContain("data-testid");
       const suggestions = payload.controls.flatMap((control: { n: number }) => {
         const fixture = fixtures[control.n - 1];
@@ -81,7 +73,7 @@ it("retrieves and grounds distinct descriptions across eight controls without re
       modelCalls: generate.mock.calls.length, embeddingCalls: embed.mock.calls.length, tokens: usage, elapsedMs: Math.round(performance.now() - start) }) + "\n");
     expect(result.suggestions.map(item => item.description)).toEqual(fixtures.map(item => item.description));
     expect(result.uncertain).toEqual([]);
-    expect(generate.mock.calls.length).toBeLessThanOrEqual(2);
+    expect(generate).toHaveBeenCalledTimes(1);
     expect(embed.mock.calls.length).toBeLessThanOrEqual(5);
     const firstPrompt = JSON.parse(generate.mock.calls[0][0].prompt);
     expect(firstPrompt.evidence.some((e: { semantic?: { names: string[] } }) => e.semantic?.names.includes("Export report"))).toBe(true);
@@ -89,20 +81,15 @@ it("retrieves and grounds distinct descriptions across eight controls without re
     const consequential = (await ctx.db.select().from(knowledgeChunks)).flatMap(row => row.actionSemantics?.actions ?? []).find(action => action.risk === "consequential");
     expect(consequential && safeOrdinaryAction(consequential)).toBe(false);
 
-    // Same source references cannot license invented behavior. The verifier fails closed.
-    generate.mockImplementation(async input => {
-      const payload = JSON.parse(input.prompt);
-      if (payload.purpose === "interface_description_verification") return {
-        text: JSON.stringify({ verdicts: payload.proposals.map((row: { control: number; evidence: number }) => ({ control: row.control, evidence: row.evidence, accepted: false })) }),
-        provider: "mock", model: "scanner-test", usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 },
-      };
-      const proof = payload.evidence.find((e: { text: string }) => e.text === fixtures[0].doc);
-      return { text: JSON.stringify({ suggestions: [{ control: 1, evidence: proof.n, description: "Deletes all customer records.", goals: [] }] }),
-        provider: "mock", model: "scanner-test", usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 } };
-    });
+    // A malformed/foreign evidence reference cannot become a citation; there is
+    // still a neutral observed description for the control.
+    generate.mockImplementation(async () => ({
+      text: JSON.stringify({ suggestions: [{ control: 1, evidence: 999, description: "Deletes all customer records.", goals: [] }] }),
+      provider: "mock", model: "scanner-test", usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 },
+    }));
     const unsafe = await enrichInterfaceDescriptions(ctx.db, provider, embedder, draft, [targets[0]], AbortSignal.timeout(16_000), () => {});
-    expect(unsafe.suggestions).toEqual([]);
-    expect(unsafe.diagnostics).toEqual([{ id: targets[0].id, reason: "grounding_rejected" }]);
+    expect(unsafe.suggestions[0]).toMatchObject({ id: targets[0].id, description: expect.stringContaining("Export report"), semantic: { evidence: { kind: "observed", id: targets[0].id } } });
+    expect(unsafe.uncertain).toEqual([]);
     // Contradictory indexed source metadata must block a positive assertion.
     const conflictQuote = "Report downloads are not available.";
     const conflict = await ctx.app.inject({ method: "POST", url: base + "/sources", headers, payload: {
@@ -123,31 +110,41 @@ it("retrieves and grounds distinct descriptions across eight controls without re
         provider: "mock", model: "scanner-test", usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 } };
     });
     const contradictory = await enrichInterfaceDescriptions(ctx.db, provider, embedder, draft, [targets[0]], AbortSignal.timeout(16_000), () => {});
-    expect(contradictory.suggestions).toEqual([]);
-    expect(contradictory.diagnostics[0].reason).toBe("conflicting_evidence");
+    expect(contradictory.suggestions[0]).toMatchObject({ semantic: { evidence: { kind: "observed" } } });
+    expect(contradictory.uncertain).toEqual([]);
     await ctx.db.update(knowledgeSources).set({ enabled: false }).where(eq(knowledgeSources.id, conflictId));
     // Revocation during generation invalidates the retrieved source before a suggestion is returned.
     generate.mockImplementation(async input => {
       const payload = JSON.parse(input.prompt);
-      if (payload.purpose === "interface_description_verification") {
-        await ctx.db.update(knowledgeSources).set({ enabled: false }).where(eq(knowledgeSources.siteId, site.id));
-        return { text: JSON.stringify({ verdicts: payload.proposals.map((row: { control: number; evidence: number }) => ({ control: row.control, evidence: row.evidence, accepted: true })) }),
-          provider: "mock", model: "scanner-test", usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 } };
-      }
+      await ctx.db.update(knowledgeSources).set({ enabled: false }).where(eq(knowledgeSources.siteId, site.id));
       const proof = payload.evidence.find((e: { text: string }) => e.text === fixtures[0].doc);
       return { text: JSON.stringify({ suggestions: [{ control: 1, evidence: proof.n, description: fixtures[0].description, goals: [] }] }),
         provider: "mock", model: "scanner-test", usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 } };
     });
     const revoked = await enrichInterfaceDescriptions(ctx.db, provider, embedder, draft, [targets[0]], AbortSignal.timeout(16_000), () => {});
-    expect(revoked.suggestions).toEqual([]);
-    expect(revoked.diagnostics[0].reason).toBe("grounding_rejected");
+    expect(revoked.suggestions[0]).toMatchObject({ semantic: { evidence: { kind: "observed" } } });
+    expect(revoked.uncertain).toEqual([]);
     const queued = await ctx.app.inject({ method: "POST", url: base + "/sources", headers, payload: {
       type: "manual", visibility: "public", name: "Pending docs", config: { title: "Reports", content: fixtures[0].doc },
     } });
     expect(queued.statusCode).toBe(201);
     generate.mockClear();
-    const notIndexed = await enrichInterfaceDescriptions(ctx.db, provider, null, draft, [targets[0]], AbortSignal.timeout(16_000), () => {});
-    expect(notIndexed.diagnostics).toEqual([{ id: targets[0].id, reason: "knowledge_not_indexed" }]);
-    expect(generate).not.toHaveBeenCalled();
+    generate.mockImplementation(async input => {
+      const payload = JSON.parse(input.prompt);
+      expect(payload.evidence).toEqual([]);
+      return { text: JSON.stringify({ suggestions: [{ control: 1, description: "Downloads the report.", goals: ["Download report"] }] }),
+        provider: "mock", model: "scanner-test", usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 } };
+    });
+    const notIndexed = await enrichInterfaceDescriptions(ctx.db, provider, null, draft, targets.slice(0, 2), AbortSignal.timeout(16_000), () => {});
+    expect(notIndexed.suggestions).toHaveLength(2);
+    expect(notIndexed.suggestions[0]).toMatchObject({ description: "Downloads the report.", semantic: { evidence: { kind: "inferred", id: targets[0].id } } });
+    expect(notIndexed.suggestions[1]).toMatchObject({ description: expect.stringContaining("Add integration"), semantic: { evidence: { kind: "observed", id: targets[1].id } } });
+    expect(notIndexed.uncertain).toEqual([]);
+    expect(generate).toHaveBeenCalledTimes(1);
+    generate.mockRejectedValueOnce(new Error("Provider unavailable"));
+    const unavailable = await enrichInterfaceDescriptions(ctx.db, provider, null, draft, targets, AbortSignal.timeout(16_000), () => {});
+    expect(unavailable.suggestions).toHaveLength(targets.length);
+    expect(unavailable.suggestions.every(item => item.description && item.semantic.evidence.kind === "observed")).toBe(true);
+
   } finally { await ctx.app.close(); ctx.cleanup(); }
 }, 30_000);

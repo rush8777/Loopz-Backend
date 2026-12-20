@@ -63,11 +63,6 @@ const geoProvider: AiProvider = {
       });
       return { text: JSON.stringify({ chunks }), provider: "mock", model: this.model, usage: { promptTokens: 120, completionTokens: 100, totalTokens: 220 } };
     }
-    if (payload.purpose === "interface_description_verification") {
-      return { text: JSON.stringify({ verdicts: payload.proposals.map((row: { control: number; evidence: number }) => ({
-        control: row.control, evidence: row.evidence, accepted: true,
-      })) }), provider: "mock", model: this.model, usage: { promptTokens: 80, completionTokens: 20, totalTokens: 100 } };
-    }
     const { controls, evidence } = JSON.parse(prompt) as {
       controls: { n: number; label: string }[];
       evidence: { n: number; controls: number[]; text: string }[];

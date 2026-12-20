@@ -55,7 +55,7 @@ export const interfaceSemantics = z.object({
   basis: z.string().regex(/^[a-f0-9]{32}$/),
   goals: z.array(approvedText(64)).max(3),
   evidence: z.object({
-    kind: z.enum(["documentation", "interface", "destination", "walkthrough"]),
+    kind: z.enum(["documentation", "interface", "destination", "walkthrough", "inferred", "observed"]),
     id: recordId,
   }).strict(),
 }).strict();
