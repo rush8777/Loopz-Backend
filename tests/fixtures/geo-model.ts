@@ -35,20 +35,25 @@ export const scriptedGeoTurn: NonNullable<AiProvider["agentTurn"]> = async input
   const { question, history, get, guidance, currentPage } = geoTranscript(input);
   const has = (tool: string) => input.tools.some(item => item.name === tool);
   const calls = (name: string, args?: object) => geoTurn([], [geoTool(name, args)]);
-  if (["Run the authorized invoice fixture", "Run and confirm the authorized invoice fixture"].includes(question)) {
+  if (["Run the authorized invoice fixture", "Run and confirm the authorized invoice fixture", "Run and confirm the cross-page authorized invoice fixture"].includes(question)) {
     const plan = get("plan_workflow");
     if (plan?.verifiedPlan) return geoTurn([{ kind: "transition", text: "I can run the approved invoice steps." }], [], interactive("start_task", plan.verifiedPlan));
     if (plan) return geoTurn([limitation("The fixture did not produce a verified plan.")]);
     const workflow = get("search_skills")?.items?.find(item => item.name === "Invoice browser fixture");
-    const handoff = get("search_interface")?.items?.find(item => item.label === "Save invoice");
-    if (!workflow || !handoff) return geoTurn([], [
+    const controls = input.messages.flatMap(message => message.role === "tools" ? message.results : [])
+      .filter(({ call }) => call.name === "search_interface").flatMap(({ result }) => (result as Result).items ?? []);
+    const handoff = controls.find(item => item.label === "Save invoice");
+    const crossPage = question.includes("cross-page");
+    const resultSearch = controls.find(item => item.label === "Result search");
+    if (!workflow || !handoff || crossPage && !resultSearch) return geoTurn([], [
       ...(!workflow ? [geoTool("search_skills", { query: "Invoice browser fixture" })] : []),
       ...(!handoff ? [geoTool("search_interface", { query: "Save invoice", kind: "element" })] : []),
+      ...(crossPage && !resultSearch ? [geoTool("search_interface", { query: "Result search", kind: "element" })] : []),
     ]);
     const control = (name: string) => currentPage?.controls.find(item => item.label === name)?.ref;
     const [filter, status, search, billing] = ["Invoice filter", "Outstanding", "Invoice search", "Billing results"].map(control);
     return filter && status && search && billing ? calls("plan_workflow", { skill: workflow.ref, steps: [
-      { element: filter, reveal: status }, { element: status }, { element: search, ...(question.includes("confirm") && { confirmValue: true }) }, { element: billing }, { element: handoff.ref },
+      { element: filter, reveal: status }, { element: status }, { element: search, ...(question.includes("confirm") && { confirmValue: true }) }, { element: billing }, ...(crossPage && resultSearch ? [{ element: resultSearch.ref }] : []), { element: handoff.ref },
     ] }) : geoTurn([limitation("The fixture does not have the required controls.")]);
   }
 
