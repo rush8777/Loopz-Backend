@@ -210,10 +210,7 @@ describe("approved interface registry", () => {
       expect(await processKnowledgeJob(ctx.db, null, AbortSignal.timeout(4000))).toBe(true);
       ctx.generate.mockImplementation(async ({ prompt }) => {
         const payload = JSON.parse(prompt);
-        if (payload.purpose === "interface_description_verification") return {
-          text: JSON.stringify({ verdicts: payload.proposals.map((row: { control: number; evidence: number }) => ({ control: row.control, evidence: row.evidence, accepted: true })) }),
-          provider: "mock", model: "fixture", usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 },
-        };
+
         const { evidence } = payload;
         const proof = evidence.find((row: { text: string }) => row.text === description);
         return { text: JSON.stringify({ suggestions: [{ control: 1, evidence: proof.n, description, goals: ["Collaborate with teammates"] }] }),
@@ -241,7 +238,7 @@ describe("approved interface registry", () => {
       // The endpoint retains its three requests per minute limit even for invalid requests.
       const enriched = await editor("enrich", batch);
       expect(enriched.statusCode, enriched.body).toBe(200);
-      expect(enriched.json().tokens).toBe(380);
+      expect(enriched.json().tokens).toBe(310);
       const [{ semantic, proof }] = enriched.json().suggestions;
       const change = { id, description, ai: { semantic, proof } };
       const other = await exchange();
@@ -261,6 +258,55 @@ describe("approved interface registry", () => {
       const manual = (await admin("GET", url)).json().page.draft.elements[0];
       expect(manual.semantic).toBeUndefined();
       expect(manual.descriptionEdited).toBe(true);
+    } finally { await ctx.app.close(); ctx.cleanup(); }
+  });
+
+  it("saves inferred and observed descriptions for undocumented scanner controls without approving them", async () => {
+    const ctx = await setup();
+    try {
+      const admin = (method: "GET" | "POST" | "PATCH", url: string, payload?: object) =>
+        ctx.app.inject({ method, url, headers: ctx.headers, payload });
+      const created = await admin("POST", ctx.base, { name: "Prospects", url: origin + "/prospects" });
+      const url = ctx.base + "/" + created.json().page.id;
+      const launch = await admin("POST", url + "/scan");
+      const session = (await ctx.app.inject({ method: "POST", url: "/public/interface-editor/exchange", headers: { origin },
+        payload: { token: new URL(launch.json().launchUrl).searchParams.get("movcues_editor_token") } })).json();
+      const editor = (endpoint: string, payload: object) => ctx.app.inject({ method: "POST", url: "/public/interface-editor/" + endpoint,
+        headers: { origin, authorization: "Bearer " + session.token }, payload });
+      const staged = await editor("draft", { version: 1, elements: [
+        { ...button, label: "Enrich", description: "Button labeled Enrich.", parentLabel: "Prospects", selectors: ['[data-testid="enrich"]'] },
+        { ...button, label: "Options", description: "Button labeled Options.", parentLabel: "Prospects", selectors: ['[data-testid="options"]'] },
+      ] });
+      expect(staged.statusCode, staged.body).toBe(200);
+      const ids = staged.json().matches.map(({ element }: { element: { id: string } }) => element.id);
+      ctx.generate.mockImplementation(async ({ prompt }) => {
+        const batch = JSON.parse(prompt);
+        expect(batch.evidence).toEqual([]);
+        return { text: JSON.stringify({ suggestions: [{ control: 1, description: "Retrieves additional prospect information.", goals: ["Enrich prospects"] }] }),
+          provider: "mock", model: "fixture", usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 } };
+      });
+      const enriched = await editor("enrich", { version: 2, ids });
+      expect(enriched.statusCode, enriched.body).toBe(200);
+      const { suggestions, uncertain } = enriched.json();
+      expect(uncertain).toEqual([]);
+      expect(suggestions).toMatchObject([
+        { id: ids[0], description: "Retrieves additional prospect information.", semantic: { evidence: { kind: "inferred", id: ids[0] } } },
+        { id: ids[1], description: expect.stringContaining("Options"), semantic: { evidence: { kind: "observed", id: ids[1] } } },
+      ]);
+      const changes = suggestions.map(({ id, description, semantic, proof }: any) => ({ id, description, ai: { semantic, proof } }));
+      const forged = { ...changes[0], ai: { ...changes[0].ai, semantic: { ...changes[0].ai.semantic, evidence: { kind: "inferred", id: ids[1] } } } };
+      expect((await editor("descriptions", { version: 2, changes: [forged] })).statusCode).toBe(400);
+      const saved = await editor("descriptions", { version: 2, changes });
+      expect(saved.statusCode, saved.body).toBe(200);
+      expect(saved.json().elements.map((element: { provenance: string }) => element.provenance)).toEqual(["inferred", "observed"]);
+      expect(await currentInterfacePage(ctx.db, ctx.scope, new URL(origin + "/prospects"), false)).toBeNull();
+      const detail = (await admin("GET", url)).json().page;
+      expect(detail.active).toBeNull();
+      expect(detail.draft.elements.every((element: { readable: boolean }) => !element.readable)).toBe(true);
+      expect((await admin("PATCH", url, { version: 3, draft: { ...detail.draft, elements: detail.draft.elements.map((element: object) => ({ ...element, readable: true })) } })).statusCode).toBe(200);
+      expect((await admin("POST", url + "/approve", { version: 4 })).statusCode).toBe(200);
+      const approved = await currentInterfacePage(ctx.db, ctx.scope, new URL(origin + "/prospects"), false);
+      expect(approved?.active.elements.map(element => element.description)).toEqual(suggestions.map((suggestion: { description: string }) => suggestion.description));
     } finally { await ctx.app.close(); ctx.cleanup(); }
   });
 
@@ -299,10 +345,7 @@ describe("approved interface registry", () => {
       const activeBefore = (await request("GET", url)).json().page.active;
       ctx.generate.mockImplementation(async input => {
         const batch = JSON.parse(input.prompt);
-        if (batch.purpose === "interface_description_verification") return {
-          text: JSON.stringify({ verdicts: batch.proposals.map((row: { control: number; evidence: number }) => ({ control: row.control, evidence: row.evidence, accepted: row.control === 1 })) }),
-          provider: "mock", model: "fixture", usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 },
-        };
+
         expect(batch.controls.map((control: { parent: string }) => control.parent)).toEqual(["Workspace members", "Billing"]);
         expect(input.prompt).not.toMatch(/secretly deletes|Private command/);
         const proof = batch.evidence.find((row: { text: string }) => row.text === description);
@@ -318,11 +361,13 @@ describe("approved interface registry", () => {
       expect(response.statusCode, response.body).toBe(200);
       const result = response.json();
       expect(result.suggestions).toEqual([expect.objectContaining({ id: invite.id, description,
-        semantic: expect.objectContaining({ evidence: expect.objectContaining({ kind: "documentation" }) }) })]);
-      expect(result.uncertain).toEqual([unknown.id]);
-      expect(ctx.generate).toHaveBeenCalledTimes(2); // synthesis plus verification of novel goal phrases
+        semantic: expect.objectContaining({ evidence: expect.objectContaining({ kind: "documentation" }) }) }),
+        expect.objectContaining({ id: unknown.id, description: expect.stringContaining("Billing"),
+          semantic: expect.objectContaining({ evidence: { kind: "observed", id: unknown.id } }) })]);
+      expect(result.uncertain).toEqual([]);
+      expect(ctx.generate).toHaveBeenCalledTimes(1); // draft generation; no second verifier
       expect(embedding).toHaveBeenCalledTimes(3); // shared retrieval, uncovered Billing fallback, indexing
-      expect(await ctx.db.select().from(interfaceEmbeddings)).toHaveLength(1);
+      expect(await ctx.db.select().from(interfaceEmbeddings)).toHaveLength(2);
       const unsaved = (await request("GET", url)).json().page;
       expect(unsaved.active).toEqual(activeBefore);
       expect(unsaved.draft.elements[0].description).toBe(invite.description);

@@ -41,7 +41,7 @@ const scannerChange = z.object({
 function scannerDescription(element: InterfaceElement) {
   const { id, label, role, container, selectors, description } = element;
   const semantic = currentSemantics(element);
-  return { id, label, role, container, selectors, description, goals: semantic?.goals,
+  return { id, label, role, container, selectors, description, goals: semantic?.goals, provenance: semantic?.evidence.kind,
     needsDescription: needsDescription(element), manuallyEdited: !!element.descriptionEdited || (!element.semantic && !genericDescription(element)) };
 }
 function scannerProof(sessionHash: string, page: InterfacePage, id: string, description: string, semantic: z.infer<typeof interfaceSemantics>) {
@@ -297,7 +297,7 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
         const prior = byId.get(id);
         if (!prior || changes.has(id)) return reply.code(400).send({ error: "invalid_interface_request" });
         const next = { ...prior, description, semantic: ai?.semantic, descriptionEdited: ai ? undefined : true as const };
-        if (ai && (ai.semantic.evidence.kind === "documentation" && !await currentPublicChunk(db, { orgId: record.page.orgId, siteId: record.page.siteId }, ai.semantic.evidence.id) || !currentSemantics(next) || !timingSafeEqual(Buffer.from(ai.proof, "hex"),
+        if (ai && (["inferred", "observed"].includes(ai.semantic.evidence.kind) && ai.semantic.evidence.id !== id || ai.semantic.evidence.kind === "documentation" && !await currentPublicChunk(db, { orgId: record.page.orgId, siteId: record.page.siteId }, ai.semantic.evidence.id) || !currentSemantics(next) || !timingSafeEqual(Buffer.from(ai.proof, "hex"),
           scannerProof(record.session.tokenHash, record.page, id, description, ai.semantic)))) {
           return reply.code(400).send({ error: "invalid_interface_suggestion" });
         }
