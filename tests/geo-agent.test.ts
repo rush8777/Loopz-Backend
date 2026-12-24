@@ -130,7 +130,7 @@ describe("Geo Agent lifecycle", () => {
   it("lists selected public resources and reads articles without a conversation or model call", async () => {
     const widget = await draft();
     const saved = await configure(widget, definition => {
-      definition.geoAgent.appearance.presentation = "dock";
+      definition.geoAgent.appearance.presentation = "both" as never; // Legacy saved configuration is normalized to dock.
       definition.geoAgent.appearance.dock = { preset: "glass", width: 480, radius: 24, offset: 20, showResources: true };
     });
     expect(saved.statusCode, saved.body).toBe(200);
@@ -146,7 +146,7 @@ describe("Geo Agent lifecycle", () => {
     expect((await ctx.app.inject({ url: widget.route + "/resources/unknown" + query, headers })).statusCode).toBe(404);
     expect((await ctx.app.inject({ url: widget.route + "/resources" + query, headers: { origin } })).statusCode).toBe(401);
     expect(model).not.toHaveBeenCalled();
-    expect((await manifest()).json().geoAgent.configuration.appearance.dock.preset).toBe("glass");
+    expect((await manifest()).json().geoAgent.configuration.appearance).toMatchObject({ presentation: "dock", dock: { preset: "glass" } });
   });
 
   it("retrieves grounded answers and calls the model even when evidence is absent", async () => {
