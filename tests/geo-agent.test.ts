@@ -127,6 +127,28 @@ describe("Geo Agent lifecycle", () => {
     expect((await ctx.app.inject({ url: `${otherSiteExperiences}/${created.id}`, headers: admin })).statusCode).toBe(404);
   });
 
+  it("lists selected public resources and reads articles without a conversation or model call", async () => {
+    const widget = await draft();
+    const saved = await configure(widget, definition => {
+      definition.geoAgent.appearance.presentation = "dock";
+      definition.geoAgent.appearance.dock = { preset: "glass", width: 480, radius: 24, offset: 20, showResources: true };
+    });
+    expect(saved.statusCode, saved.body).toBe(200);
+    expect((await publish(widget)).statusCode).toBe(200);
+    const headers = await visitor(widget.route);
+    const list = await ctx.app.inject({ url: widget.route + "/resources" + query, headers });
+    expect(list.statusCode, list.body).toBe(200);
+    expect(list.json().documents).toEqual([expect.objectContaining({ title: "Creating invoices" })]);
+    const id = list.json().documents[0].id;
+    const detail = await ctx.app.inject({ url: widget.route + "/resources/" + id + query, headers });
+    expect(detail.statusCode, detail.body).toBe(200);
+    expect(detail.json().sections[0].content).toContain("Open Billing");
+    expect((await ctx.app.inject({ url: widget.route + "/resources/unknown" + query, headers })).statusCode).toBe(404);
+    expect((await ctx.app.inject({ url: widget.route + "/resources" + query, headers: { origin } })).statusCode).toBe(401);
+    expect(model).not.toHaveBeenCalled();
+    expect((await manifest()).json().geoAgent.configuration.appearance.dock.preset).toBe("glass");
+  });
+
   it("retrieves grounded answers and calls the model even when evidence is absent", async () => {
     const source = await ctx.app.inject({
       method: "POST", url: `${knowledge}/sources`, headers: admin, payload: {

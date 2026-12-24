@@ -20,6 +20,8 @@ export const geoAgentAppearance = z.object({
   position: z.enum(["bottom-left", "bottom-right"]).default("bottom-right"),
   welcome: z.string().trim().min(1).max(500).default("Hi! How can I help?"),
   placeholder: z.string().trim().min(1).max(80).default("Ask a question…"),
+  presentation: z.enum(["dock", "side", "both"]).optional(),
+  dock: z.object({ preset: z.enum(["dark", "glass", "light", "gradient"]), width: z.number().int().min(320).max(620), radius: z.number().int().min(10).max(30), offset: z.number().int().min(8).max(80), showResources: z.boolean() }).strict().optional(),
   suggestions: z.array(z.string().trim().min(1).max(120)).max(5).default([]),
 }).strict();
 

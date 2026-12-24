@@ -130,3 +130,29 @@ export async function knowledgeRevisionKey(db: Db, query: KnowledgeScope & { sou
     .where(and(eq(sources.siteId, query.siteId), eq(sources.orgId, query.orgId), inArray(sources.id, query.sourceIds))).orderBy(sources.id);
   return JSON.stringify(rows);
 }
+
+
+// Resource browsing must use the same published, public knowledge scope as answers.
+export async function listPublicResources(db: Db, query: KnowledgeScope & { sourceIds: string[] }) {
+  if (!query.sourceIds.length) return [];
+  return db.select({ id: documents.id, title: documents.title, url: documents.url })
+    .from(sources).innerJoin(documents, eq(documents.sourceId, sources.id))
+    .where(knowledgeQueryScope({ ...query, publicOnly: true })).orderBy(documents.title, documents.id).limit(250);
+}
+
+export async function readPublicResource(db: Db, query: KnowledgeScope & { sourceIds: string[]; documentId: string }) {
+  if (!query.sourceIds.length) return null;
+  const rows = await db.select({ id: documents.id, title: documents.title, url: documents.url,
+    heading: chunks.heading, content: chunks.content }).from(sources)
+    .innerJoin(documents, eq(documents.sourceId, sources.id)).innerJoin(chunks, eq(chunks.documentId, documents.id))
+    .where(knowledgeQueryScope({ ...query, publicOnly: true })).orderBy(chunks.position).limit(81);
+  if (!rows.length) return null;
+  const { id, title, url } = rows[0];
+  let remaining = 48000;
+  const sections = rows.slice(0, 80).flatMap(({ heading, content }) => {
+    if (!remaining) return [];
+    const text = content.slice(0, remaining); remaining -= text.length;
+    return [{ heading, content: text }];
+  });
+  return { id, title, url, sections, truncated: rows.length > 80 || remaining === 0 };
+}

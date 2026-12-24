@@ -1,9 +1,10 @@
+import { retrieveSkills } from "../lib/skills/retrieval.js";
 import { explicitNumericValue } from "../lib/geoAgent/task.js";
 import { currentExecutionSkill, operationFor } from "../lib/skills/execution.js";
 import { requestEmbeddings } from "../lib/geoAgent/queryEmbeddings.js";
 import { trustedCandidates, objectiveKey, verifiedReveal, type TrustedContext } from "../lib/interfaceKnowledge/trusted.js";
 import { retrieveGeoKnowledge } from "../lib/geoAgent/adaptiveRetrieval.js";
-import { currentPublicChunk, currentKnowledgeMatches, knowledgeRevisionKey } from "../lib/knowledge/retrieval.js";
+import { currentPublicChunk, currentKnowledgeMatches, knowledgeRevisionKey, listPublicResources, readPublicResource } from "../lib/knowledge/retrieval.js";
 import { acceptsNewTask, activeDocumentSteps, graphPlan, taskClarification, taskEvent, taskOffer, taskStatus, type AdaptiveTask, type WorkflowStep } from "../lib/geoAgent/task.js";
 import { buildNavigationGraph, eligibleNavigationPages, navigationSummary, shortestPaths } from "../lib/interfaceKnowledge/navigation.js";
 import { canHighlight, highlightAction, highlightId } from "../lib/geoAgent/highlight.js";
@@ -114,6 +115,27 @@ export function registerGeoAgentRoutes(
       if (!await visitorIsEligible(connection, agent, claims.identity)) throw new GeoError(403, "geo_agent_ineligible");
       return { agent, claims };
     }
+    routes.get("/resources", { config: { rateLimit: { max: 30, timeWindow: "1 minute" } } }, async request => {
+      const { agent, claims } = await authorize(request);
+      const config = agent.definition.geoAgent;
+      const scope = { orgId: agent.site.orgId, siteId: agent.site.id };
+      const { url } = z.object({ url: pageSchema }).parse(request.query);
+      const [documents, skills] = await Promise.all([
+        listPublicResources(db, { ...scope, sourceIds: config.sourceIds }),
+        retrieveSkills(db, scope, config.skillIds ?? [], "", { origin: agent.origin, verifiedIdentity: claims.identity,
+          permitted: true, workflowPage: new URL(url).pathname }, null, AbortSignal.timeout(5000), true),
+      ]);
+      return { documents, skills: skills.eligibleActions.filter(skill => !!skill.workflow || config.guidance?.enabled)
+        .map(skill => ({ id: skill.id, name: skill.name, description: skill.metadata.description, mode: skill.workflow?.mode ?? "guide" })) };
+    });
+    routes.get("/resources/:documentId", { config: { rateLimit: { max: 45, timeWindow: "1 minute" } } }, async request => {
+      const { agent } = await authorize(request);
+      const { documentId } = z.object({ documentId: z.string().min(1).max(64) }).parse(request.params);
+      const article = await readPublicResource(db, { orgId: agent.site.orgId, siteId: agent.site.id,
+        sourceIds: agent.definition.geoAgent.sourceIds, documentId });
+      if (!article) throw new GeoError(404, "resource_not_found");
+      return article;
+    });
     function approvedPage(connection: DbExecutor, runtime: Runtime, url: string) {
       return currentInterfacePage(connection, { orgId: runtime.agent.site.orgId, siteId: runtime.agent.site.id },
         new URL(url), !!runtime.claims.identity);
