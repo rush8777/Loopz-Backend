@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { executionValuePolicyReady, validVisitorValue, type ExecutionScope } from "../src/lib/skills/execution.js";
+import { executionValuePolicyReady, validVisitorValue, explicitVisitorValue, type ExecutionScope } from "../src/lib/skills/execution.js";
 import { taskClarification, taskEvent, type AdaptiveTask } from "../src/lib/geoAgent/task.js";
 
 const rule = (patch: Partial<ExecutionScope> = {}): ExecutionScope => ({
@@ -29,6 +29,22 @@ describe("visitor execution values", () => {
     expect(validVisitorValue(checkbox, "yes")).toBe(false);
     expect(executionValuePolicyReady(rule({ operation: "select", valuePolicy: "visitor_choice" }))).toBe(false);
     expect(executionValuePolicyReady(rule({ operation: "type", valuePolicy: undefined }))).toBe(false);
+  });
+  it("reuses only explicit, unambiguous assignments from the visitor request", () => {
+    const number = rule({ valuePolicy: "visitor_number" });
+    expect(explicitVisitorValue(number, "Set Quantity to 42", "Quantity")).toBe("42");
+    expect(explicitVisitorValue(number, "Enter 42 in Quantity", "Quantity")).toBe("42");
+    expect(explicitVisitorValue(number, "Quantity: 42, Quantity: 43", "Quantity")).toBeUndefined();
+    expect(explicitVisitorValue(number, "Open item 42", "Quantity")).toBeUndefined();
+    expect(explicitVisitorValue(number, "Don't set Quantity to 42", "Quantity")).toBeUndefined();
+    expect(explicitVisitorValue(number, "Quantity: 42 or 43", "Quantity")).toBeUndefined();
+    expect(explicitVisitorValue(rule(), 'Set Name to "Alice Smith", and set Quantity to 42', "Name")).toBe("Alice Smith");
+    const choice = rule({ operation: "select", valuePolicy: "visitor_choice", allowedValues: ["Blue", "Red"] });
+    expect(explicitVisitorValue(choice, "Select blue for Colour", "Colour")).toBe("Blue");
+    expect(explicitVisitorValue(choice, "Colour: Green", "Colour")).toBeUndefined();
+    const checkbox = rule({ operation: "select", valuePolicy: "visitor_checkbox" });
+    expect(explicitVisitorValue(checkbox, "Uncheck Include details", "Include details")).toBe("false");
+    expect(explicitVisitorValue(checkbox, "Check Include details", "Include details")).toBe("true");
   });
   it("accepts only bounded clarification payloads", () => {
     const event = { event: "clarify", taskId: "761fd009-7ce7-4feb-a87b-1a3c429b11f8", revision: 1,

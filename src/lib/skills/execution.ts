@@ -154,3 +154,34 @@ export function operationFor(workflow: NaturalLanguageSkill, page: { route: stri
   const rule = workflow.scope.find(rule => rule.page === page.route && rule.targetId === target.id && rule.interfaceRevision === page.revision);
   return rule && executionValuePolicyReady(rule) && eligibleExecutionTarget(rule, target) ? rule : undefined;
 }
+
+/** Extract only explicit, uniquely named visitor assignments. Never infer a
+ * value from the model's workflow instruction or a previous demonstration. */
+export function explicitVisitorValue(rule: ExecutionScope, request: string, name: string): string | undefined {
+  if (!needsVisitorValue(rule) || !name.trim() || request.length > 4000 ||
+    /\?|\b(?:or|maybe|perhaps|instead|unless|if|not|never|don't|do not|rather)\b/i.test(request)) return;
+  const escaped = name.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const field = `(?<![\\p{L}\\p{N}_])(?:the\\s+)?${escaped}(?![\\p{L}\\p{N}_])`;
+  // Bound an unquoted value to a clause; longer or unclear phrasing is clarified.
+  const value = `(?:"([^"\\r\\n]{1,160})"|'([^'\\r\\n]{1,160})'|([\\p{L}\\p{N}_.+@-]+(?: +[\\p{L}\\p{N}_.+@-]+){0,5}))`;
+  const end = `(?=\\s*(?:[,;.!]|$|\\band\\s+(?:set|enter|select|choose|check|uncheck)\\b))`;
+  const assignments = [
+    new RegExp(`${field}\\s*(?:[:=]|\\bto\\b|\\bas\\b)\\s*${value}${end}`, "giu"),
+    new RegExp(`\\b(?:enter|select|choose|type)\\s+${value}\\s+(?:in|for|into)\\s+${field}${end}`, "giu"),
+  ];
+  const candidates = assignments.flatMap(pattern => [...request.matchAll(pattern)].map(match => match[1] ?? match[2] ?? match[3]));
+  if (rule.valuePolicy === "visitor_checkbox") {
+    const actions = new RegExp(`\\b(check|uncheck)\\s+${field}${end}`, "giu");
+    for (const match of request.matchAll(actions)) candidates.push(match[1].toLowerCase() === "check" ? "true" : "false");
+  }
+  if (!candidates.length) return;
+  const resolved = candidates.map(candidate => {
+    const text = candidate.trim();
+    if (rule.valuePolicy === "visitor_choice") {
+      const choices = rule.allowedValues.filter(option => option.toLowerCase() === text.toLowerCase());
+      return choices.length === 1 ? choices[0] : undefined;
+    }
+    return validVisitorValue(rule, text) ? text : undefined;
+  });
+  return resolved.every(candidate => candidate !== undefined && candidate === resolved[0]) ? resolved[0] : undefined;
+}

@@ -172,6 +172,11 @@ describe("Agent skills", () => {
       const execute = await send("POST", root + "/generate", { ...input, mode: "execute" });
       expect(execute.statusCode, execute.body).toBe(200);
       const { draft, proposals } = execute.json();
+      const [reviewPage] = await ctx.db.select().from(interfacePages).where(eq(interfacePages.route, "/details"));
+      expect(reviewPage.active?.elements.map(element => element.id)).toEqual(controls.slice(1).map(control => control.id));
+      const added = reviewPage.draft.elements.filter(element => element.label === "Unknown control");
+      expect(added).toEqual([expect.objectContaining({ readable: false, description: "", selectors: ['[data-testid="unknown"]'] })]);
+      expect(proposals).toContainEqual(expect.objectContaining({ targetId: added[0].id, status: "unavailable", issue: expect.stringContaining("Interface Knowledge") }));
       expect(draft.scope).toEqual([
         { page: "/billing", targetId: controls[0].id, operation: "click", allowedValues: [], interfaceRevision: expect.any(String) },
         { page: "/details", targetId: controls[1].id, operation: "type", allowedValues: [], valuePolicy: "visitor_text", inputName: "Quantity", interfaceRevision: expect.any(String) },
@@ -247,6 +252,19 @@ describe("Agent skills", () => {
       const verified = await task("operation_result", { revision: provided.json().revision, operationId: claimed.json().id, outcome: "verified" });
       expect(verified.statusCode, verified.body).toBe(200);
       expect(verified.json().status).toBe("completed");
+      // The original request is authoritative even if the model rewrites the goal.
+      await ctx.db.update(geoAgentConversations).set({ adaptiveTask: { schemaVersion: 1, id: taskId, goal: "Enter quantity", request: 'Set Quantity to 42', step: 0, revision: 1,
+        expiresAt: Date.now() + 60_000, status: "ready", plan: { kind: "workflow", execution: { id, revision: published.revision },
+          steps: [{ page: page.id, revision: page.revision!, control: controls[1].id, instruction: "Enter quantity", completion: { type: "local_value" } }] } } })
+        .where(eq(geoAgentConversations.id, conversationId));
+      const acceptedExplicit = await task("accept", { executionConsent: true });
+      expect(acceptedExplicit.statusCode, acceptedExplicit.body).toBe(200);
+      expect(acceptedExplicit.json()).toMatchObject({ automatic: true });
+      expect(acceptedExplicit.json().clarification).toBeUndefined();
+      const claimedExplicit = await task("claim_operation", { revision: acceptedExplicit.json().revision });
+      expect(claimedExplicit.statusCode, claimedExplicit.body).toBe(200);
+      expect(claimedExplicit.json()).toMatchObject({ action: "type", value: "42" });
+      expect(generate).toHaveBeenCalledTimes(2);
     } finally {
       env.GUIDE_CAPTURE_ENABLED = previousCapture;
       env.GEO_EXECUTION_ENABLED = previousExecution;

@@ -1,6 +1,6 @@
 import { retrieveSkills } from "../lib/skills/retrieval.js";
 import { explicitNumericValue } from "../lib/geoAgent/task.js";
-import { currentExecutionSkill, operationFor, needsVisitorValue, validVisitorValue } from "../lib/skills/execution.js";
+import { currentExecutionSkill, operationFor, needsVisitorValue, validVisitorValue, explicitVisitorValue } from "../lib/skills/execution.js";
 import { requestEmbeddings } from "../lib/geoAgent/queryEmbeddings.js";
 import { trustedCandidates, objectiveKey, verifiedReveal } from "../lib/interfaceKnowledge/trusted.js";
 import { retrieveGeoKnowledge } from "../lib/geoAgent/adaptiveRetrieval.js";
@@ -348,7 +348,13 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
             const targetView = ({ label, role, selectors, parentLabel, container, destination }) => ({ label, role, selectors, parentLabel, container, destination });
             const pending = task.pendingValue?.step === task.step && task.pendingValue.target === step.control &&
                 task.pendingValue.pageRevision === page.revision && task.pendingValue.consent === access?.consent ? task.pendingValue.value : undefined;
-            const value = needsVisitorValue(rule) ? validVisitorValue(rule, pending) ? pending : undefined : rule.allowedValues[0];
+            const name = rule.inputName ?? target.label;
+            // An unnamed field is safe to bind only when it is the sole visitor input;
+            // duplicate reviewed input names also require explicit clarification.
+            const unique = workflow.scope.filter(needsVisitorValue).every(other => other === rule ||
+                !!rule.inputName && !!other.inputName && other.inputName.trim().toLowerCase() !== name.trim().toLowerCase());
+            const explicit = unique ? explicitVisitorValue(rule, task.request ?? task.goal, name) : undefined;
+            const value = needsVisitorValue(rule) ? validVisitorValue(rule, pending) ? pending : explicit : rule.allowedValues[0];
             return { rule, target, view: { target: targetView(target), expected: targetView(expected), completion: completion.type,
                     ...(value !== undefined && { value }),
                     ...(["visitor_checkbox", "checkbox_state"].includes(rule.valuePolicy ?? "") && { valueKind: "checkbox_state" }) } };

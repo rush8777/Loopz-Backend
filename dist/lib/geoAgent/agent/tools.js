@@ -247,13 +247,13 @@ export function agentTools(options, signal) {
                             return [];
                         return [{ element: elements.add(pageRef(targetPage) + "/" + target.id, { page: targetPage, element: target }),
                                 label: target.label, page: targetPage.route, operation: rule.operation,
-                                ...(rule.valuePolicy?.startsWith("visitor_") ? { requiresVisitorValue: true, valuePolicy: rule.valuePolicy } : { approvedValue: rule.allowedValues[0] }) }];
+                                ...(rule.valuePolicy?.startsWith("visitor_") ? { requiresVisitorValue: true, valuePolicy: rule.valuePolicy, inputName: rule.inputName } : { approvedValue: rule.allowedValues[0] }) }];
                     }) : [];
                     const executionFact = access.canStart && reviewedInteractions.length ? `${name}: ${reviewedInteractions.map(item => {
                         if (item.operation === "navigate")
                             return `open “${item.label}”`;
                         if (!("approvedValue" in item))
-                            return `request the visitor’s value for “${item.label}”`;
+                            return `use an explicit visitor value or ask for “${item.label}”`;
                         if (item.operation === "select")
                             return `select “${item.approvedValue}” in “${item.label}”`;
                         if (item.operation === "type")

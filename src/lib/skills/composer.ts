@@ -1,15 +1,17 @@
+import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "../../db/client.js";
 import { experiences, guideCaptureCheckpoints, interfacePages, knowledgeChunks } from "../../db/schema.js";
 import type { AiProvider } from "../ai/providers/types.js";
 import { captureCheckpointSchema, type CaptureCheckpoint } from "../experiences/guideCapture.js";
-import { interfaceDefinition, staticLocator, type InterfaceElement } from "../interfaceKnowledge/contracts.js";
+import { interfaceDefinition, interfaceElement, staticLocator, type InterfaceElement } from "../interfaceKnowledge/contracts.js";
 import { currentInterfacePage, pageScope, pageStatus } from "../interfaceKnowledge/registry.js";
 import { elementRank, interfaceTerms } from "../interfaceKnowledge/semantics.js";
 import type { KnowledgeEmbedder } from "../knowledge/embeddings.js";
 import { currentKnowledgeMatches, retrieveKnowledge, type KnowledgeScope } from "../knowledge/retrieval.js";
 import { naturalLanguageSkill, skillMetadata, type NaturalLanguageSkill } from "./contracts.js";
+import { registerRecordedControls } from "./recordingInterface.js";
 import { executionProposalStatus } from "./execution.js";
 
 export const compositionRequest = z.object({
@@ -61,7 +63,7 @@ export async function skillRecording(db: Db, scope: KnowledgeScope, owner: strin
     .where(and(eq(experiences.id, id), eq(experiences.siteId, scope.siteId), eq(experiences.createdBy, owner),
       eq(experiences.kind, "guide"), eq(guideCaptureCheckpoints.recordingPurpose, "skill_demonstration"))).limit(1);
   const parsed = captureCheckpointSchema.safeParse(row?.data);
-  return row && parsed.success ? { revision: row.revision, checkpoint: parsed.data, finished: row.finished } : undefined;
+  return row && parsed.success ? { revision: row.revision, checkpoint: parsed.data, finished: row.finished, owner } : undefined;
 }
 
 export async function composeSkill(db: Db, provider: AiProvider, embedder: KnowledgeEmbedder | null, scope: KnowledgeScope,
@@ -75,6 +77,7 @@ export async function composeSkill(db: Db, provider: AiProvider, embedder: Knowl
       .map(target => ({ page: page.route, revision: page.revision!, launchUrl: page.launchUrl, target })) : [];
   });
   const unresolved: Proposal[] = [];
+  const missing: { page: string; element: InterfaceElement; proposal: Proposal }[] = [];
   const capturedRefs = new Map<string, Candidate>();
   const captured: Candidate[] = [];
   const recordedInputTypes = new Map<string, string>();
@@ -101,8 +104,19 @@ export async function composeSkill(db: Db, provider: AiProvider, embedder: Knowl
       if (!compatible(matches[0])) recordedIdentityReview.add(key);
       if (item.semantics?.kind === "submit" || item.semantics?.disabled) recordedUnsafe.add(key);
     }
-    else unresolved.push({ label: item.target.label || "Recorded control", page: pagePath,
-      issue: matches.length > 1 || byIdentity.length > 1 ? "Several approved controls match this recording." : "This control could not be matched to an approved target." });
+    else {
+      const proposal: Proposal = { label: item.target.label || "Recorded control", page: pagePath,
+        status: "unavailable", issue: matches.length > 1 || byIdentity.length > 1 ? "Several approved controls match this recording." : "This control could not be matched to an approved target." };
+      unresolved.push(proposal);
+      if (!matches.length && !byIdentity.length && !item.semantics?.disabled &&
+        !["password", "hidden", "file", "email", "tel"].includes(item.semantics?.inputType ?? "")) {
+        const stable = [...new Set(selectors)].filter(selector => [item.target.primarySelector, ...item.target.fallbackSelectors].includes(selector)).slice(0, 3).sort();
+        const element = interfaceElement.safeParse({ id: randomUUID(), role, category: role === "link" ? "Navigation" :
+          ["textbox", "checkbox", "radio", "combobox"].includes(role ?? "") ? "Forms" : "Controls",
+          label: item.target.label, description: "", readable: false, selectors: stable });
+        if (element.success) missing.push({ page: pagePath, element: element.data, proposal });
+      }
+    }
   }
   const terms = interfaceTerms(input.objective + " " + (input.answer ?? ""));
   const ranked = all.map(row => ({ row, score: elementRank(terms, row.target) }))
@@ -194,5 +208,18 @@ Return JSON only. Either {"kind":"clarification","question":"..."} or {"kind":"d
     completionEvents: [], handoffConditions: data.handoff.map(clean).filter(Boolean),
   });
   if (!validated.success) return { issue: "invalid_generation" as const, usage: result.usage, metrics };
+  if (recording?.finished && input.captureId && missing.length && !signal.aborted) {
+    const registered = await registerRecordedControls(db, scope, { id: input.captureId, revision: recording.revision, owner: recording.owner }, missing);
+    for (const [index, id] of registered) {
+      const proposal = missing[index].proposal;
+      proposal.issue += " Added to Interface Knowledge for review; approve the control and regenerate the Skill.";
+      proposal.targetId = id;
+    }
+    // Only proposal evidence changes; the scope remains restricted to approved targets.
+    if (validated.data.evidence) validated.data.evidence.proposals = proposals.slice(0, 100).flatMap(proposal => {
+      const label = clean(proposal.label).slice(0, 160);
+      return label ? [{ ...proposal, label }] : [];
+    });
+  }
   return { draft: validated.data, proposals, usage: result.usage, metrics };
 }
