@@ -143,7 +143,7 @@ export async function reviewExecutionScope(db, scope, draft, reviews = new Map()
     return { ...draft, scope: approved };
 }
 export async function currentExecutionSkill(db, scope, selected, skill) {
-    if (!executionEnabled(scope.siteId) || !selected?.includes(skill.id))
+    if (skill.policy || !executionEnabled(scope.siteId) || !selected?.includes(skill.id))
         return;
     const [row] = await db.select({ workflow: agentSkills.workflow }).from(agentSkills)
         .where(and(eq(agentSkills.orgId, scope.orgId), eq(agentSkills.siteId, scope.siteId), eq(agentSkills.id, skill.id), eq(agentSkills.revision, skill.revision), eq(agentSkills.enabled, true), eq(agentSkills.indexState, "ready"))).limit(1);

@@ -24,7 +24,7 @@ export type AdaptiveTask = {
   executionConsent?: string;
   pendingValue?: { step: number; target: string; pageRevision: string; consent: string; value: string };
   operation?: { id: string; step: number; revision: number; page: string; pageRevision: string; target: string;
-    action: "click" | "type" | "select" | "navigate"; consent: string; expiresAt: number; state: "claimed" | "unknown" };
+    action: "click" | "type" | "select" | "navigate"; consent: string; policyRevision?: string; binding?: string; expiresAt: number; state: "claimed" | "unknown" };
   extension?: { attempts: number; pending?: string; until?: number };
 };
 export function explicitNumericValue(question: string, value: string) {

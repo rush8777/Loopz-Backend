@@ -39,6 +39,12 @@ export const organizations = sqliteTable("organizations", {
   onboardingSkippedAt: integer("onboarding_skipped_at", { mode: "timestamp_ms" }),
 });
 
+export const geoExecutionPolicies = sqliteTable("geo_execution_policies", {
+  orgId: text("org_id").primaryKey().references(() => organizations.id, { onDelete: "cascade" }),
+  revision: text("revision").notNull(),
+  policy: text("policy", { mode: "json" }).notNull().$type<import("../lib/geoAgent/executionPolicy.js").ExecutionPolicy>(),
+});
+
 export const users = sqliteTable("users", {
   id: text("id").primaryKey().$defaultFn(() => cuid("usr")),
   email: text("email").notNull().unique(),

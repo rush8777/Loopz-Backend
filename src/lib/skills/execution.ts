@@ -10,7 +10,7 @@ import { descriptionBasis } from "../interfaceKnowledge/semantics.js";
 import type { AiProvider, AiGenerateResult } from "../ai/providers/types.js";
 import type { NaturalLanguageSkill } from "./contracts.js";
 
-export type ExecutionSkill = { id: string; revision: string };
+export type ExecutionSkill = { id: string; revision: string; policy?: true };
 export type ExecutionScope = NaturalLanguageSkill["scope"][number];
 export const executionEnabled = (siteId: string) => env.GEO_EXECUTION_ENABLED && env.GEO_EXECUTION_SITE_IDS.includes(siteId);
 
@@ -143,7 +143,7 @@ export async function reviewExecutionScope(db: DbExecutor, scope: KnowledgeScope
 }
 
 export async function currentExecutionSkill(db: DbExecutor, scope: KnowledgeScope, selected: string[] | undefined, skill: ExecutionSkill) {
-  if (!executionEnabled(scope.siteId) || !selected?.includes(skill.id)) return;
+  if (skill.policy || !executionEnabled(scope.siteId) || !selected?.includes(skill.id)) return;
   const [row] = await db.select({ workflow: agentSkills.workflow }).from(agentSkills)
     .where(and(eq(agentSkills.orgId, scope.orgId), eq(agentSkills.siteId, scope.siteId), eq(agentSkills.id, skill.id),
       eq(agentSkills.revision, skill.revision), eq(agentSkills.enabled, true), eq(agentSkills.indexState, "ready"))).limit(1);

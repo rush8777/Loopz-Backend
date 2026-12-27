@@ -2,7 +2,7 @@ import { currentPublicChunk } from "../lib/knowledge/retrieval.js";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { and, eq, gt, inArray, lt, lte, sql } from "drizzle-orm";
 import { z } from "zod";
-import { agentSkills, geoAgentUsage, interfacePages as pages, interfaceScanSessions as sessions, memberships, pageDefinitions, sites } from "../db/schema.js";
+import { geoExecutionPolicies, agentSkills, geoAgentUsage, interfacePages as pages, interfaceScanSessions as sessions, memberships, pageDefinitions, sites } from "../db/schema.js";
 import { runEntitlementTransaction } from "../db/transaction.js";
 import { authenticate } from "../middleware/authenticate.js";
 import { requireOrgRole } from "../middleware/requireOrgRole.js";
@@ -12,6 +12,7 @@ import { canEnrich, currentSemantics, genericDescription, needsDescription } fro
 import { interfaceSiteOrigin, isInterfaceDevUrl, isLoopback, sameInterfaceEnvironment, taggedPageSample, validInterfaceSample } from "../lib/interfaceKnowledge/pageUrl.js";
 import { pageScope, rescan, restrictActive, summarizePage } from "../lib/interfaceKnowledge/registry.js";
 import { loadPagePathStats } from "../lib/pages/pageAggregation.js";
+import { policyOperation, policySchema, v2Enabled } from "../lib/geoAgent/executionPolicy.js";
 import { env } from "../config.js";
 const adminPrefix = "/orgs/:orgId/sites/:siteId/knowledge/interface";
 const editorPrefix = "/public/interface-editor";
@@ -96,6 +97,45 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
         const details = (page) => ({
             ...summarizePage(page), draft: page.draft, active: page.active,
             enrichmentCandidates: page.draft.elements.filter(canEnrich).map(element => element.id),
+        });
+        // Workspace-wide policy edited from an authenticated site settings surface.
+        routes.get("/execution-policy", async (request) => {
+            const { orgId, siteId } = request.params;
+            const [row] = await db.select().from(geoExecutionPolicies).where(eq(geoExecutionPolicies.orgId, orgId)).limit(1);
+            return { available: v2Enabled(siteId), revision: row?.revision ?? null,
+                policy: row?.policy ?? { enabled: false, controls: [], denied: [] } };
+        });
+        routes.put("/execution-policy", async (request, reply) => {
+            const { orgId, siteId } = request.params;
+            if (!v2Enabled(siteId))
+                return reply.code(403).send({ error: "execution_v2_disabled" });
+            const input = z.object({ revision: z.string().nullable(), policy: policySchema }).strict().parse(request.body);
+            const saved = await runEntitlementTransaction(db, async (tx) => {
+                const [current] = await tx.select().from(geoExecutionPolicies).where(eq(geoExecutionPolicies.orgId, orgId)).limit(1);
+                if ((current?.revision ?? null) !== input.revision)
+                    return;
+                // Validate tenant/site/page identity and published interface revision, not
+                // merely the submitted target reference. Stale entries may be removed.
+                const pageIds = [...new Set(input.policy.controls.map(entry => entry.pageId))];
+                const candidatePages = pageIds.length ? await tx.select().from(pages).where(and(eq(pages.orgId, orgId), inArray(pages.id, pageIds))) : [];
+                for (const entry of input.policy.controls) {
+                    const page = candidatePages.find(page => page.id === entry.pageId && page.siteId === entry.siteId);
+                    const target = page?.active?.elements.find(target => target.id === entry.rule.targetId && target.readable);
+                    const unchanged = current?.policy.controls.some(old => JSON.stringify(old) === JSON.stringify(entry));
+                    if (!page?.active || !page.revision || page.revision !== entry.rule.interfaceRevision || page.route !== entry.rule.page || !target) {
+                        if (unchanged)
+                            continue;
+                        return null;
+                    }
+                    if (["low", "moderate"].includes(entry.risk) && !policyOperation({ revision: "", policy: { ...input.policy, enabled: true, denied: [] } }, entry.siteId, { ...page, revision: page.revision }, target))
+                        return null;
+                }
+                const revision = randomUUID();
+                await tx.insert(geoExecutionPolicies).values({ orgId, revision, policy: input.policy })
+                    .onConflictDoUpdate({ target: geoExecutionPolicies.orgId, set: { revision, policy: input.policy } });
+                return { available: true, revision, policy: input.policy };
+            });
+            return saved === null ? reply.code(422).send({ error: "invalid_policy_target" }) : saved ?? reply.code(409).send({ error: "policy_conflict" });
         });
         routes.get("/tagged-pages", async (request) => {
             const { siteId, orgId } = request.params;

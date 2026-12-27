@@ -13,7 +13,7 @@ export const skillPagePath = z.string().max(300).regex(/^\/(?!\/)[^?#\\\s\u0000-
     .refine(path => new URL(path, "https://skill.invalid").pathname === path, "Use a canonical page path");
 const instructions = z.string().trim().min(1).max(2400)
     .refine(text => !/[\u0000-\u0008\u000b-\u001f\u007f<>]/.test(text), "Use plain text");
-const interactionScope = z.object({
+export const interactionScope = z.object({
     page: skillPagePath,
     targetId: bounded(100),
     operation: z.enum(["click", "type", "select", "navigate"]),

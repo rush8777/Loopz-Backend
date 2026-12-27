@@ -1,3 +1,4 @@
+import { loadExecutionPolicy, policyOperation, policyCurrent, deniedByPolicy, policyAllowsRule } from "../lib/geoAgent/executionPolicy.js";
 import { retrieveSkills } from "../lib/skills/retrieval.js";
 import { explicitNumericValue } from "../lib/geoAgent/task.js";
 import { currentExecutionSkill, operationFor, needsVisitorValue, validVisitorValue, explicitVisitorValue } from "../lib/skills/execution.js";
@@ -10,7 +11,7 @@ import { buildNavigationGraph, eligibleNavigationPages, navigationSummary, short
 import { canHighlight, highlightAction, highlightId } from "../lib/geoAgent/highlight.js";
 import { consumeScreen, currentDiscovered, readPolicy, SCREEN_CONSENT_MS, SCREEN_TICKET_MS } from "../lib/interfaceKnowledge/screen.js";
 import { evidenceDescription } from "../lib/interfaceKnowledge/semantics.js";
-import { currentInterfacePage } from "../lib/interfaceKnowledge/registry.js";
+import { currentInterfacePage, pageStatus } from "../lib/interfaceKnowledge/registry.js";
 import { isInterfaceDevUrl } from "../lib/interfaceKnowledge/pageUrl.js";
 import { createGeoLocalTrace } from "../lib/geoAgent/localTrace.js";
 import { acceptGuidance, guidanceAction, guidanceClaim, guidanceEvent, liveGuidanceStates, recommendationDurationMs } from "../lib/geoAgent/guidanceContract.js";
@@ -19,13 +20,13 @@ import { matchesRules } from "../lib/pages/pageMatcher.js";
 import { matchesExperienceAudience } from "../lib/experiences/audience.js";
 import { resolveDeliveryUserId } from "../lib/identity/deliveryIdentity.js";
 import { geoAgentDefinitionSchema } from "../lib/experiences/validation.js";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { PassThrough } from "node:stream";
 import { and, count, desc, eq, gte, inArray, lt, lte, sql } from "drizzle-orm";
 import { z } from "zod";
 import { env } from "../config.js";
 import { runEntitlementTransaction } from "../db/transaction.js";
-import { agentSkills, experienceEvents, experiences, geoAgentConversations as conversations, geoAgentTurns as turns, geoAgentGuidance as guidanceSessions, geoAgentUsage as usage, sites } from "../db/schema.js";
+import { agentSkills, experienceEvents, experiences, geoAgentConversations as conversations, geoAgentTurns as turns, geoAgentGuidance as guidanceSessions, geoAgentUsage as usage, sites, interfacePages } from "../db/schema.js";
 import { issueVisitorToken, loadPublishedAgent, verifyCustomerIdentity, visitorClaims, visitorIsEligible } from "../lib/geoAgent/access.js";
 import { answerFromKnowledge } from "../lib/geoAgent/answer.js";
 import { geoAgentConfig } from "../lib/geoAgent/config.js";
@@ -332,10 +333,14 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
             if (!step || step.page !== page.id || step.revision !== page.revision || step.temporary)
                 return;
             const scope = { orgId: runtime.agent.site.orgId, siteId: runtime.agent.site.id };
+            const snapshot = await loadExecutionPolicy(tx, scope.orgId, scope.siteId);
             const workflow = await currentExecutionSkill(tx, scope, runtime.agent.definition.geoAgent.skillIds, task.plan.execution);
             const target = page.active.elements.find(element => element.id === step.control);
-            const rule = workflow && target && operationFor(workflow, page, target);
-            if (!rule || !target || !(await taskInstruction(tx, runtime, task, page, access)).valid)
+            const rule = target && !deniedByPolicy(snapshot, scope.siteId, page, target) &&
+                (task.plan.execution.policy ? policyCurrent(snapshot, task.plan.execution) && policyOperation(snapshot, scope.siteId, page, target)
+                    : workflow && operationFor(workflow, page, target));
+            const rules = workflow?.scope ?? snapshot?.policy.controls.filter(entry => entry.siteId === scope.siteId).map(entry => entry.rule) ?? [];
+            if (!rule || !target || pageStatus(page) !== "ready" || !policyAllowsRule(snapshot, scope.siteId, page, target, rule) || !(await taskInstruction(tx, runtime, task, page, access)).valid)
                 return;
             const completion = step.completion;
             if (rule.operation === "navigate" ? completion.type !== "route"
@@ -351,11 +356,11 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
             const name = rule.inputName ?? target.label;
             // An unnamed field is safe to bind only when it is the sole visitor input;
             // duplicate reviewed input names also require explicit clarification.
-            const unique = workflow.scope.filter(needsVisitorValue).every(other => other === rule ||
+            const unique = rules.filter(needsVisitorValue).every(other => other.page === rule.page && other.targetId === rule.targetId ||
                 !!rule.inputName && !!other.inputName && other.inputName.trim().toLowerCase() !== name.trim().toLowerCase());
-            const explicit = unique ? explicitVisitorValue(rule, task.request ?? task.goal, name, workflow.scope.filter(needsVisitorValue).flatMap(other => other.inputName ? [other.inputName] : [])) : undefined;
+            const explicit = unique ? explicitVisitorValue(rule, task.request ?? task.goal, name, rules.filter(needsVisitorValue).flatMap(other => other.inputName ? [other.inputName] : [])) : undefined;
             const value = needsVisitorValue(rule) ? validVisitorValue(rule, pending) ? pending : explicit : rule.allowedValues[0];
-            return { rule, target, view: { target: targetView(target), expected: targetView(expected), completion: completion.type,
+            return { rule, target, policyRevision: snapshot?.revision, view: { target: targetView(target), expected: targetView(expected), completion: completion.type,
                     ...(value !== undefined && { value }),
                     ...(["visitor_checkbox", "checkbox_state"].includes(rule.valuePolicy ?? "") && { valueKind: "checkbox_state" }) } };
         }
@@ -448,7 +453,9 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                     return { id: task.id, revision: task.revision, status, instruction: "", expiresAt: task.expiresAt, refreshRequired: true };
                 const execution = task.plan.kind === "workflow" ? task.plan.execution : undefined;
                 const scope = { orgId: runtime.agent.site.orgId, siteId: runtime.agent.site.id };
-                const published = execution && await currentExecutionSkill(tx, scope, runtime.agent.definition.geoAgent.skillIds, execution);
+                const snapshot = await loadExecutionPolicy(tx, scope.orgId, scope.siteId);
+                const published = execution && (execution.policy ? policyCurrent(snapshot, execution)
+                    : (!snapshot || snapshot.policy.enabled) && await currentExecutionSkill(tx, scope, runtime.agent.definition.geoAgent.skillIds, execution));
                 if (input.event === "accept" && execution) {
                     if (!input.executionConsent || !published)
                         throw new GeoError(403, "execution_unavailable");
@@ -465,8 +472,12 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                     if (!allowed || taskClarification(task, allowed.view.value, allowed.rule) || !page || task.operation || (await activeVisitorGuide(tx, runtime)).length) {
                         throw new GeoError(409, "execution_unavailable");
                     }
-                    const operation = { id: randomUUID(), step: task.step, revision: task.revision, page: page.id, pageRevision: page.revision,
+                    const operationId = randomUUID();
+                    const operation = { id: operationId, step: task.step, revision: task.revision, page: page.id, pageRevision: page.revision,
                         target: allowed.target.id, action: allowed.rule.operation, consent: conversation.screenAccess.consent,
+                        ...(allowed.policyRevision && { policyRevision: allowed.policyRevision }),
+                        binding: createHmac("sha256", env.JWT_SECRET).update(JSON.stringify([operationId, scope.siteId, conversation.id, conversation.owner, task.id, task.step, task.revision, page.id,
+                            page.revision, allowed.target.id, allowed.rule.operation, allowed.view.value ?? null, allowed.policyRevision ?? null, conversation.screenAccess.consent])).digest("hex"),
                         state: "claimed", expiresAt: Math.min(Date.now() + 8_000, task.expiresAt, conversation.screenAccess.expiresAt) };
                     task.operation = operation;
                     delete task.pendingValue;
@@ -501,7 +512,14 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                     delete step.confirmValue;
                 }
                 const operation = task.operation;
-                const operationCurrent = !!operation && operation.state === "claimed" && operation.step === task.step &&
+                // Revalidate the source control even after cross-page arrival. Never
+                // accept an outcome from a stale policy or changed interface revision.
+                const source = operation && (await tx.select().from(interfacePages).where(and(eq(interfacePages.id, operation.page), eq(interfacePages.orgId, scope.orgId), eq(interfacePages.siteId, scope.siteId), eq(interfacePages.enabled, true), eq(interfacePages.archived, false))).limit(1))[0];
+                const sourceTarget = source?.active?.elements.find(target => target.id === operation?.target);
+                const policyStillCurrent = !operation || operation.policyRevision === snapshot?.revision;
+                const sourceCurrent = !!source && !!sourceTarget && sourceTarget.readable && canHighlight(sourceTarget) && !!source.active?.liveEnabled && pageStatus(source) === "ready" && source.revision === operation?.pageRevision &&
+                    !deniedByPolicy(snapshot, scope.siteId, { id: source.id, route: source.route, revision: source.revision }, sourceTarget);
+                const operationCurrent = policyStillCurrent && sourceCurrent && !!operation && operation.state === "claimed" && operation.step === task.step &&
                     operation.revision === task.revision && operation.expiresAt > Date.now() && !!published && task.executionConsent === operation.consent
                     && operation.consent === conversation.screenAccess?.consent;
                 if (input.event === "operation_result" && (!operation || operation.id !== input.operationId || operation.step !== task.step)) {
@@ -536,6 +554,8 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 else if (input.event === "accept" && task.status === "ready" || input.event === "resume")
                     task.status = "guiding";
                 if (task.operation?.state === "unknown" && task.status !== "cancelled")
+                    task.status = "paused";
+                if (execution && !published && task.status === "guiding" && input.event !== "take_control")
                     task.status = "paused";
                 const priorStep = task.step;
                 let instruction = "";

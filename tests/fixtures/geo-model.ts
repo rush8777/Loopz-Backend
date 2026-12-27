@@ -35,6 +35,26 @@ export const scriptedGeoTurn: NonNullable<AiProvider["agentTurn"]> = async input
   const { question, history, get, guidance, currentPage } = geoTranscript(input);
   const has = (tool: string) => input.tools.some(item => item.name === tool);
   const calls = (name: string, args?: object) => geoTurn([], [geoTool(name, args)]);
+  if (question === "Set Supplier search to Acme.") {
+    const target = currentPage?.controls.find(item => item.label === "Supplier search");
+    if (!target) return geoTurn([limitation("The fixture does not have the required control.")]);
+    return { ...geoTurn([{ kind: "transition", text: "I can filter the suppliers." }]), text: JSON.stringify({
+      kind: "execute", objective: question, offer: "I can filter the suppliers.",
+      action: { type: "start_task", workflow: { autonomous: true, steps: [{ element: target.ref }] } },
+    }) };
+  }
+  if (question === "Set Invoice search to Acme, open Billing results, set Result search to Summary.") {
+    const plan = get("plan_workflow");
+    if (plan?.verifiedPlan) return geoTurn([{ kind: "transition", text: "I can run the approved operations." }], [], { ...interactive("start_task", plan.verifiedPlan), mode: "execute" } as ResponseDecision);
+    if (plan) return geoTurn([limitation("The fixture did not produce a verified plan.")]);
+    const result = get("search_interface")?.items?.find(item => item.label === "Result search");
+    if (!result) return calls("search_interface", { query: "Result search", kind: "element" });
+    const search = currentPage?.controls.find(item => item.label === "Invoice search");
+    const billing = currentPage?.controls.find(item => item.label === "Billing results");
+    return search && billing ? calls("plan_workflow", { autonomous: true, steps: [
+      { element: search.ref }, { element: billing.ref }, { element: result.ref },
+    ] }) : geoTurn([limitation("The fixture does not have the required controls.")]);
+  }
   if (["Run the authorized invoice fixture", "Run and confirm the authorized invoice fixture", "Run and confirm the cross-page authorized invoice fixture"].includes(question)) {
     const plan = get("plan_workflow");
     if (plan?.verifiedPlan) return geoTurn([{ kind: "transition", text: "I can run the approved invoice steps." }], [], interactive("start_task", plan.verifiedPlan));

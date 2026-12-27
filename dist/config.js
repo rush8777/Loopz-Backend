@@ -26,6 +26,7 @@ const envSchema = z.object({
     KNOWLEDGE_EMBEDDING_VERSION: z.string().min(1).max(30).default("1"),
     KNOWLEDGE_CHUNK_WORDS: z.coerce.number().int().min(80).max(600).default(360),
     KNOWLEDGE_CHUNK_OVERLAP: z.coerce.number().int().min(0).max(79).default(40),
+    GEO_EXECUTION_V2_ENABLED: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
     GEO_EXECUTION_ENABLED: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
     GEO_EXECUTION_SITE_IDS: z.string().default("").transform(value => value.split(",").map(id => id.trim()).filter(Boolean)),
     GEO_AGENT_REASONING_MS: z.coerce.number().int().min(1000).max(40000).default(20000),

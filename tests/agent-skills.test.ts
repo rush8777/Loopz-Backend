@@ -272,6 +272,65 @@ describe("Agent skills", () => {
     }
   });
 
+  it("plans and authorizes a visitor objective without a Skill, and invalidates a claimed operation on policy change", async () => {
+    const previous = [env.GEO_EXECUTION_ENABLED, env.GEO_EXECUTION_V2_ENABLED, env.GEO_EXECUTION_SITE_IDS] as const;
+    env.GEO_EXECUTION_ENABLED = true; env.GEO_EXECUTION_V2_ENABLED = true; env.GEO_EXECUTION_SITE_IDS = [siteId];
+    try {
+      const route = "/procurement", url = origin + route;
+      const control = { id: randomUUID(), label: "Supplier search", role: "textbox", selectors: ['[data-testid="supplier"]'], description: "Filters the visible suppliers.", category: "Controls", readable: true };
+      const registered = await send("POST", "/knowledge/interface/pages", { name: "Procurement", route, url });
+      expect(registered.statusCode, registered.body).toBe(201);
+      const path = "/knowledge/interface/pages/" + registered.json().page.id;
+      const draft = (await send("GET", path)).json().page;
+      const edited = await send("PATCH", path, { version: draft.version, draft: { ...draft.draft, liveEnabled: true, elements: [control] } });
+      expect(edited.statusCode, edited.body).toBe(200);
+      expect((await send("POST", path + "/approve", { version: edited.json().page.version })).statusCode).toBe(200);
+      const page = (await send("GET", path)).json().page;
+      const policy = { enabled: true, denied: [], controls: [{ siteId, pageId: page.id, risk: "low", rule: {
+        page: route, interfaceRevision: page.revision, targetId: control.id, operation: "type", valuePolicy: "visitor_text", inputName: control.label, allowedValues: [],
+      } }] };
+      const saved = await send("PUT", "/knowledge/interface/execution-policy", { revision: null, policy });
+      expect(saved.statusCode, saved.body).toBe(200);
+      expect((await send("PUT", "/knowledge/interface/execution-policy", { revision: null, policy })).statusCode).toBe(409);
+      expect(await list()).toEqual([]);
+      const widget = (await send("POST", "/experiences", { kind: "widget", widgetType: "geo_agent", name: "Geo", builderMode: "geo_agent" })).json();
+      widget.draftVersion.definition.geoAgent.skillIds = [];
+      widget.draftVersion.definition.geoAgent.guidance = { enabled: true, collapseOnStart: true, reopenOnEnd: true };
+      expect((await send("PATCH", "/experiences/" + widget.id, { definition: widget.draftVersion.definition, revision: widget.draftVersion.revision })).statusCode).toBe(200);
+      expect((await publish(widget.id)).statusCode).toBe(200);
+      const root = `/public/sites/${publicId}/geo-agent/${widget.id}`;
+      const session = await ctx.app.inject({ method: "POST", url: root + "/session", headers: { origin }, payload: { url } });
+      expect(session.statusCode, session.body).toBe(200);
+      const visitor = { origin, authorization: "Bearer " + session.json().token };
+      const visit = (method: InjectOptions["method"], endpoint: string, payload?: object) => ctx.app.inject({ method, url: root + endpoint + "?url=" + encodeURIComponent(url), headers: visitor, payload });
+      const conversation = await visit("POST", "/conversations");
+      expect(conversation.statusCode, conversation.body).toBe(201);
+      const conversationId = conversation.json().conversationId;
+      const endpoint = "/conversations/" + conversationId;
+      const message = await visit("POST", endpoint + "/messages", { requestId: randomUUID(), question: "Set Supplier search to Acme." });
+      expect(message.statusCode, message.body).toBe(200);
+      const row = (await ctx.db.select().from(geoAgentConversations).where(eq(geoAgentConversations.id, conversationId)))[0];
+      expect(row.adaptiveTask?.plan).toMatchObject({ kind: "workflow", execution: { policy: true, revision: saved.json().revision } });
+      const taskId = row.adaptiveTask!.id;
+      const task = (event: string, payload: object = {}) => visit("POST", endpoint + "/task", { event, taskId, ...payload });
+      expect((await visit("POST", endpoint + "/screen-access", { revision: page.revision })).statusCode).toBe(200);
+      expect((await task("accept")).statusCode).toBe(403);
+      const accepted = await task("accept", { executionConsent: true });
+      expect(accepted.statusCode, accepted.body).toBe(200);
+      expect(accepted.json()).toMatchObject({ automatic: true });
+      const claimed = await task("claim_operation", { revision: accepted.json().revision });
+      expect(claimed.statusCode, claimed.body).toBe(200);
+      expect(claimed.json()).toMatchObject({ action: "type", value: "Acme" });
+      expect((await task("claim_operation", { revision: accepted.json().revision })).statusCode).toBe(409);
+      expect((await send("PUT", "/knowledge/interface/execution-policy", { revision: saved.json().revision, policy: { ...policy, enabled: false } })).statusCode).toBe(200);
+      const result = await task("operation_result", { revision: accepted.json().revision, operationId: claimed.json().id, outcome: "verified" });
+      expect(result.statusCode, result.body).toBe(200);
+      expect(result.json().status).toBe("paused");
+    } finally {
+      [env.GEO_EXECUTION_ENABLED, env.GEO_EXECUTION_V2_ENABLED, env.GEO_EXECUTION_SITE_IDS] = previous;
+    }
+  });
+
   it("keeps independently authored drafts private and replaces only reviewed published revisions", async () => {
     const workflow = {
       metadata, mode: "guide", pages: ["/billing"], instructions: "Open Billing.\nChoose Outstanding.",
