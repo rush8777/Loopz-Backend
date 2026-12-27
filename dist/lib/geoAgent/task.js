@@ -13,7 +13,7 @@ export const taskOffer = z.object({
 export const taskEvent = z.discriminatedUnion("event", [
     z.object({ event: z.literal("accept"), taskId: z.uuid(), executionConsent: z.literal(true).optional(), identityToken: z.string().max(5000).optional() }).strict(),
     z.object({ event: z.literal("clarify"), taskId: z.uuid(), revision: z.number().int().min(1),
-        clarificationId: z.string().max(100), choice: z.enum(["approved", "manual"]),
+        clarificationId: z.string().max(100), choice: z.enum(["approved", "manual", "visitor"]), value: z.string().max(160).optional(),
         identityToken: z.string().max(5000).optional() }).strict(),
     z.object({ event: z.literal("claim_operation"), taskId: z.uuid(), revision: z.number().int().min(1),
         identityToken: z.string().max(5000).optional() }).strict(),
@@ -33,9 +33,24 @@ export const taskEvent = z.discriminatedUnion("event", [
     z.object({ event: z.enum(["continue", "pause", "resume", "cancel", "take_control", "sync"]), taskId: z.uuid(),
         revision: z.number().int().min(1), identityToken: z.string().max(5000).optional() }).strict(),
 ]);
-export function taskClarification(task, value) {
+export function taskClarification(task, value, rule) {
     const step = task.plan.kind === "workflow" && task.plan.steps[task.step];
-    if (!step || !step.confirmValue || typeof value !== "string")
+    if (!step)
+        return;
+    const id = `${task.id}:${task.step}:${task.revision}`;
+    if (rule?.valuePolicy?.startsWith("visitor_")) {
+        if (typeof value === "string")
+            return;
+        const choices = [];
+        if (rule.valuePolicy === "visitor_checkbox")
+            choices.push({ id: "visitor", label: "Check", value: "true" }, { id: "visitor", label: "Uncheck", value: "false" });
+        else if (rule.valuePolicy === "visitor_choice")
+            choices.push(...rule.allowedValues.map(value => ({ id: "visitor", label: value, value })));
+        choices.push({ id: "manual", label: "I’ll enter it myself" });
+        return { id, prompt: `Provide ${rule.inputName ?? "the value for this step"}.`, choices,
+            ...(rule.valuePolicy === "visitor_text" || rule.valuePolicy === "visitor_number" ? { input: { type: rule.valuePolicy === "visitor_number" ? "number" : "text", maxLength: 160 } } : {}) };
+    }
+    if (!step.confirmValue || typeof value !== "string")
         return;
     return { id: `${task.id}:${task.step}:${task.revision}`, prompt: "Which value should this step use?",
         choices: [{ id: "approved", label: `Use “${value}”` }, { id: "manual", label: "I’ll enter it myself" }] };

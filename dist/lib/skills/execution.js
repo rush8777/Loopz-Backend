@@ -8,13 +8,45 @@ export const executionEnabled = (siteId) => env.GEO_EXECUTION_ENABLED && env.GEO
 const reviewKey = (rule) => rule.page + "\0" + rule.targetId;
 const reviewText = (target) => `Control: ${target.label} (${target.role}). ${target.description}`;
 const needsSemanticReview = (target) => hasRestrictedActionWording([target.label, target.description].join(" "));
+export const needsVisitorValue = (rule) => !!rule.valuePolicy?.startsWith("visitor_");
+export function validVisitorValue(rule, value) {
+    if (typeof value !== "string" || !value.trim() || value.length > 160 || /[\u0000-\u001f\u007f<>]/.test(value))
+        return false;
+    switch (rule.valuePolicy) {
+        case "visitor_text": return true;
+        case "visitor_number": return /^-?\d{1,12}(?:\.\d{1,8})?$/.test(value) && Number.isFinite(Number(value));
+        case "visitor_choice": return rule.allowedValues.includes(value);
+        case "visitor_checkbox": return value === "true" || value === "false";
+        default: return false;
+    }
+}
+export function executionValuePolicyReady(rule) {
+    switch (rule.valuePolicy) {
+        case "visitor_text":
+        case "visitor_number": return rule.operation === "type" && !rule.allowedValues.length;
+        case "visitor_choice": return rule.operation === "select" && rule.allowedValues.length > 0 && new Set(rule.allowedValues).size === rule.allowedValues.length;
+        case "visitor_checkbox": return rule.operation === "select" && !rule.allowedValues.length;
+        case "checkbox_state": return !rule.inputName && rule.operation === "select" && rule.allowedValues.length === 1 && ["true", "false"].includes(rule.allowedValues[0]);
+        default: return !rule.inputName && (["type", "select"].includes(rule.operation) ? rule.allowedValues.length === 1 : !rule.allowedValues.length);
+    }
+}
+export function executionInputsBound(draft) {
+    const normalize = (value) => value.trim().toLowerCase();
+    return draft.requiredInputs.every(name => draft.scope.some(rule => needsVisitorValue(rule) && executionValuePolicyReady(rule) &&
+        !!rule.inputName && normalize(rule.inputName) === normalize(name)));
+}
 function compatibleOperation(rule, target) {
     if (rule.operation === "navigate")
         return target.role === "link" && !!target.destination;
     if (rule.operation === "type")
         return target.role === "textbox";
-    if (rule.operation === "select")
+    if (rule.operation === "select") {
+        if (rule.valuePolicy === "visitor_checkbox" || rule.valuePolicy === "checkbox_state")
+            return target.role === "checkbox";
+        if (rule.valuePolicy === "visitor_choice")
+            return ["combobox", "option", "radio"].includes(target.role);
         return ["combobox", "option", "radio", "checkbox"].includes(target.role);
+    }
     return ["button", "tab", "menuitem", "combobox"].includes(target.role);
 }
 function reviewableOperation(rule, target) {
@@ -59,7 +91,7 @@ async function loadExecutionTarget(db, scope, rule) {
  * the publication transaction. The transaction rechecks every proof and revision. */
 export async function prepareExecutionReviews(db, scope, draft, provider, reserve) {
     const reviews = new Map();
-    if (!provider || !executionEnabled(scope.siteId) || draft.metadata.preconditions.length || draft.requiredInputs.length)
+    if (!provider || !executionEnabled(scope.siteId) || draft.metadata.preconditions.length || !executionInputsBound(draft))
         return reviews;
     const candidates = [];
     for (const rule of draft.scope) {
@@ -90,13 +122,13 @@ export async function prepareExecutionReviews(db, scope, draft, provider, reserv
     return reviews;
 }
 export async function reviewExecutionScope(db, scope, draft, reviews = new Map()) {
-    if (!executionEnabled(scope.siteId) || !draft.scope.length || draft.metadata.preconditions.length || draft.requiredInputs.length)
+    if (!executionEnabled(scope.siteId) || !draft.scope.length || draft.metadata.preconditions.length || !executionInputsBound(draft))
         return;
     const seen = new Set();
     const approved = [];
     for (const rule of draft.scope) {
         const key = reviewKey(rule);
-        if (seen.has(key) || (rule.operation === "type" || rule.operation === "select") && rule.allowedValues.length !== 1)
+        if (seen.has(key) || !executionValuePolicyReady(rule))
             return;
         seen.add(key);
         const found = await loadExecutionTarget(db, scope, rule);
@@ -119,6 +151,6 @@ export async function currentExecutionSkill(db, scope, selected, skill) {
 }
 export function operationFor(workflow, page, target) {
     const rule = workflow.scope.find(rule => rule.page === page.route && rule.targetId === target.id && rule.interfaceRevision === page.revision);
-    return rule && eligibleExecutionTarget(rule, target) ? rule : undefined;
+    return rule && executionValuePolicyReady(rule) && eligibleExecutionTarget(rule, target) ? rule : undefined;
 }
 //# sourceMappingURL=execution.js.map

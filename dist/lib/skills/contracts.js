@@ -21,9 +21,11 @@ const interactionScope = z.object({
     interfaceRevision: z.string().max(100).optional(),
     semanticReview: z.object({ basis: z.string().regex(/^[a-f0-9]{32}$/), quote: z.string().min(8).max(480) }).strict().optional(),
     allowedValues: z.array(bounded(160)).max(12).default([]),
+    valuePolicy: z.enum(["visitor_text", "visitor_number", "visitor_choice", "visitor_checkbox", "checkbox_state"]).optional(),
+    inputName: bounded(160).optional(),
 }).strict().superRefine((scope, ctx) => {
     const requiresValue = scope.operation === "type" || scope.operation === "select";
-    if (requiresValue !== (scope.allowedValues.length > 0)) {
+    if (!requiresValue && (scope.allowedValues.length || scope.valuePolicy || scope.inputName)) {
         ctx.addIssue({ code: "custom", path: ["allowedValues"], message: "Specify allowed values for text and option entry only" });
     }
 });
@@ -42,6 +44,12 @@ export const naturalLanguageSkill = z.object({
     scope: z.array(interactionScope).max(16).default([]),
     requiredInputs: z.array(bounded(160)).max(8).default([]),
     expectedOutcome: bounded(300),
+    evidence: z.object({
+        recording: z.object({ id: bounded(100), revision: z.number().int().nonnegative(), targets: z.number().int().min(0).max(20) }).strict().optional(),
+        proposals: z.array(z.object({ targetId: bounded(100).optional(), label: bounded(160), page: bounded(350).refine(path => path.startsWith("/") && !path.startsWith("//") && !path.includes("?")),
+            operation: z.enum(["click", "type", "select", "navigate"]).optional(), issue: bounded(200).optional(),
+            status: z.enum(["proposed", "semantic_review_required", "unavailable"]).optional() }).strict()).max(100),
+    }).strict().optional(),
     completionEvents: z.array(z.string().max(80).regex(/^[\w.:-]+$/u)).max(8).default([]),
     handoffConditions: z.array(bounded(160)).max(8).default([]),
 }).strict().refine(workflow => Buffer.byteLength(JSON.stringify(workflowPlanningContext(workflow))) <= 2400, {

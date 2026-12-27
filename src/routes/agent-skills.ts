@@ -90,6 +90,12 @@ export function registerAgentSkills(app: FastifyInstance, db: Db, provider: AiPr
     if (!await siteExists(request.params as Params)) return reply.code(404).send({ error: "site_not_found" });
     const draft = naturalLanguageSkill.safeParse(request.body);
     if (!draft.success) return reply.code(400).send({ error: "invalid_workflow", issues: draft.error.issues });
+    const evidence = draft.data.evidence?.recording;
+    if (evidence) {
+      const recording = await skillRecording(db, scope, request.user!.id, evidence.id);
+      if (!recording?.finished || recording.revision !== evidence.revision || recording.checkpoint.targets.length !== evidence.targets)
+        return reply.code(409).send({ error: "recording_revision_changed" });
+    }
     const id = await createWorkflowSkill(db, scope, draft.data);
     return reply.code(201).send({ id });
   });
@@ -103,6 +109,16 @@ export function registerAgentSkills(app: FastifyInstance, db: Db, provider: AiPr
     ]).safeParse(request.body);
     if (!input.success) return reply.code(400).send({ error: "invalid_workflow", issues: input.error.issues });
     const scope = { orgId, siteId };
+    if (input.data.action === "save" && input.data.draft.evidence?.recording) {
+      const evidence = input.data.draft.evidence.recording;
+      const [existing] = await db.select({ draft: agentSkills.workflowDraft }).from(agentSkills)
+        .where(and(skillScope(scope), eq(agentSkills.id, id), eq(agentSkills.draftRevision, input.data.draftRevision))).limit(1);
+      if (JSON.stringify(existing?.draft?.evidence?.recording) !== JSON.stringify(evidence)) {
+        const recording = await skillRecording(db, scope, request.user!.id, evidence.id);
+        if (!recording?.finished || recording.revision !== evidence.revision || recording.checkpoint.targets.length !== evidence.targets)
+          return reply.code(409).send({ error: "recording_revision_changed" });
+      }
+    }
     const [record] = input.data.action === "publish" && executionEnabled(siteId) ? await db.select({ draft: agentSkills.workflowDraft })
       .from(agentSkills).where(and(skillScope(scope), eq(agentSkills.id, id), eq(agentSkills.draftRevision, input.data.draftRevision))).limit(1) : [];
     const reviews = record?.draft?.mode === "execute" ? await prepareExecutionReviews(db, scope, record.draft, provider,

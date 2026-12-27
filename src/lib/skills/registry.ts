@@ -140,7 +140,7 @@ export async function mutateWorkflowSkill(db: DbExecutor, scope: KnowledgeScope,
   const contentHash = hashOf(workflowText(draft));
   const indexed = skill.contentHash === contentHash && skill.indexState === "ready";
   return update({
-    workflow: draft, metadata: draft.metadata, enabled: true, revision: randomUUID(), contentHash,
+    workflow: { ...draft, evidence: undefined }, metadata: draft.metadata, enabled: true, revision: randomUUID(), contentHash,
     indexState: indexed ? "ready" : "pending", embedding: indexed ? skill.embedding : null,
     embeddingKey: indexed ? skill.embeddingKey : null, leaseUntil: null, leaseId: null,
   });

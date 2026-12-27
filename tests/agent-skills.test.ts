@@ -4,7 +4,7 @@ import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { InjectOptions } from "fastify";
-import { agentSkills, guideCaptureCheckpoints, knowledgeDocuments, geoAgentConversations, geoAgentTurns, trackedUserProperties, trackedUsers } from "../src/db/schema.js";
+import { agentSkills, guideCaptureCheckpoints, interfacePages, knowledgeDocuments, geoAgentConversations, geoAgentTurns, trackedUserProperties, trackedUsers } from "../src/db/schema.js";
 import type { AiProvider } from "../src/lib/ai/providers/types.js";
 import type { KnowledgeEmbedder } from "../src/lib/knowledge/embeddings.js";
 import { agentTools } from "../src/lib/geoAgent/agent/tools.js";
@@ -163,7 +163,7 @@ describe("Agent skills", () => {
         expect(prompt).not.toContain("data-testid");
         return { text: JSON.stringify({ kind: "draft", metadata: { name: "Prepare invoice", description: "Prepare visible invoice fields",
           intentExamples: ["Prepare an invoice"], keywords: ["invoice"] }, instructions: "Open Invoice filter, then ask the visitor for a quantity.",
-          expectedOutcome: "Invoice details are ready for review.", inputs: [], handoff: ["The visitor enters the quantity."], controls: [0, 1, 2] }),
+          expectedOutcome: "Invoice details are ready for review.", inputs: ["Quantity"], handoff: ["The visitor reviews the quantity."], controls: [0] }),
         provider: "mock", model: "suggest", usage: { promptTokens: 300, completionTokens: 110, totalTokens: 410 } };
       });
       const guided = await send("POST", root + "/generate", { ...input, mode: "guide" });
@@ -172,20 +172,81 @@ describe("Agent skills", () => {
       const execute = await send("POST", root + "/generate", { ...input, mode: "execute" });
       expect(execute.statusCode, execute.body).toBe(200);
       const { draft, proposals } = execute.json();
-      expect(draft.scope).toEqual([{ page: "/billing", targetId: controls[0].id, operation: "click", allowedValues: [], interfaceRevision: expect.any(String) }]);
+      expect(draft.scope).toEqual([
+        { page: "/billing", targetId: controls[0].id, operation: "click", allowedValues: [], interfaceRevision: expect.any(String) },
+        { page: "/details", targetId: controls[1].id, operation: "type", allowedValues: [], valuePolicy: "visitor_text", inputName: "Quantity", interfaceRevision: expect.any(String) },
+      ]);
+      expect(draft.evidence.recording).toEqual({ id: recording.id, revision: 3, targets: 4 });
       expect(proposals).toEqual(expect.arrayContaining([
         expect.objectContaining({ label: "Unknown control", issue: expect.stringMatching(/could not be matched/) }),
-        expect.objectContaining({ label: "Quantity", issue: expect.stringMatching(/Keep this input manual/) }),
+        expect.objectContaining({ label: "Quantity", issue: expect.stringMatching(/Review the input policy/) }),
         expect.objectContaining({ label: "Submit order", issue: expect.stringMatching(/unavailable/) }),
       ]));
       const { id } = (await send("POST", root, draft)).json();
       const [created] = await list();
+      expect(created.draft.evidence).toEqual(draft.evidence);
       const publication = { action: "publish", draftRevision: created.draftRevision };
       expect((await send("PUT", root + "/" + id, publication)).statusCode).toBe(422);
       expect((await send("PUT", root + "/" + id, { ...publication, action: "save",
         draft: { ...draft, scope: [{ ...draft.scope[0], reviewed: true, interfaceRevision: randomUUID() }] } })).statusCode).toBe(200);
       expect((await send("PUT", root + "/" + id, { ...publication, draftRevision: (await list())[0].draftRevision })).statusCode).toBe(422);
+      expect((await send("PUT", root + "/" + id, { action: "save", draftRevision: (await list())[0].draftRevision,
+        draft: { ...draft, scope: draft.scope.map((entry: object) => ({ ...entry, reviewed: true })) } })).statusCode).toBe(200);
+      expect((await send("PUT", root + "/" + id, { action: "publish", draftRevision: (await list())[0].draftRevision })).statusCode).toBe(200);
+      const published = (await list())[0];
+      expect(published.workflow.scope[1]).toMatchObject({ valuePolicy: "visitor_text", inputName: "Quantity", reviewed: true });
+      expect(published.workflow.evidence).toBeUndefined();
+      expect(published.draft.evidence.recording.targets).toBe(4);
       expect(generate).toHaveBeenCalledTimes(2);
+
+      // Exercise actual visitor authorization and the claim lifecycle using the
+      // published revision. Seed only the verified plan, not an execution permission.
+      expect(await processSkillIndex(ctx.db, null, signal)).toBe(true);
+      const widget = (await send("POST", "/experiences", { kind: "widget", widgetType: "geo_agent", name: "Geo", builderMode: "geo_agent" })).json();
+      widget.draftVersion.definition.geoAgent.skillIds = [id];
+      widget.draftVersion.definition.geoAgent.guidance = { enabled: true, collapseOnStart: true, reopenOnEnd: true };
+      expect((await send("PATCH", "/experiences/" + widget.id, { definition: widget.draftVersion.definition, revision: widget.draftVersion.revision })).statusCode).toBe(200);
+      expect((await publish(widget.id)).statusCode).toBe(200);
+      const url = origin + "/details";
+      const route = `/public/sites/${publicId}/geo-agent/${widget.id}`;
+      const session = await ctx.app.inject({ method: "POST", url: route + "/session", headers: { origin }, payload: { url } });
+      expect(session.statusCode, session.body).toBe(200);
+      const visitorHeaders = { origin, authorization: "Bearer " + session.json().token };
+      const visit = (method: InjectOptions["method"], path: string, payload?: object) =>
+        ctx.app.inject({ method, url: route + path + "?url=" + encodeURIComponent(url), headers: visitorHeaders, payload });
+      const conversation = await visit("POST", "/conversations");
+      expect(conversation.statusCode, conversation.body).toBe(201);
+      const conversationId = conversation.json().conversationId;
+      const path = "/conversations/" + conversationId;
+      const [page] = await ctx.db.select().from(interfacePages).where(eq(interfacePages.route, "/details"));
+      const consent = await visit("POST", path + "/screen-access", { revision: page.revision });
+      expect(consent.statusCode, consent.body).toBe(200);
+      const taskId = randomUUID();
+      await ctx.db.update(geoAgentConversations).set({ adaptiveTask: { schemaVersion: 1, id: taskId, goal: "Enter quantity", step: 0, revision: 1,
+        expiresAt: Date.now() + 60_000, status: "ready",
+        plan: { kind: "workflow", execution: { id, revision: published.revision },
+          steps: [{ page: page.id, revision: page.revision!, control: controls[1].id, instruction: "Enter quantity", completion: { type: "local_value" } }] } } })
+        .where(eq(geoAgentConversations.id, conversationId));
+      const task = (event: string, extra: object = {}) => visit("POST", path + "/task", { event, taskId, ...extra });
+      const accepted = await task("accept", { executionConsent: true });
+      expect(accepted.statusCode, accepted.body).toBe(200);
+      const state = accepted.json();
+      expect(state).toMatchObject({ automatic: false, canConfirm: false, clarification: { input: { type: "text" } } });
+      expect((await task("claim_operation", { revision: state.revision })).statusCode).toBe(409);
+      const clarification = { revision: state.revision, clarificationId: state.clarification.id, choice: "visitor" };
+      expect((await task("clarify", { ...clarification, value: "<invalid>" })).statusCode).toBe(400);
+      const provided = await task("clarify", { ...clarification, value: "42" });
+      expect(provided.statusCode, provided.body).toBe(200);
+      expect(provided.json()).toMatchObject({ automatic: true, canConfirm: false });
+      const claimed = await task("claim_operation", { revision: provided.json().revision });
+      expect(claimed.statusCode, claimed.body).toBe(200);
+      expect(claimed.json()).toMatchObject({ action: "type", value: "42", completion: "local_value" });
+      expect((await task("claim_operation", { revision: provided.json().revision })).statusCode).toBe(409);
+      const savedTask = (await ctx.db.select().from(geoAgentConversations).where(eq(geoAgentConversations.id, conversationId)))[0].adaptiveTask;
+      expect(savedTask?.pendingValue).toBeUndefined();
+      const verified = await task("operation_result", { revision: provided.json().revision, operationId: claimed.json().id, outcome: "verified" });
+      expect(verified.statusCode, verified.body).toBe(200);
+      expect(verified.json().status).toBe("completed");
     } finally {
       env.GUIDE_CAPTURE_ENABLED = previousCapture;
       env.GEO_EXECUTION_ENABLED = previousExecution;
@@ -251,11 +312,14 @@ describe("Agent skills", () => {
     expect(await list()).toEqual([]);
   });
 
-  it("keeps Execute drafts unpublished and rejects cross-origin paths and unbounded text scope", async () => {
+  it("allows incomplete input drafts but rejects publication and cross-origin paths", async () => {
     const draft = { metadata, mode: "execute", instructions: "Filter invoices.", expectedOutcome: "Filtered invoices are shown" };
     const path = "/agent-skills/workflows";
     expect((await send("POST", path, { ...draft, pages: ["//outside.test"] })).statusCode).toBe(400);
-    expect((await send("POST", path, { ...draft, scope: [{ operation: "type", targetId: "search", page: "/billing" }] })).statusCode).toBe(400);
+    const incomplete = await send("POST", path, { ...draft, scope: [{ operation: "type", targetId: "search", page: "/billing" }] });
+    expect(incomplete.statusCode).toBe(201);
+    const record = (await list()).find((item: { id: string }) => item.id === incomplete.json().id);
+    expect((await send("PUT", `${path}/${record.id}`, { action: "publish", draftRevision: record.draftRevision })).statusCode).toBe(422);
     expect((await send("POST", path, draft)).statusCode).toBe(201);
     const [created] = await list();
     expect((await send("PUT", `${path}/${created.id}`, { action: "publish", draftRevision: created.draftRevision })).statusCode).toBe(422);

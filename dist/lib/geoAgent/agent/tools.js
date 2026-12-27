@@ -243,16 +243,17 @@ export function agentTools(options, signal) {
                     const reviewedInteractions = workflow.mode === "execute" ? workflow.scope.flatMap(rule => {
                         const targetPage = catalog.find(item => item.route === rule.page);
                         const target = targetPage?.definition.elements.find(element => element.id === rule.targetId);
-                        if (!targetPage || !target || !eligibleHighlight({ page: targetPage, element: target }) || !operationFor(workflow, targetPage, target) ||
-                            ["select", "type"].includes(rule.operation) && rule.allowedValues.length !== 1)
+                        if (!targetPage || !target || !eligibleHighlight({ page: targetPage, element: target }) || !operationFor(workflow, targetPage, target))
                             return [];
                         return [{ element: elements.add(pageRef(targetPage) + "/" + target.id, { page: targetPage, element: target }),
                                 label: target.label, page: targetPage.route, operation: rule.operation,
-                                ...(rule.allowedValues.length === 1 && { approvedValue: rule.allowedValues[0] }) }];
+                                ...(rule.valuePolicy?.startsWith("visitor_") ? { requiresVisitorValue: true, valuePolicy: rule.valuePolicy } : { approvedValue: rule.allowedValues[0] }) }];
                     }) : [];
                     const executionFact = access.canStart && reviewedInteractions.length ? `${name}: ${reviewedInteractions.map(item => {
                         if (item.operation === "navigate")
                             return `open “${item.label}”`;
+                        if (!("approvedValue" in item))
+                            return `request the visitor’s value for “${item.label}”`;
                         if (item.operation === "select")
                             return `select “${item.approvedValue}” in “${item.label}”`;
                         if (item.operation === "type")
@@ -384,7 +385,7 @@ export function agentTools(options, signal) {
         actionEvidence.set(plan.evidence, { type: "start_task", target: reference });
         return { ref: reference, evidence: plan.evidence, instruction: plan.instruction };
     });
-    register("plan_workflow", "Build a bounded workflow from approved control references in order. For a temporary control supply its exact knowledgeEvidence reference as knowledge. Set reveal to a verified dependent control (next step or final completion evidence) named in the approved description or parent relationship. For a specific option or tab, selected:true verifies selection. Use an Execute Skill reference as skill only when the visitor asks Geo to act and the workflow matches. Set expanded:true for a verified expandable control. For an Execute input step, set confirmValue:true if it is unclear whether the visitor wants the Skill’s approved fixed value or to supply their own manually. For a terminal read-only review use reviewPage (approved page ref) with the last navigation link, even if its destination is not registered; only visitor-controlled arrival can confirm that page. For Guide-only numeric inputs use visitorValue with the exact visitor-supplied number and valueSkill for its approved input control. Never use visitorValue for Execute. Partial steps request fresh observation.", z.object({ steps: z.array(z.object({ element: ref, knowledge: ref.optional(), reveal: ref.optional(), selected: z.boolean().optional(), expanded: z.boolean().optional(), confirmValue: z.boolean().optional(), valueSkill: ref.optional(), visitorValue: z.string().max(20).optional() }).strict()).min(1).max(6), partial: z.boolean().optional(), skill: ref.optional(), reviewPage: ref.optional() }).strict(), "interface", "prepare", async (input) => {
+    register("plan_workflow", "Build a bounded workflow from approved control references in order. For a temporary control supply its exact knowledgeEvidence reference as knowledge. Set reveal to a verified dependent control (next step or final completion evidence) named in the approved description or parent relationship. For a specific option or tab, selected:true verifies selection. Use an Execute Skill reference as skill only when the visitor asks Geo to act and the workflow matches. Set expanded:true for a verified expandable control. For visitor-value Execute input policies, Geo asks the visitor at runtime; never invent or pass a value. For an Execute fixed input step, set confirmValue:true if it is unclear whether the visitor wants the Skill’s approved fixed value or to supply their own manually. For a terminal read-only review use reviewPage (approved page ref) with the last navigation link, even if its destination is not registered; only visitor-controlled arrival can confirm that page. For Guide-only numeric inputs use visitorValue with the exact visitor-supplied number and valueSkill for its approved input control. Never use visitorValue for Execute. Partial steps request fresh observation.", z.object({ steps: z.array(z.object({ element: ref, knowledge: ref.optional(), reveal: ref.optional(), selected: z.boolean().optional(), expanded: z.boolean().optional(), confirmValue: z.boolean().optional(), valueSkill: ref.optional(), visitorValue: z.string().max(20).optional() }).strict()).min(1).max(6), partial: z.boolean().optional(), skill: ref.optional(), reviewPage: ref.optional() }).strict(), "interface", "prepare", async (input) => {
         if (!access.canStart || !page)
             return errors("workflow_unavailable");
         const selected = input.steps.map(step => elements.get(step.element));
@@ -424,7 +425,7 @@ export function agentTools(options, signal) {
             const valueReference = valueSkill?.workflow?.mode === "execute" ? { id: valueSkill.id, revision: valueSkill.versionId } : undefined;
             const valueWorkflow = valueReference && await currentExecutionSkill(db, scope, config.skillIds, valueReference);
             const valueRule = valueWorkflow && !temporary && operationFor(valueWorkflow, target.page, target.element);
-            if (input.steps[i].valueSkill && (!valueReference || !valueRule || !["type", "select"].includes(valueRule.operation) || valueRule.allowedValues.length !== 1 || execution))
+            if (input.steps[i].valueSkill && (!valueReference || !valueRule || !["type", "select"].includes(valueRule.operation) || valueRule.valuePolicy?.startsWith("visitor_") || valueRule.allowedValues.length !== 1 || execution))
                 return errors("unverified_transition");
             const visitorValue = input.steps[i].visitorValue;
             if (visitorValue !== undefined && (!valueReference || !valueRule || valueRule.operation !== "type" || execution || temporary ||
@@ -468,7 +469,7 @@ export function agentTools(options, signal) {
             else if (input.steps[i].expanded && ["button", "combobox", "menuitem"].includes(target.element.role)) {
                 completion = { type: "expanded" };
             }
-            else if (rule && ["type", "select"].includes(rule.operation) && rule.allowedValues.length === 1) {
+            else if (rule && ["type", "select"].includes(rule.operation)) {
                 completion = { type: "local_value" };
             }
             else if (input.partial && !next && ["button", "menuitem", "tab", "combobox", "link", "option", "checkbox", "radio", "switch"].includes(target.element.role)) {

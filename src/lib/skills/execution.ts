@@ -19,10 +19,40 @@ const reviewText = (target: InterfaceElement) => `Control: ${target.label} (${ta
 const needsSemanticReview = (target: InterfaceElement) => hasRestrictedActionWording([target.label, target.description].join(" "));
 type ExecutionReviews = Map<string, NonNullable<ExecutionScope["semanticReview"]>>;
 
+export const needsVisitorValue = (rule: ExecutionScope) => !!rule.valuePolicy?.startsWith("visitor_");
+export function validVisitorValue(rule: ExecutionScope, value: unknown): value is string {
+  if (typeof value !== "string" || !value.trim() || value.length > 160 || /[\u0000-\u001f\u007f<>]/.test(value)) return false;
+  switch (rule.valuePolicy) {
+    case "visitor_text": return true;
+    case "visitor_number": return /^-?\d{1,12}(?:\.\d{1,8})?$/.test(value) && Number.isFinite(Number(value));
+    case "visitor_choice": return rule.allowedValues.includes(value);
+    case "visitor_checkbox": return value === "true" || value === "false";
+    default: return false;
+  }
+}
+export function executionValuePolicyReady(rule: ExecutionScope) {
+  switch (rule.valuePolicy) {
+    case "visitor_text": case "visitor_number": return rule.operation === "type" && !rule.allowedValues.length;
+    case "visitor_choice": return rule.operation === "select" && rule.allowedValues.length > 0 && new Set(rule.allowedValues).size === rule.allowedValues.length;
+    case "visitor_checkbox": return rule.operation === "select" && !rule.allowedValues.length;
+    case "checkbox_state": return !rule.inputName && rule.operation === "select" && rule.allowedValues.length === 1 && ["true", "false"].includes(rule.allowedValues[0]);
+    default: return !rule.inputName && (["type", "select"].includes(rule.operation) ? rule.allowedValues.length === 1 : !rule.allowedValues.length);
+  }
+}
+export function executionInputsBound(draft: NaturalLanguageSkill) {
+  const normalize = (value: string) => value.trim().toLowerCase();
+  return draft.requiredInputs.every(name => draft.scope.some(rule => needsVisitorValue(rule) && executionValuePolicyReady(rule) &&
+    !!rule.inputName && normalize(rule.inputName) === normalize(name)));
+}
+
 function compatibleOperation(rule: ExecutionScope, target: InterfaceElement) {
   if (rule.operation === "navigate") return target.role === "link" && !!target.destination;
   if (rule.operation === "type") return target.role === "textbox";
-  if (rule.operation === "select") return ["combobox", "option", "radio", "checkbox"].includes(target.role);
+  if (rule.operation === "select") {
+    if (rule.valuePolicy === "visitor_checkbox" || rule.valuePolicy === "checkbox_state") return target.role === "checkbox";
+    if (rule.valuePolicy === "visitor_choice") return ["combobox", "option", "radio"].includes(target.role);
+    return ["combobox", "option", "radio", "checkbox"].includes(target.role);
+  }
   return ["button", "tab", "menuitem", "combobox"].includes(target.role);
 }
 
@@ -67,7 +97,7 @@ async function loadExecutionTarget(db: DbExecutor, scope: KnowledgeScope, rule: 
 export async function prepareExecutionReviews(db: DbExecutor, scope: KnowledgeScope, draft: NaturalLanguageSkill, provider: AiProvider | null,
   reserve: () => Promise<((usage: AiGenerateResult["usage"]) => Promise<void>) | undefined>) {
   const reviews: ExecutionReviews = new Map();
-  if (!provider || !executionEnabled(scope.siteId) || draft.metadata.preconditions.length || draft.requiredInputs.length) return reviews;
+  if (!provider || !executionEnabled(scope.siteId) || draft.metadata.preconditions.length || !executionInputsBound(draft)) return reviews;
   const candidates = [];
   for (const rule of draft.scope) {
     const found = rule.reviewed && await loadExecutionTarget(db, scope, rule);
@@ -95,12 +125,12 @@ export async function prepareExecutionReviews(db: DbExecutor, scope: KnowledgeSc
 }
 
 export async function reviewExecutionScope(db: DbExecutor, scope: KnowledgeScope, draft: NaturalLanguageSkill, reviews: ExecutionReviews = new Map()) {
-  if (!executionEnabled(scope.siteId) || !draft.scope.length || draft.metadata.preconditions.length || draft.requiredInputs.length) return;
+  if (!executionEnabled(scope.siteId) || !draft.scope.length || draft.metadata.preconditions.length || !executionInputsBound(draft)) return;
   const seen = new Set<string>();
   const approved: ExecutionScope[] = [];
   for (const rule of draft.scope) {
     const key = reviewKey(rule);
-    if (seen.has(key) || (rule.operation === "type" || rule.operation === "select") && rule.allowedValues.length !== 1) return;
+    if (seen.has(key) || !executionValuePolicyReady(rule)) return;
     seen.add(key);
     const found = await loadExecutionTarget(db, scope, rule);
     if (!found || rule.interfaceRevision && rule.interfaceRevision !== found.page.revision) return;
@@ -122,5 +152,5 @@ export async function currentExecutionSkill(db: DbExecutor, scope: KnowledgeScop
 
 export function operationFor(workflow: NaturalLanguageSkill, page: { route: string; revision: string }, target: InterfaceElement) {
   const rule = workflow.scope.find(rule => rule.page === page.route && rule.targetId === target.id && rule.interfaceRevision === page.revision);
-  return rule && eligibleExecutionTarget(rule, target) ? rule : undefined;
+  return rule && executionValuePolicyReady(rule) && eligibleExecutionTarget(rule, target) ? rule : undefined;
 }
