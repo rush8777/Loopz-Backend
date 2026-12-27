@@ -30,10 +30,12 @@ describe("Agent skills", () => {
   let publicId: string;
   let headers: { authorization: string };
   const generate = vi.fn<AiProvider["generate"]>();
+  const agentTurn = vi.fn(scriptedGeoTurn);
 
   beforeEach(async () => {
     generate.mockReset();
-    ctx = await createTestApp({ aiProvider: { name: "mock", model: "suggest", generate, agentTurn: scriptedGeoTurn }, knowledgeEmbedder: null });
+    agentTurn.mockClear();
+    ctx = await createTestApp({ aiProvider: { name: "mock", model: "suggest", generate, agentTurn }, knowledgeEmbedder: null });
     const owner = await signup(ctx.app);
     orgId = owner.org.id;
     headers = { authorization: `Bearer ${owner.accessToken}` };
@@ -326,6 +328,96 @@ describe("Agent skills", () => {
       const result = await task("operation_result", { revision: accepted.json().revision, operationId: claimed.json().id, outcome: "verified" });
       expect(result.statusCode, result.body).toBe(200);
       expect(result.json().status).toBe("paused");
+    } finally {
+      [env.GEO_EXECUTION_ENABLED, env.GEO_EXECUTION_V2_ENABLED, env.GEO_EXECUTION_SITE_IDS] = previous;
+    }
+  });
+
+  it("progresses a Skill-independent workflow across approved pages without another model turn", async () => {
+    const previous = [env.GEO_EXECUTION_ENABLED, env.GEO_EXECUTION_V2_ENABLED, env.GEO_EXECUTION_SITE_IDS] as const;
+    env.GEO_EXECUTION_ENABLED = true; env.GEO_EXECUTION_V2_ENABLED = true; env.GEO_EXECUTION_SITE_IDS = [siteId];
+    try {
+      const firstRoute = "/invoices", lastRoute = "/results";
+      const field = (label: string, selector: string) => ({ id: randomUUID(), label, role: "textbox", selectors: [`[data-testid="${selector}"]`], description: "Filters displayed results.", category: "Controls", readable: true });
+      const first = field("Invoice search", "invoice-search"), last = field("Result search", "result-search");
+      const link = { ...field("Billing results", "billing-results"), role: "link", destination: lastRoute, description: "Opens the results page." };
+      async function approvePage(route: string, elements: object[]) {
+        const registered = await send("POST", "/knowledge/interface/pages", { name: route, route, url: origin + route });
+        expect(registered.statusCode, registered.body).toBe(201);
+        const path = "/knowledge/interface/pages/" + registered.json().page.id;
+        const page = (await send("GET", path)).json().page;
+        const edited = await send("PATCH", path, { version: page.version, draft: { ...page.draft, liveEnabled: true, elements } });
+        expect(edited.statusCode, edited.body).toBe(200);
+        expect((await send("POST", path + "/approve", { version: edited.json().page.version })).statusCode).toBe(200);
+        return (await send("GET", path)).json().page;
+      }
+      const end = await approvePage(lastRoute, [last]);
+      const start = await approvePage(firstRoute, [first, link]);
+      const rule = (page: typeof start, target: typeof first, operation: "type" | "navigate") => ({
+        siteId, pageId: page.id, risk: "low", rule: { page: page.route, targetId: target.id, interfaceRevision: page.revision, operation, allowedValues: [],
+          ...(operation === "type" && { valuePolicy: "visitor_text", inputName: target.label }) },
+      });
+      const policy = await send("PUT", "/knowledge/interface/execution-policy", { revision: null, policy: { enabled: true,
+        controls: [rule(start, first, "type"), rule(start, link, "navigate"), rule(end, last, "type")], denied: [] } });
+      expect(policy.statusCode, policy.body).toBe(200);
+      const widget = (await send("POST", "/experiences", { kind: "widget", widgetType: "geo_agent", name: "Geo", builderMode: "geo_agent" })).json();
+      widget.draftVersion.definition.geoAgent.skillIds = [];
+      widget.draftVersion.definition.geoAgent.guidance = { enabled: true, collapseOnStart: true, reopenOnEnd: true };
+      expect((await send("PATCH", "/experiences/" + widget.id, { definition: widget.draftVersion.definition, revision: widget.draftVersion.revision })).statusCode).toBe(200);
+      expect((await publish(widget.id)).statusCode).toBe(200);
+      const root = `/public/sites/${publicId}/geo-agent/${widget.id}`;
+      const session = await ctx.app.inject({ method: "POST", url: root + "/session", headers: { origin }, payload: { url: origin + firstRoute } });
+      expect(session.statusCode, session.body).toBe(200);
+      const visitor = { origin, authorization: "Bearer " + session.json().token };
+      let route = firstRoute;
+      const visit = (method: InjectOptions["method"], endpoint: string, payload?: object) => ctx.app.inject({ method, url: root + endpoint + "?url=" + encodeURIComponent(origin + route), headers: visitor, payload });
+      const conversation = await visit("POST", "/conversations");
+      expect(conversation.statusCode, conversation.body).toBe(201);
+      const conversationId = conversation.json().conversationId, endpoint = "/conversations/" + conversationId;
+      const message = await visit("POST", endpoint + "/messages", { requestId: randomUUID(), question: "Set Invoice search to Acme, open Billing results, set Result search to Summary." });
+      expect(message.statusCode, message.body).toBe(200);
+      const row = (await ctx.db.select().from(geoAgentConversations).where(eq(geoAgentConversations.id, conversationId)))[0];
+      expect(row.adaptiveTask?.plan).toMatchObject({ kind: "workflow", execution: { policy: true }, steps: [
+        { control: first.id }, { control: link.id, completion: { type: "route", destination: end.id } }, { control: last.id },
+      ] });
+      const taskId = row.adaptiveTask!.id;
+      const task = (event: string, payload: object = {}) => visit("POST", endpoint + "/task", { event, taskId, ...payload });
+      const consent = await visit("POST", endpoint + "/screen-access", { revision: start.revision, scope: "site" });
+      expect(consent.statusCode, consent.body).toBe(200);
+      const accepted = await task("accept", { executionConsent: true });
+      expect(accepted.statusCode, accepted.body).toBe(200);
+      const at = performance.now();
+      const modelCalls = agentTurn.mock.calls.length;
+      expect(modelCalls).toBeGreaterThan(0);
+      const claim = async (revision: number) => {
+        const result = await task("claim_operation", { revision });
+        expect(result.statusCode, result.body).toBe(200);
+        return result.json();
+      };
+      const outcome = async (revision: number, operationId: string) => {
+        const result = await task("operation_result", { revision, operationId, outcome: "verified" });
+        expect(result.statusCode, result.body).toBe(200);
+        return result.json();
+      };
+      const initial = await claim(accepted.json().revision);
+      expect(initial).toMatchObject({ action: "type", value: "Acme" });
+      const next = await outcome(accepted.json().revision, initial.id);
+      const navigation = await claim(next.revision);
+      expect(navigation).toMatchObject({ action: "navigate" });
+      route = lastRoute;
+      const arrived = await task("arrive", { revision: next.revision });
+      expect(arrived.statusCode, arrived.body).toBe(200);
+      expect(arrived.json()).toMatchObject({ automatic: true });
+      const final = await claim(arrived.json().revision);
+      expect(final).toMatchObject({ action: "type", value: "Summary" });
+      const completed = await outcome(arrived.json().revision, final.id);
+      expect(completed.status).toBe("completed");
+      // Only the initial chat request may invoke reasoning. No task progression
+      // may create a new turn, and no user-visible completion precedes proof.
+      const turns = await ctx.db.select().from(geoAgentTurns).where(eq(geoAgentTurns.conversationId, conversationId));
+      expect(turns).toHaveLength(1);
+      expect(agentTurn).toHaveBeenCalledTimes(modelCalls);
+      process.stdout.write("ERP API progression (scripted model, simulated browser outcomes): " + JSON.stringify({ steps: 3, progressionMs: Math.round(performance.now() - at), chatTurns: turns.length, planningModelCalls: modelCalls, progressionModelCalls: 0 }) + "\n");
     } finally {
       [env.GEO_EXECUTION_ENABLED, env.GEO_EXECUTION_V2_ENABLED, env.GEO_EXECUTION_SITE_IDS] = previous;
     }
