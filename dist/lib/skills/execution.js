@@ -155,20 +155,24 @@ export function operationFor(workflow, page, target) {
 }
 /** Extract only explicit, uniquely named visitor assignments. Never infer a
  * value from the model's workflow instruction or a previous demonstration. */
-export function explicitVisitorValue(rule, request, name) {
+export function explicitVisitorValue(rule, request, name, otherNames = []) {
     if (!needsVisitorValue(rule) || !name.trim() || request.length > 4000 ||
-        /\?|\b(?:or|maybe|perhaps|instead|unless|if|not|never|don't|do not|rather)\b/i.test(request))
+        /\b(?:or|maybe|perhaps|instead|unless|if|not|never|don't|do not|rather)\b/i.test(request))
         return;
-    const escaped = name.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const field = `(?<![\\p{L}\\p{N}_])(?:the\\s+)?${escaped}(?![\\p{L}\\p{N}_])`;
+    if (request.includes("?") && !/^\s*(?:can|could|would) you\b[^?]*\?\s*$/i.test(request))
+        return;
+    request = request.replace(/\?\s*$/, "");
+    const escape = (name) => name.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const field = `(?<![\\p{L}\\p{N}_])(?:the\\s+)?${escape(name)}(?![\\p{L}\\p{N}_])`;
     // Bound an unquoted value to a clause; longer or unclear phrasing is clarified.
-    const value = `(?:"([^"\\r\\n]{1,160})"|'([^'\\r\\n]{1,160})'|([\\p{L}\\p{N}_.+@-]+(?: +[\\p{L}\\p{N}_.+@-]+){0,5}))`;
-    const end = `(?=\\s*(?:[,;.!]|$|\\band\\s+(?:set|enter|select|choose|check|uncheck)\\b))`;
+    const value = `(?:"([^"\\r\\n]{1,160})"|'([^'\\r\\n]{1,160})'|([\\p{L}\\p{N}_.+@-]+(?: +(?!and\\b|then\\b)[\\p{L}\\p{N}_.+@-]+){0,5}))`;
+    const next = otherNames.filter(Boolean).map(escape).join("|");
+    const end = `(?=\\s*(?:[,;.!]|$|\\band\\s+(?:set|enter|select|choose|check|uncheck)\\b${next ? `|\\band\\s+(?:${next})\\s*(?:[:=]|to\\b|as\\b)` : ""}))`;
     const assignments = [
         new RegExp(`${field}\\s*(?:[:=]|\\bto\\b|\\bas\\b)\\s*${value}${end}`, "giu"),
         new RegExp(`\\b(?:enter|select|choose|type)\\s+${value}\\s+(?:in|for|into)\\s+${field}${end}`, "giu"),
     ];
-    const candidates = assignments.flatMap(pattern => [...request.matchAll(pattern)].map(match => match[1] ?? match[2] ?? match[3]));
+    const candidates = assignments.flatMap(pattern => [...request.matchAll(pattern)].map(match => match[1] ?? match[2] ?? match[3]?.replace(/\.$/, "")));
     if (rule.valuePolicy === "visitor_checkbox") {
         const actions = new RegExp(`\\b(check|uncheck)\\s+${field}${end}`, "giu");
         for (const match of request.matchAll(actions))

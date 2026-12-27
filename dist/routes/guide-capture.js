@@ -9,6 +9,7 @@ import { sendEntitlementError } from "../lib/entitlements/http.js";
 import { DraftWriteError, saveExperienceDraft } from "../lib/experiences/draftWrites.js";
 import { isPendingGuideCapture } from "../lib/experiences/guideCaptureContract.js";
 import { captureApplyRequestSchema, captureCheckpointSchema, captureCheckpointWriteSchema, captureCompileRequestSchema, capturePlanRequestSchema, capturePreviewTicket, compileCapturedGuide, matchesCaptureTicket, parseCapturePlan, requestCapturePlan } from "../lib/experiences/guideCapture.js";
+import { recordedDraftControl, registerRecordedControlsInTransaction } from "../lib/skills/recordingInterface.js";
 import { guideDefinitionSchema } from "../lib/experiences/validation.js";
 const base = "/public/experience-editor/:sessionId/guide-capture";
 export function registerGuideCaptureRoutes(app, db, provider, validateAccess) {
@@ -82,9 +83,15 @@ export function registerGuideCaptureRoutes(app, db, provider, validateAccess) {
         const finished = await runEntitlementTransaction(db, async (tx) => {
             await assertSubscriptionActive(tx, context.site.orgId);
             const [saved] = await tx.update(guideCaptureCheckpoints).set({ finished: true, revision: input.data.checkpointRevision + 1 })
-                .where(and(eq(guideCaptureCheckpoints.experienceId, context.experience.id), eq(guideCaptureCheckpoints.editorSessionId, context.session.id), eq(guideCaptureCheckpoints.revision, input.data.checkpointRevision), eq(guideCaptureCheckpoints.finished, false), eq(guideCaptureCheckpoints.recordingPurpose, "skill_demonstration"))).returning({ revision: guideCaptureCheckpoints.revision });
+                .where(and(eq(guideCaptureCheckpoints.experienceId, context.experience.id), eq(guideCaptureCheckpoints.editorSessionId, context.session.id), eq(guideCaptureCheckpoints.revision, input.data.checkpointRevision), eq(guideCaptureCheckpoints.finished, false), eq(guideCaptureCheckpoints.recordingPurpose, "skill_demonstration"))).returning({ revision: guideCaptureCheckpoints.revision, checkpoint: guideCaptureCheckpoints.checkpoint });
             if (!saved)
                 return false;
+            const recording = captureCheckpointSchema.parse(saved.checkpoint);
+            const candidates = recording.targets.flatMap(item => {
+                const control = recordedDraftControl(item);
+                return control ? [control] : [];
+            });
+            await registerRecordedControlsInTransaction(tx, { orgId: context.site.orgId, siteId: context.site.id }, { id: context.experience.id, owner: context.session.dashboardUserId, revision: saved.revision }, candidates);
             await tx.update(experienceEditorSessions).set({ revokedAt: new Date() }).where(eq(experienceEditorSessions.id, context.session.id));
             return true;
         });

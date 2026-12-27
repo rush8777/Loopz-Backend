@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { env } from "../src/config.js";
-import { experienceEditorSessions, guideCaptureCheckpoints } from "../src/db/schema.js";
+import { experienceEditorSessions, guideCaptureCheckpoints, interfacePages } from "../src/db/schema.js";
 import { capturePlanSchema, parseCapturePlan } from "../src/lib/experiences/guideCapture.js";
 import { onsiteDocumentFromBuilder } from "../src/lib/experiences/onsiteDocument.js";
 import { createTestApp, signup } from "./helpers.js";
@@ -150,7 +150,8 @@ describe("guide capture editor API", () => {
     const request = (method: "GET" | "POST" | "PUT", suffix = "", payload?: object, session = first) =>
       all.app.inject({ method, url: session.editor + "/guide-capture" + suffix, headers: session.editorHeaders, payload });
     expect((await request("GET")).json()).toMatchObject({ recordingPurpose: "skill_demonstration", checkpointRevision: 0 });
-    const data = { checkpointRevision: 0, mode: "navigate", targets, observations: [
+    const skillTargets = targets.map(item => ({ ...item, target: { ...item.target, role: item.id === "details" ? "textbox" : "button" } }));
+    const data = { checkpointRevision: 0, mode: "navigate", targets: skillTargets, observations: [
       { type: "route", sequence: 1, from: "/invoices", to: "/invoices/new" },
     ] };
     expect((await request("PUT", "", { ...data, workflow: { stage: "capture", prompt: "", draftRevision: 1 } })).statusCode).toBe(409);
@@ -168,18 +169,29 @@ describe("guide capture editor API", () => {
     expect(generate).not.toHaveBeenCalled();
     expect((await request("POST", "/finish", { checkpointRevision: 0 })).statusCode).toBe(409);
     const resumed = await all.open(id);
-    expect((await request("GET", "", undefined, resumed)).json()).toMatchObject({ targets, observations: data.observations, checkpointRevision: 1 });
+    expect((await request("GET", "", undefined, resumed)).json()).toMatchObject({ targets: skillTargets, observations: data.observations, checkpointRevision: 1 });
     expect((await request("POST", "/finish", { checkpointRevision: 1 })).statusCode).toBe(401);
     expect((await request("POST", "/finish", { checkpointRevision: 1 }, resumed)).statusCode).toBe(204);
     expect((await request("GET", "", undefined, resumed)).statusCode).toBe(401);
     expect((await request("PUT", "", { ...data, checkpointRevision: 2 }, resumed)).statusCode).toBe(401);
     const [checkpoint] = await all.db.select().from(guideCaptureCheckpoints).where(eq(guideCaptureCheckpoints.experienceId, id));
-    expect(checkpoint).toMatchObject({ finished: true, revision: 2, checkpoint: { targets, observations: data.observations } });
+    expect(checkpoint).toMatchObject({ finished: true, revision: 2, checkpoint: { targets: skillTargets, observations: data.observations } });
+    const drafts = await all.db.select().from(interfacePages);
+    expect(drafts.map(page => page.route).sort()).toEqual(["/invoices", "/invoices/new"]);
+    expect(drafts.every(page => page.active === null && page.revision === null && !page.draft.liveEnabled)).toBe(true);
+    expect(drafts.flatMap(page => page.draft.elements)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ label: "New invoice", readable: false }),
+      expect.objectContaining({ label: "Invoice details", readable: false }),
+      expect.objectContaining({ label: "Save invoice", readable: false }),
+    ]));
+    expect(generate).not.toHaveBeenCalled();
     const recording = await all.app.inject({ method: "GET", url: all.root + "/agent-skills/workflows/recordings/" + id, headers: all.headers });
     expect(recording.json()).toEqual({ revision: 2, targets: 3, finished: true });
     const reopened = await all.open(id);
-    expect((await request("GET", "", undefined, reopened)).json()).toMatchObject({ targets, checkpointRevision: 2 });
+    expect((await request("GET", "", undefined, reopened)).json()).toMatchObject({ targets: skillTargets, checkpointRevision: 2 });
     expect((await all.app.inject({ method: "GET", url: all.root + "/agent-skills/workflows/recordings/" + id, headers: all.headers })).json()).toMatchObject({ finished: false });
+    expect((await request("POST", "/finish", { checkpointRevision: 2 }, reopened)).statusCode).toBe(204);
+    expect(await all.db.select().from(interfacePages)).toEqual(drafts);
   });
 
   it("rejects invented targets, unsupported actions, and submission clicks in provider output", () => {

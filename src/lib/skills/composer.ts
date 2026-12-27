@@ -1,17 +1,16 @@
-import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "../../db/client.js";
 import { experiences, guideCaptureCheckpoints, interfacePages, knowledgeChunks } from "../../db/schema.js";
 import type { AiProvider } from "../ai/providers/types.js";
 import { captureCheckpointSchema, type CaptureCheckpoint } from "../experiences/guideCapture.js";
-import { interfaceDefinition, interfaceElement, staticLocator, type InterfaceElement } from "../interfaceKnowledge/contracts.js";
+import { interfaceDefinition, staticLocator, type InterfaceElement } from "../interfaceKnowledge/contracts.js";
 import { currentInterfacePage, pageScope, pageStatus } from "../interfaceKnowledge/registry.js";
 import { elementRank, interfaceTerms } from "../interfaceKnowledge/semantics.js";
 import type { KnowledgeEmbedder } from "../knowledge/embeddings.js";
 import { currentKnowledgeMatches, retrieveKnowledge, type KnowledgeScope } from "../knowledge/retrieval.js";
 import { naturalLanguageSkill, skillMetadata, type NaturalLanguageSkill } from "./contracts.js";
-import { registerRecordedControls } from "./recordingInterface.js";
+import { captureRole, recordedDraftControl, registerRecordedControls } from "./recordingInterface.js";
 import { executionProposalStatus } from "./execution.js";
 
 export const compositionRequest = z.object({
@@ -41,14 +40,6 @@ const generated = z.discriminatedUnion("kind", [
 ]);
 const clean = (text: string) => text.replace(/[<>\u0000-\u001f\u007f]/g, " ").trim();
 const normalized = (text?: string) => text?.normalize("NFKC").trim().toLowerCase();
-function captureRole(item: CaptureCheckpoint["targets"][number]) {
-  const { role, tagName } = item.target;
-  const inputType = item.semantics?.inputType;
-  if ((role === "input" || tagName === "input") && (inputType === "radio" || inputType === "checkbox")) return inputType;
-  if (role === "textarea" || tagName === "textarea" || (role === "input" || tagName === "input") && item.semantics?.kind === "text_input") return "textbox";
-  if (role === "select" || tagName === "select") return "combobox";
-  return role ?? (/^h[1-6]$/.test(tagName) ? "heading" : undefined);
-}
 
 function operationFor(target: InterfaceElement): NaturalLanguageSkill["scope"][number]["operation"] | undefined {
   if (target.role === "link" && target.destination) return "navigate";
@@ -108,13 +99,9 @@ export async function composeSkill(db: Db, provider: AiProvider, embedder: Knowl
       const proposal: Proposal = { label: item.target.label || "Recorded control", page: pagePath,
         status: "unavailable", issue: matches.length > 1 || byIdentity.length > 1 ? "Several approved controls match this recording." : "This control could not be matched to an approved target." };
       unresolved.push(proposal);
-      if (!matches.length && !byIdentity.length && !item.semantics?.disabled &&
-        !["password", "hidden", "file", "email", "tel"].includes(item.semantics?.inputType ?? "")) {
-        const stable = [...new Set(selectors)].filter(selector => [item.target.primarySelector, ...item.target.fallbackSelectors].includes(selector)).slice(0, 3).sort();
-        const element = interfaceElement.safeParse({ id: randomUUID(), role, category: role === "link" ? "Navigation" :
-          ["textbox", "checkbox", "radio", "combobox"].includes(role ?? "") ? "Forms" : "Controls",
-          label: item.target.label, description: "", readable: false, selectors: stable });
-        if (element.success) missing.push({ page: pagePath, element: element.data, proposal });
+      if (!matches.length && !byIdentity.length) {
+        const control = recordedDraftControl(item);
+        if (control) missing.push({ ...control, proposal });
       }
     }
   }

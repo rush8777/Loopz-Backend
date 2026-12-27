@@ -33,6 +33,11 @@ describe("visitor execution values", () => {
   it("reuses only explicit, unambiguous assignments from the visitor request", () => {
     const number = rule({ valuePolicy: "visitor_number" });
     expect(explicitVisitorValue(number, "Set Quantity to 42", "Quantity")).toBe("42");
+    expect(explicitVisitorValue(number, "Set Quantity to 42.", "Quantity")).toBe("42");
+    expect(explicitVisitorValue(number, "Could you set Quantity to 42?", "Quantity")).toBe("42");
+    expect(explicitVisitorValue(rule(), "Set Name to Alice and Quantity to 42", "Name", ["Quantity"])).toBe("Alice");
+    expect(explicitVisitorValue(rule(), "Set Name to Alice and click Submit", "Name")).toBeUndefined();
+    expect(explicitVisitorValue(rule(), "Set Name to Alice then click Submit", "Name")).toBeUndefined();
     expect(explicitVisitorValue(number, "Enter 42 in Quantity", "Quantity")).toBe("42");
     expect(explicitVisitorValue(number, "Quantity: 42, Quantity: 43", "Quantity")).toBeUndefined();
     expect(explicitVisitorValue(number, "Open item 42", "Quantity")).toBeUndefined();

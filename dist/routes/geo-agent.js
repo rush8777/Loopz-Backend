@@ -353,7 +353,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
             // duplicate reviewed input names also require explicit clarification.
             const unique = workflow.scope.filter(needsVisitorValue).every(other => other === rule ||
                 !!rule.inputName && !!other.inputName && other.inputName.trim().toLowerCase() !== name.trim().toLowerCase());
-            const explicit = unique ? explicitVisitorValue(rule, task.request ?? task.goal, name) : undefined;
+            const explicit = unique ? explicitVisitorValue(rule, task.request ?? task.goal, name, workflow.scope.filter(needsVisitorValue).flatMap(other => other.inputName ? [other.inputName] : [])) : undefined;
             const value = needsVisitorValue(rule) ? validVisitorValue(rule, pending) ? pending : explicit : rule.allowedValues[0];
             return { rule, target, view: { target: targetView(target), expected: targetView(expected), completion: completion.type,
                     ...(value !== undefined && { value }),
