@@ -141,6 +141,47 @@ describe("guide capture editor API", () => {
     expect((await all.app.inject({ method: "GET", url: `${editor}/draft`, headers: editorHeaders })).json().guidedCapture).toBeUndefined();
   });
 
+  it("isolates skill demonstrations, finalizes the current checkpoint and revokes recording access", async () => {
+    const created = await all.create({ ...fixture, guideCreation: "skill_demonstration" });
+    expect(created.statusCode, created.body).toBe(201);
+    const { id } = created.json();
+    const first = await all.open(id);
+    expect(first.exchange.draft.recordingPurpose).toBe("skill_demonstration");
+    const request = (method: "GET" | "POST" | "PUT", suffix = "", payload?: object, session = first) =>
+      all.app.inject({ method, url: session.editor + "/guide-capture" + suffix, headers: session.editorHeaders, payload });
+    expect((await request("GET")).json()).toMatchObject({ recordingPurpose: "skill_demonstration", checkpointRevision: 0 });
+    const data = { checkpointRevision: 0, mode: "navigate", targets, observations: [
+      { type: "route", sequence: 1, from: "/invoices", to: "/invoices/new" },
+    ] };
+    expect((await request("PUT", "", { ...data, workflow: { stage: "capture", prompt: "", draftRevision: 1 } })).statusCode).toBe(409);
+    expect((await request("PUT", "", data)).statusCode).toBe(200);
+    for (const [suffix, payload] of [
+      ["/plan", { revision: 1, checkpointRevision: 1, prompt: "Create guide" }],
+      ["/preview", { revision: 1, checkpointRevision: 1, plan }],
+      ["/apply", { revision: 1, checkpointRevision: 1, plan, previewTicket: "0".repeat(64) }],
+    ] as const) {
+      const result = await request("POST", suffix, payload);
+      expect(result.statusCode).toBe(409);
+      expect(result.json().error).toBe("recording_purpose_mismatch");
+    }
+    expect((await all.app.inject({ method: "POST", url: first.editor + "/ai/chat", headers: first.editorHeaders, payload: {} })).statusCode).toBe(409);
+    expect(generate).not.toHaveBeenCalled();
+    expect((await request("POST", "/finish", { checkpointRevision: 0 })).statusCode).toBe(409);
+    const resumed = await all.open(id);
+    expect((await request("GET", "", undefined, resumed)).json()).toMatchObject({ targets, observations: data.observations, checkpointRevision: 1 });
+    expect((await request("POST", "/finish", { checkpointRevision: 1 })).statusCode).toBe(401);
+    expect((await request("POST", "/finish", { checkpointRevision: 1 }, resumed)).statusCode).toBe(204);
+    expect((await request("GET", "", undefined, resumed)).statusCode).toBe(401);
+    expect((await request("PUT", "", { ...data, checkpointRevision: 2 }, resumed)).statusCode).toBe(401);
+    const [checkpoint] = await all.db.select().from(guideCaptureCheckpoints).where(eq(guideCaptureCheckpoints.experienceId, id));
+    expect(checkpoint).toMatchObject({ finished: true, revision: 2, checkpoint: { targets, observations: data.observations } });
+    const recording = await all.app.inject({ method: "GET", url: all.root + "/agent-skills/workflows/recordings/" + id, headers: all.headers });
+    expect(recording.json()).toEqual({ revision: 2, targets: 3, finished: true });
+    const reopened = await all.open(id);
+    expect((await request("GET", "", undefined, reopened)).json()).toMatchObject({ targets, checkpointRevision: 2 });
+    expect((await all.app.inject({ method: "GET", url: all.root + "/agent-skills/workflows/recordings/" + id, headers: all.headers })).json()).toMatchObject({ finished: false });
+  });
+
   it("rejects invented targets, unsupported actions, and submission clicks in provider output", () => {
     const captured = structuredClone(targets);
     const attempt = (advance: unknown, targetId = "save") => JSON.stringify({ steps: [{ ...step, pattern: "anchored_card", targetId, advance }, step] });

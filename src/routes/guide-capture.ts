@@ -1,4 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { z } from "zod";
+import { runEntitlementTransaction } from "../db/transaction.js";
 import { and, eq, gte } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { aiProviderUsage, experienceEditorSessions, experiences, experienceVersions, guideCaptureCheckpoints, memberships, sites } from "../db/schema.js";
@@ -29,7 +31,7 @@ export function registerGuideCaptureRoutes(app: FastifyInstance, db: Db, provide
       db.select().from(experienceVersions).where(and(eq(experienceVersions.experienceId, session.experienceId), eq(experienceVersions.state, "draft"))).limit(1),
       db.select().from(guideCaptureCheckpoints).where(and(eq(guideCaptureCheckpoints.experienceId, session.experienceId), eq(guideCaptureCheckpoints.editorSessionId, session.id))).limit(1),
     ]);
-    if (!experience || !site || experience.createdBy !== session.dashboardUserId || !checkpoint) {
+    if (!experience || !site || experience.createdBy !== session.dashboardUserId || !checkpoint || checkpoint.finished) {
       reply.code(403).send({ error: "capture_session_unavailable", message: "Reopen Guided Capture from the dashboard to continue." });
       return null;
     }
@@ -50,7 +52,7 @@ export function registerGuideCaptureRoutes(app: FastifyInstance, db: Db, provide
   app.get(base, async (request, reply) => {
     const context = await access(request, reply);
     if (!context) return;
-    return { ...captureCheckpointSchema.parse(context.checkpoint.checkpoint), checkpointRevision: context.checkpoint.revision, revision: context.draft.revision };
+    return { ...captureCheckpointSchema.parse(context.checkpoint.checkpoint), checkpointRevision: context.checkpoint.revision, revision: context.draft.revision, ...(context.checkpoint.recordingPurpose === "skill_demonstration" ? { recordingPurpose: context.checkpoint.recordingPurpose } : {}) };
   });
 
   app.put(base, async (request, reply) => {
@@ -59,16 +61,38 @@ export function registerGuideCaptureRoutes(app: FastifyInstance, db: Db, provide
     const parsed = captureCheckpointWriteSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: "invalid_capture", message: "A captured element has an unsupported selector or page path." });
     const { checkpointRevision, ...checkpoint } = parsed.data;
+    if (context.checkpoint.recordingPurpose === "skill_demonstration" && checkpoint.workflow) return reply.code(409).send({ error: "recording_purpose_mismatch" });
     const [saved] = await db.update(guideCaptureCheckpoints).set({ checkpoint, revision: checkpointRevision + 1 })
-      .where(and(eq(guideCaptureCheckpoints.experienceId, context.experience.id), eq(guideCaptureCheckpoints.editorSessionId, context.session.id), eq(guideCaptureCheckpoints.revision, checkpointRevision)))
+      .where(and(eq(guideCaptureCheckpoints.experienceId, context.experience.id), eq(guideCaptureCheckpoints.editorSessionId, context.session.id), eq(guideCaptureCheckpoints.revision, checkpointRevision), eq(guideCaptureCheckpoints.finished, false)))
       .returning({ checkpointRevision: guideCaptureCheckpoints.revision });
     if (!saved) return reply.code(409).send({ error: "capture_conflict", message: "The checkpoint changed. Reopen Guided Capture to recover the latest selections." });
     return saved;
   });
 
+  app.post(`${base}/finish`, async (request, reply) => {
+    const context = await access(request, reply);
+    if (!context) return;
+    if (context.checkpoint.recordingPurpose !== "skill_demonstration") return reply.code(409).send({ error: "recording_purpose_mismatch" });
+    const input = z.object({ checkpointRevision: z.number().int().nonnegative() }).strict().safeParse(request.body);
+    if (!input.success) return reply.code(400).send({ error: "invalid_capture" });
+    const finished = await runEntitlementTransaction(db, async tx => {
+      await assertSubscriptionActive(tx, context.site.orgId);
+      const [saved] = await tx.update(guideCaptureCheckpoints).set({ finished: true, revision: input.data.checkpointRevision + 1 })
+        .where(and(eq(guideCaptureCheckpoints.experienceId, context.experience.id), eq(guideCaptureCheckpoints.editorSessionId, context.session.id),
+          eq(guideCaptureCheckpoints.revision, input.data.checkpointRevision), eq(guideCaptureCheckpoints.finished, false),
+          eq(guideCaptureCheckpoints.recordingPurpose, "skill_demonstration"))).returning({ revision: guideCaptureCheckpoints.revision });
+      if (!saved) return false;
+      await tx.update(experienceEditorSessions).set({ revokedAt: new Date() }).where(eq(experienceEditorSessions.id, context.session.id));
+      return true;
+    });
+    if (!finished) return reply.code(409).send({ error: "capture_conflict", message: "Load the latest checkpoint before finishing." });
+    return reply.code(204).send();
+  });
+
   app.post(`${base}/plan`, { config: { rateLimit: { max: 8, timeWindow: "1 minute" } } }, async (request, reply) => {
     const context = await access(request, reply);
     if (!context) return;
+    if (context.checkpoint.recordingPurpose !== "guide") return reply.code(409).send({ error: "recording_purpose_mismatch" });
     if (!provider) return reply.code(503).send({ error: "ai_disabled", message: "Geo is not configured on the backend." });
     const input = capturePlanRequestSchema.safeParse(request.body);
     if (!input.success) return reply.code(400).send({ error: "invalid_plan_request" });
@@ -109,6 +133,7 @@ export function registerGuideCaptureRoutes(app: FastifyInstance, db: Db, provide
     app.post(`${base}/${action}`, async (request, reply) => {
       const context = await access(request, reply);
       if (!context) return;
+      if (context.checkpoint.recordingPurpose !== "guide") return reply.code(409).send({ error: "recording_purpose_mismatch" });
       const input = (action === "apply" ? captureApplyRequestSchema : captureCompileRequestSchema).safeParse(request.body);
       if (!input.success) return reply.code(400).send({ error: "invalid_plan", message: "Check the guide plan for incomplete or unsupported values." });
       const { revision, checkpointRevision, plan } = input.data;

@@ -2,6 +2,11 @@ import { z } from "zod";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { knowledgeChunks as chunks, knowledgeDocuments as documents, knowledgeSources as sources } from "../../db/schema.js";
 import { clipEvidence } from "./evidence.js";
+export function explicitNumericValue(question, value) {
+    if (!/^\d{1,12}(?:\.\d{1,4})?$/.test(value))
+        return false;
+    return (question.match(/\d+(?:,\d{3})*(?:\.\d+)?/g) ?? []).some(candidate => candidate.replace(/,/g, "") === value);
+}
 export const taskOffer = z.object({
     type: z.literal("start_task"), actionId: z.uuid(), label: z.enum(["Guide me through this", "Allow Geo to act"]), expiresAt: z.number().int().positive(),
 }).strict();

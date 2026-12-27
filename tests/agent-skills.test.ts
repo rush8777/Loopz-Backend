@@ -144,11 +144,17 @@ describe("Agent skills", () => {
         tagName: control.role === "textbox" ? "input" : "button", reliability: "reliable",
         targetContext: { pagePath: index === 0 ? "/billing" : "/details" },
       } }));
-      await ctx.db.insert(guideCaptureCheckpoints).values({ experienceId: recording.id, revision: 3,
+      await ctx.db.insert(guideCaptureCheckpoints).values({ experienceId: recording.id, revision: 3, recordingPurpose: "skill_demonstration", finished: false,
         checkpoint: { mode: "select", targets, observations: [{ sequence: 1, type: "route", from: "/billing", to: "/details" }] } });
       const root = "/agent-skills/workflows";
-      expect((await send("GET", root + "/recordings/" + recording.id)).json()).toEqual({ revision: 3, targets: 4 });
+      expect((await send("GET", root + "/recordings/" + recording.id)).json()).toEqual({ revision: 3, targets: 4, finished: false });
       const input = { objective: "Filter invoices and prepare the required quantity for review", captureId: recording.id, captureRevision: 3 };
+      expect((await send("POST", root + "/generate", { ...input, mode: "guide" })).statusCode).toBe(409);
+      await ctx.db.update(guideCaptureCheckpoints).set({ recordingPurpose: "guide", finished: true }).where(eq(guideCaptureCheckpoints.experienceId, recording.id));
+      expect((await send("GET", root + "/recordings/" + recording.id)).statusCode).toBe(404);
+      expect((await send("POST", root + "/generate", { ...input, mode: "guide" })).statusCode).toBe(409);
+      await ctx.db.update(guideCaptureCheckpoints).set({ recordingPurpose: "skill_demonstration" }).where(eq(guideCaptureCheckpoints.experienceId, recording.id));
+      expect((await send("GET", root + "/recordings/" + recording.id)).json()).toEqual({ revision: 3, targets: 4, finished: true });
       expect((await send("POST", root + "/generate", { ...input, mode: "guide", captureRevision: 2 })).statusCode).toBe(409);
       generate.mockImplementation(async ({ prompt }) => {
         const observed = JSON.parse(prompt);

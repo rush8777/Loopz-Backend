@@ -3,7 +3,7 @@ import { PassThrough } from "node:stream";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { and, desc, eq, gte } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { aiConversations, aiMessages, aiProviderUsage, aiToolExecutions, experiences, experienceVersions, segments, sites } from "../db/schema.js";
+import { aiConversations, aiMessages, aiProviderUsage, aiToolExecutions, experiences, experienceVersions, guideCaptureCheckpoints, segments, sites } from "../db/schema.js";
 import { env } from "../config.js";
 import { EditorAiTurnError, EditorProposalValidationError, editorAiRequestSchema, runEditorAiTurn, validateEditorContextAgainstDraft, validateEditorProposalAgainstDraft } from "../lib/ai/editor.js";
 import { flowAiRequestSchema, getFlowAiScope } from "../lib/ai/flowEditor.js";
@@ -16,6 +16,11 @@ export async function handleEditorAiChat(
   site: typeof sites.$inferSelect, experience: typeof experiences.$inferSelect,
   userId: string, surface: "live" | "flow",
 ) {
+  if (experience.kind === "guide") {
+    const [recording] = await db.select({ purpose: guideCaptureCheckpoints.recordingPurpose }).from(guideCaptureCheckpoints)
+      .where(eq(guideCaptureCheckpoints.experienceId, experience.id)).limit(1);
+    if (recording?.purpose === "skill_demonstration") return reply.code(409).send({ error: "recording_purpose_mismatch" });
+  }
   if (!aiProvider) return reply.code(503).send({ error: "ai_disabled", message: "Geo is not configured on the backend." });
   const flowRequest = surface === "flow" ? flowAiRequestSchema.safeParse(request.body) : undefined;
   const parsed = flowRequest ?? editorAiRequestSchema.safeParse(request.body);

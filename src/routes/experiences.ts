@@ -784,7 +784,7 @@ export function registerExperienceRoutes(app: FastifyInstance, db: Db, aiProvide
         }
         const [created] = await tx.insert(experiences).values({ siteId: site.id, kind: parsed.data.kind, widgetType: parsed.data.kind === "widget" ? parsed.data.widgetType! : null, builderMode: parsed.data.builderMode, name: parsed.data.name, buildPageId: page?.id ?? null, buildUrl: buildUrl ?? null, createdBy: request.user!.id }).returning();
         await tx.insert(experienceVersions).values({ experienceId: created.id, versionNumber: 1, state: "draft", definition, createdBy: request.user!.id });
-        if (parsed.data.guideCreation) await tx.insert(guideCaptureCheckpoints).values({ experienceId: created.id, checkpoint: { targets: [], mode: "select" } });
+        if (parsed.data.guideCreation) await tx.insert(guideCaptureCheckpoints).values({ experienceId: created.id, checkpoint: { targets: [], mode: "select" }, recordingPurpose: parsed.data.guideCreation === "skill_demonstration" ? "skill_demonstration" : "guide" });
         return created;
       });
     } catch (error) {
@@ -1012,7 +1012,11 @@ export function registerExperienceRoutes(app: FastifyInstance, db: Db, aiProvide
     const sessionValues = { experienceId: row.id, siteId: site.id, dashboardUserId: request.user!.id, tokenHash, allowedOrigin: new URL(canvasUrl).origin, expiresAt };
     const session = capture ? await runEntitlementTransaction(db, async tx => {
       const [created] = await tx.insert(experienceEditorSessions).values(sessionValues).returning();
-      await tx.update(guideCaptureCheckpoints).set({ editorSessionId: created.id }).where(eq(guideCaptureCheckpoints.experienceId, row.id));
+      if (capture.recordingPurpose === "skill_demonstration") {
+        const [current] = await tx.select().from(guideCaptureCheckpoints).where(eq(guideCaptureCheckpoints.experienceId, row.id)).limit(1);
+        if (current?.editorSessionId) await tx.update(experienceEditorSessions).set({ revokedAt: new Date() }).where(eq(experienceEditorSessions.id, current.editorSessionId));
+      }
+      await tx.update(guideCaptureCheckpoints).set({ editorSessionId: created.id, ...(capture.recordingPurpose === "skill_demonstration" ? { finished: false } : {}) }).where(eq(guideCaptureCheckpoints.experienceId, row.id));
       return created;
     }) : (await db.insert(experienceEditorSessions).values(sessionValues).returning())[0];
     const launch = new URL(canvasUrl);

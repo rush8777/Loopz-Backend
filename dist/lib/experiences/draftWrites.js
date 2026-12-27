@@ -185,7 +185,7 @@ export async function saveExperienceDraft(db, site, experience, draft, candidate
         if (!saved)
             throw new DraftWriteError(409, "draft_conflict");
         if (capture) {
-            const [removed] = await tx.delete(guideCaptureCheckpoints).where(and(eq(guideCaptureCheckpoints.experienceId, experience.id), eq(guideCaptureCheckpoints.editorSessionId, capture.sessionId), eq(guideCaptureCheckpoints.revision, capture.checkpointRevision))).returning({ experienceId: guideCaptureCheckpoints.experienceId });
+            const [removed] = await tx.delete(guideCaptureCheckpoints).where(and(eq(guideCaptureCheckpoints.experienceId, experience.id), eq(guideCaptureCheckpoints.editorSessionId, capture.sessionId), eq(guideCaptureCheckpoints.revision, capture.checkpointRevision), eq(guideCaptureCheckpoints.recordingPurpose, "guide"))).returning({ experienceId: guideCaptureCheckpoints.experienceId });
             if (!removed)
                 throw new DraftWriteError(409, "capture_conflict");
         }

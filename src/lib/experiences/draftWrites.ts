@@ -154,6 +154,7 @@ export async function saveExperienceDraft(db: Db, site: typeof sites.$inferSelec
         eq(guideCaptureCheckpoints.experienceId, experience.id),
         eq(guideCaptureCheckpoints.editorSessionId, capture.sessionId),
         eq(guideCaptureCheckpoints.revision, capture.checkpointRevision),
+        eq(guideCaptureCheckpoints.recordingPurpose, "guide"),
       )).returning({ experienceId: guideCaptureCheckpoints.experienceId });
       if (!removed) throw new DraftWriteError(409, "capture_conflict");
     }

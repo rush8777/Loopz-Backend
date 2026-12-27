@@ -1335,6 +1335,8 @@ export const guideCaptureCheckpoints = sqliteTable("guide_capture_checkpoints", 
   editorSessionId: text("editor_session_id").references(() => experienceEditorSessions.id, { onDelete: "set null" }),
   revision: integer("revision").notNull().default(0),
   checkpoint: text("checkpoint", { mode: "json" }).notNull(),
+  recordingPurpose: text("recording_purpose", { enum: ["guide", "skill_demonstration"] }).notNull().default("guide"),
+  finished: integer("finished", { mode: "boolean" }).notNull().default(false),
 });
 
 /**

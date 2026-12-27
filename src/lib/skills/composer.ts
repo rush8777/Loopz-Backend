@@ -56,12 +56,12 @@ function operationFor(target: InterfaceElement): NaturalLanguageSkill["scope"][n
 }
 
 export async function skillRecording(db: Db, scope: KnowledgeScope, owner: string, id: string) {
-  const [row] = await db.select({ revision: guideCaptureCheckpoints.revision, data: guideCaptureCheckpoints.checkpoint })
+  const [row] = await db.select({ revision: guideCaptureCheckpoints.revision, data: guideCaptureCheckpoints.checkpoint, finished: guideCaptureCheckpoints.finished })
     .from(guideCaptureCheckpoints).innerJoin(experiences, eq(experiences.id, guideCaptureCheckpoints.experienceId))
     .where(and(eq(experiences.id, id), eq(experiences.siteId, scope.siteId), eq(experiences.createdBy, owner),
-      eq(experiences.kind, "guide"))).limit(1);
+      eq(experiences.kind, "guide"), eq(guideCaptureCheckpoints.recordingPurpose, "skill_demonstration"))).limit(1);
   const parsed = captureCheckpointSchema.safeParse(row?.data);
-  return row && parsed.success ? { revision: row.revision, checkpoint: parsed.data } : undefined;
+  return row && parsed.success ? { revision: row.revision, checkpoint: parsed.data, finished: row.finished } : undefined;
 }
 
 export async function composeSkill(db: Db, provider: AiProvider, embedder: KnowledgeEmbedder | null, scope: KnowledgeScope,

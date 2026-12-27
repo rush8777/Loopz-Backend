@@ -10,7 +10,7 @@ import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { runInTransaction } from "../db/transaction.js";
-import { experienceEditorSessions, experienceEvents, experienceImpressions, experiences, experienceVersions, segments, sites, siteExperienceTemplates, siteStylePresets, siteThemes, surveyResponses } from "../db/schema.js";
+import { experienceEditorSessions, experienceEvents, experienceImpressions, experiences, experienceVersions, guideCaptureCheckpoints, segments, sites, siteExperienceTemplates, siteStylePresets, siteThemes, surveyResponses } from "../db/schema.js";
 import { env } from "../config.js";
 import { signEditorAccessToken, verifyEditorAccessToken } from "../lib/auth.js";
 import { createSurveyResponseSchema, definitionSchemaFor, impressionSchema, manifestQuerySchema, updateDraftSchema, updateSurveyResponseSchema } from "../lib/experiences/validation.js";
@@ -157,8 +157,11 @@ async function loadEditorDraftForSession(db, session) {
             .where(and(eq(siteExperienceTemplates.siteId, session.siteId), sql `json_extract(${siteExperienceTemplates.layout}, '$.kind') = 'widget'`, sql `json_extract(${siteExperienceTemplates.layout}, '$.widgetType') = ${experience.widgetType}`))
             .orderBy(desc(siteExperienceTemplates.createdAt))
         : [];
+    const pending = isPendingGuideCapture(draft.definition);
+    const [capture] = pending ? await db.select({ recordingPurpose: guideCaptureCheckpoints.recordingPurpose })
+        .from(guideCaptureCheckpoints).where(eq(guideCaptureCheckpoints.experienceId, experience.id)).limit(1) : [];
     return {
-        ...(isPendingGuideCapture(draft.definition) ? { guidedCapture: true } : {}),
+        ...(pending ? { guidedCapture: true, recordingPurpose: capture?.recordingPurpose ?? "guide" } : {}),
         references: { guides, segments: segmentReferences, stylePresets, siteTheme: themes[0]?.activeTokens ?? null, themeStudioUrl: new URL("/experiences/themes", env.DASHBOARD_URL).href, layoutTemplates },
         experience: { id: experience.id, name: experience.name, kind: experience.kind, widgetType: experience.widgetType, builderMode: experience.builderMode },
         version: { id: draft.id, versionNumber: draft.versionNumber, revision: draft.revision, definition: draft.definition },

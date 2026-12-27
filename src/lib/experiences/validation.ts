@@ -334,7 +334,7 @@ export const createExperienceSchema = z.object({
   widgetType: z.enum(["anchored_card", "toast", "cursor_follow", "modal", "slideout", "hotspot", "banner", "survey", "geo_agent"]).nullable().optional(),
   builderMode: z.enum(["grapesjs", "onsite", "geo_agent"]).default("grapesjs"),
   guidePattern: z.enum(["anchored_card", "modal"]).optional(),
-  guideCreation: z.literal("guided_capture").optional(),
+  guideCreation: z.enum(["guided_capture", "skill_demonstration"]).optional(),
   name: z.string().trim().min(1).max(200),
   buildPageId: z.string().min(1).max(64).nullable().optional(),
   buildUrl: z.url().max(2000).nullable().optional(),

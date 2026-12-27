@@ -31,17 +31,31 @@ it("upgrades a populated database and preserves widget revisions, events and cap
     });
     await db.insert(experienceVersions).values({ id: "v1", experienceId: "guide", versionNumber: 1, revision: 7, state: "published", definition: { steps: [] }, createdBy: "admin" });
     await db.insert(experienceEvents).values({ id: "event", siteId: "site", experienceId: "guide", versionId: "v1", eventType: "guide_completed", timestamp });
-    await db.insert(guideCaptureCheckpoints).values({ experienceId: "guide", checkpoint: { targets: [] }, revision: 3 });
+    await db.run(sql`INSERT INTO guide_capture_checkpoints (experience_id, checkpoint, revision) VALUES ('guide', '{"targets":[]}', 3)`);
+    await db.insert(experiences).values({
+      id: "recording", siteId: "site", createdBy: "admin", kind: "guide", builderMode: "onsite",
+      name: "Skill recording 12345678-1234-4234-9234-123456789abc",
+    });
+    await db.run(sql`INSERT INTO guide_capture_checkpoints (experience_id, checkpoint, revision) VALUES ('recording', '{"mode":"navigate","targets":[],"workflow":{"stage":"preview"}}', 4)`);
     await db.run(sql`INSERT INTO agent_skills (id, org_id, site_id, guide_id, guide_version_id, revision,
       metadata, content_hash, enabled, index_state, embedding_key, embedding, created_at, updated_at)
       VALUES ('skill', 'org', 'site', 'guide', 'v1', 'reviewed', '{"name":"Guide"}',
               'hash', 1, 'ready', 'test', '[1,0]', 1000, 1000)`);
     const snapshot = () => Promise.all([
-      db.select().from(experiences), db.select().from(experienceVersions), db.select().from(experienceEvents), db.select().from(guideCaptureCheckpoints),
+      db.select().from(experiences), db.select().from(experienceVersions), db.select().from(experienceEvents), db.select({
+        experienceId: guideCaptureCheckpoints.experienceId, editorSessionId: guideCaptureCheckpoints.editorSessionId,
+        revision: guideCaptureCheckpoints.revision, targets: sql`json_extract(${guideCaptureCheckpoints.checkpoint}, '$.targets')`,
+      }).from(guideCaptureCheckpoints),
     ]);
     const before = await snapshot();
     await runMigrations(db);
     expect(await snapshot()).toEqual(before);
+    expect(await db.select().from(guideCaptureCheckpoints)).toMatchObject([
+      { experienceId: "guide", checkpoint: { targets: [] }, revision: 3, recordingPurpose: "guide", finished: false },
+      { experienceId: "recording", checkpoint: { mode: "navigate", targets: [] }, revision: 4, recordingPurpose: "skill_demonstration", finished: false },
+    ]);
+    const rows = await db.select().from(guideCaptureCheckpoints);
+    expect(rows.find(row => row.experienceId === "recording")?.checkpoint).toEqual({ mode: "navigate", targets: [] });
     expect(await db.select().from(agentSkills)).toMatchObject([{
       id: "skill", guideId: "guide", guideVersionId: "v1", revision: "reviewed",
       workflow: null, workflowDraft: null, enabled: true, indexState: "ready", embedding: [1, 0],

@@ -24,12 +24,20 @@ function reviewableOperation(rule, target) {
         !/^(?:submit|confirm|create|authorize|approve|delete|remove|archive|charge|refund|pay|publish|send|share|save|disable|enable|cancel|grant|revoke|reset|erase)\b/i.test(target.label.trim()) &&
         !/\b(?:submits?|authorizes?|approves?|deletes?|charges?|refunds?|publishes?|sends?|grants?|revokes?|erases?)\b/i.test(target.description);
 }
+/** Proposal eligibility shares the runtime's deterministic restrictions, but does
+ * not grant permission before administrator and publication review. */
+export function executionProposalStatus(rule, target) {
+    if (!target.readable || !target.selectors.length || !compatibleOperation(rule, target))
+        return "unavailable";
+    if (!needsSemanticReview(target))
+        return "proposed";
+    return reviewableOperation(rule, target) ? "semantic_review_required" : "unavailable";
+}
 export function eligibleExecutionTarget(rule, target) {
-    if (!rule.reviewed || !target.readable || !target.selectors.length)
+    if (!rule.reviewed)
         return false;
-    if (!compatibleOperation(rule, target))
-        return false;
-    return !needsSemanticReview(target) || reviewableOperation(rule, target) &&
+    const status = executionProposalStatus(rule, target);
+    return status === "proposed" || status === "semantic_review_required" &&
         rule.semanticReview?.basis === descriptionBasis(target) && reviewText(target).includes(rule.semanticReview.quote);
 }
 async function loadExecutionTarget(db, scope, rule) {

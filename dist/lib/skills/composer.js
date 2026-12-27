@@ -7,14 +7,14 @@ import { currentInterfacePage, pageScope, pageStatus } from "../interfaceKnowled
 import { elementRank, interfaceTerms } from "../interfaceKnowledge/semantics.js";
 import { currentKnowledgeMatches, retrieveKnowledge } from "../knowledge/retrieval.js";
 import { naturalLanguageSkill, skillMetadata } from "./contracts.js";
-import { eligibleExecutionTarget } from "./execution.js";
+import { executionProposalStatus } from "./execution.js";
 export const compositionRequest = z.object({
     objective: z.string().trim().min(1).max(1500),
     mode: z.enum(["guide", "execute"]),
     captureId: z.string().max(100).optional(),
     captureRevision: z.number().int().nonnegative().optional(),
     documentId: z.string().max(100).optional(),
-    answer: z.string().trim().max(500).optional(),
+    answer: z.string().trim().max(1500).optional(),
 }).strict().refine(input => !!input.captureId === (input.captureRevision !== undefined));
 const generated = z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("clarification"), question: z.string().trim().min(1).max(180) }).strict(),
@@ -52,11 +52,11 @@ function operationFor(target) {
         return "click";
 }
 export async function skillRecording(db, scope, owner, id) {
-    const [row] = await db.select({ revision: guideCaptureCheckpoints.revision, data: guideCaptureCheckpoints.checkpoint })
+    const [row] = await db.select({ revision: guideCaptureCheckpoints.revision, data: guideCaptureCheckpoints.checkpoint, finished: guideCaptureCheckpoints.finished })
         .from(guideCaptureCheckpoints).innerJoin(experiences, eq(experiences.id, guideCaptureCheckpoints.experienceId))
-        .where(and(eq(experiences.id, id), eq(experiences.siteId, scope.siteId), eq(experiences.createdBy, owner), eq(experiences.kind, "guide"))).limit(1);
+        .where(and(eq(experiences.id, id), eq(experiences.siteId, scope.siteId), eq(experiences.createdBy, owner), eq(experiences.kind, "guide"), eq(guideCaptureCheckpoints.recordingPurpose, "skill_demonstration"))).limit(1);
     const parsed = captureCheckpointSchema.safeParse(row?.data);
-    return row && parsed.success ? { revision: row.revision, checkpoint: parsed.data } : undefined;
+    return row && parsed.success ? { revision: row.revision, checkpoint: parsed.data, finished: row.finished } : undefined;
 }
 export async function composeSkill(db, provider, embedder, scope, input, recording, signal) {
     const pages = await db.select().from(interfacePages).where(and(pageScope(scope), eq(interfacePages.enabled, true), eq(interfacePages.archived, false))).limit(100);
@@ -157,12 +157,13 @@ Return JSON only. Either {"kind":"clarification","question":"..."} or {"kind":"d
         const manualInput = operation === "type" || operation === "select";
         const destination = operation === "navigate" && item.target.destination
             ? await currentInterfacePage(db, scope, new URL(item.target.destination, item.launchUrl), true) : undefined;
-        const issue = manualInput ? "Keep this input manual, or edit the interaction to review one fixed value." :
-            operation === "navigate" && (!destination?.active.liveEnabled || pageStatus(destination) !== "ready") ?
-                "The destination is not available for execution." :
-                !eligibleExecutionTarget({ ...entry, reviewed: true }, item.target) ? "Execution is unavailable for this control." : undefined;
-        proposals.push({ targetId: item.target.id, label: item.target.label, page: item.page, operation, issue });
-        if (!issue)
+        const status = operation === "navigate" && (!destination?.active.liveEnabled || pageStatus(destination) !== "ready")
+            ? "unavailable" : executionProposalStatus(entry, item.target);
+        const issue = status === "unavailable" ? "Execution is unavailable for this control." : manualInput
+            ? "Keep this input manual, or review one fixed value." : status === "semantic_review_required"
+            ? "Semantic authorization will be checked at publication." : undefined;
+        proposals.push({ targetId: item.target.id, label: item.target.label, page: item.page, operation, issue, status });
+        if (status !== "unavailable" && !manualInput)
             permissions.push(entry);
     }
     for (const item of new Set(captured)) {

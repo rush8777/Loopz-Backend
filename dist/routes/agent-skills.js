@@ -52,7 +52,7 @@ export function registerAgentSkills(app, db, provider, embedder = null) {
         const recording = await skillRecording(db, { orgId, siteId }, request.user.id, id);
         if (!recording)
             return reply.code(404).send({ error: "recording_unavailable" });
-        return { revision: recording.revision, targets: recording.checkpoint.targets.length };
+        return { revision: recording.revision, targets: recording.checkpoint.targets.length, finished: recording.finished };
     });
     app.post(`${prefix}/workflows/generate`, { preHandler, config: { rateLimit: { max: 5, timeWindow: "1 minute" } } }, async (request, reply) => {
         const scope = request.params;
@@ -64,7 +64,7 @@ export function registerAgentSkills(app, db, provider, embedder = null) {
         const input = parsed.data;
         const recording = input.captureId && env.GUIDE_CAPTURE_ENABLED
             ? await skillRecording(db, scope, request.user.id, input.captureId) : undefined;
-        if (input.captureId && (!recording?.checkpoint.targets.length || recording.revision !== input.captureRevision)) {
+        if (input.captureId && (!recording?.finished || !recording.checkpoint.targets.length || recording.revision !== input.captureRevision)) {
             return reply.code(409).send({ error: "capture_conflict", message: "Refresh the recording before generating a Skill." });
         }
         if (!provider)
