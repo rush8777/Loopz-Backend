@@ -130,38 +130,48 @@ export async function readSource(source, fetchPage, signal, progress, fileLimit)
         }
     }
     let livePages = 0;
-    for (let cursor = 0; cursor < queue.length && cursor < limit; cursor++) {
-        const { url, depth } = queue[cursor];
+    for (let cursor = 0; cursor < queue.length && cursor < limit;) {
         signal.throwIfAborted();
-        const response = await fetchPage(url, pageTypes, signal, inScope).catch(error => {
-            if (settings && cursor > 0 && error instanceof KnowledgeError && error.code === "unsupported_content_type")
+        const batch = queue.slice(cursor, Math.min(cursor + 4, limit));
+        // Fetch a bounded batch concurrently, commit discovery in queue order.
+        const responses = await Promise.allSettled(batch.map(({ url }, offset) => fetchPage(url, pageTypes, signal, inScope).catch(error => {
+            if (settings && cursor + offset > 0 && error instanceof KnowledgeError && error.code === "unsupported_content_type")
                 return null;
             throw error;
-        });
-        if (!response)
-            continue;
-        if (response.status === 404 || response.status === 410)
-            continue;
-        if (response.status !== 200 || !response.body)
-            throw new KnowledgeError("source_http_error", response.status >= 500 || response.status === 429);
-        livePages++;
-        const text = response.body.toString("utf8");
-        const html = response.type === "text/html" || response.type === "application/xhtml+xml";
-        const content = html ? extractHtml(text, response.url.pathname) : { title: response.url.pathname, sections: extractText(text), links: [], canonical: undefined };
-        const canonical = content.canonical ? parseUrl(content.canonical, response.url) : null;
-        const key = normalizedUrl(canonical && inScope(canonical) ? canonical : response.url);
-        const document = { key, url: key, title: content.title, sections: content.sections };
-        const hash = documentHash(document);
-        if (content.sections.length && !canonicalKeys.has(key) && !hashes.has(hash)) {
-            documents.push(document);
-            hashes.add(hash);
-            canonicalKeys.add(key);
+        })));
+        for (let i = 0; i < batch.length; i++) {
+            const { depth } = batch[i];
+            const result = responses[i];
+            signal.throwIfAborted();
+            if (result.status === "rejected")
+                throw result.reason;
+            const response = result.value;
+            if (!response)
+                continue;
+            if (response.status === 404 || response.status === 410)
+                continue;
+            if (response.status !== 200 || !response.body)
+                throw new KnowledgeError("source_http_error", response.status >= 500 || response.status === 429);
+            livePages++;
+            const text = response.body.toString("utf8");
+            const html = response.type === "text/html" || response.type === "application/xhtml+xml";
+            const content = html ? extractHtml(text, response.url.pathname) : { title: response.url.pathname, sections: extractText(text), links: [], canonical: undefined };
+            const canonical = content.canonical ? parseUrl(content.canonical, response.url) : null;
+            const key = normalizedUrl(canonical && inScope(canonical) ? canonical : response.url);
+            const document = { key, url: key, title: content.title, sections: content.sections };
+            const hash = documentHash(document);
+            if (content.sections.length && !canonicalKeys.has(key) && !hashes.has(hash)) {
+                documents.push(document);
+                hashes.add(hash);
+                canonicalKeys.add(key);
+            }
+            if (settings && depth < settings.crawlDepth) {
+                for (const link of content.links)
+                    add(parseUrl(link, response.url), depth + 1);
+            }
+            await progress(cursor + i + 1, Math.min(limit, queue.length));
         }
-        if (settings && depth < settings.crawlDepth) {
-            for (const link of content.links)
-                add(parseUrl(link, response.url), depth + 1);
-        }
-        await progress(cursor + 1, Math.min(limit, queue.length));
+        cursor += batch.length;
     }
     // Confirmed removals produce an empty revision. An extraction failure preserves the active one.
     if (!documents.length && livePages)

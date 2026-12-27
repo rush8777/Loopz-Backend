@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { knowledgeChunks as chunks, knowledgeDocuments as documents, knowledgeSources as sources } from "../../db/schema.js";
 import { validateVectors } from "./embeddings.js";
 const commonWords = new Set(["how", "what", "when", "where", "would", "could", "should", "about", "the", "and", "that", "this", "are", "can", "does", "have", "with", "from", "into", "for", "you", "your", "find", "please", "need", "want", "help", "trying", "just", "show", "mine", "some", "tell"]);
@@ -23,16 +23,16 @@ export async function retrieveKnowledge(db, embedder, query) {
     const scope = knowledgeQueryScope(query);
     const select = {
         documentId: documents.id, title: documents.title, url: documents.url, chunkId: chunks.id,
-        sourceId: sources.id, heading: chunks.heading, content: chunks.content, key: documents.key, actionSemantics: chunks.actionSemantics,
+        sourceId: sources.id, heading: chunks.heading, content: chunks.content, key: documents.key, actionSemantics: chunks.actionSemantics, position: chunks.position,
     };
-    const words = [...new Set((query.question.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? [])
+    const words = [...new Set((query.question.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? [])
             .filter(word => !commonWords.has(word))
             .map(word => word.length > 4 && !/(?:ss|us|is)$/.test(word)
             ? word.replace(/(?:ches|shes|xes|zes|sses|s)$/, ending => ending.slice(0, ending.length === 1 ? -1 : -2))
             : word))].slice(0, 16);
     const terms = words.map(word => sql `(CASE WHEN instr(lower(${documents.title} || ' ' || coalesce(${chunks.heading}, '')), ${word}) > 0 THEN 2.0 WHEN instr(lower(${chunks.content}), ${word}) > 0 THEN 1.0 WHEN ${query.includeActionSemantics ? 1 : 0} = 1 AND instr(lower(coalesce(${chunks.actionSemantics}, '')), ${word}) > 0 THEN 1.0 ELSE 0.0 END)`);
     const lexical = sql `(${terms.length ? sql.join(terms, sql ` + `) : sql `0.0`})`;
-    const limit = Math.min(query.topK * 4, 48);
+    const limit = Math.min(query.topK * 6, 72);
     const model = sql `json_extract(${sources.embeddingKey}, '$[0]')`;
     let embeddingTokens = 0;
     let vector;
@@ -56,9 +56,33 @@ export async function retrieveKnowledge(db, embedder, query) {
     const base = () => db.select({ ...select, lexical, similarity }).from(sources)
         .innerJoin(documents, eq(documents.sourceId, sources.id))
         .innerJoin(chunks, eq(chunks.documentId, documents.id));
+    // FTS syntax is constructed solely from bounded letter/number tokens. This
+    // scoped join never applies a global top-K before authorization.
+    const expression = words.map(word => `"${word}"`).join(" OR ");
+    const match = query.includeActionSemantics ? expression : `{title heading content}: (${expression})`;
+    const keywordQuery = async () => {
+        if (!words.length)
+            return [];
+        // bm25 rewards exact term rarity and title/heading matches. The original
+        // coverage guard remains to reject incidental single-word matches.
+        const rows = await base()
+            .innerJoin(sql `knowledge_search_keys`, sql `knowledge_search_keys.chunk_id = ${chunks.id}`)
+            .innerJoin(sql `knowledge_chunk_fts`, sql `knowledge_chunk_fts.rowid = knowledge_search_keys.id`)
+            .where(and(scope, sql `knowledge_chunk_fts MATCH ${match}`, sql `${lexical} >= ${Math.min(2, words.length)}`))
+            .orderBy(sql `bm25(knowledge_chunk_fts, 4.0, 3.0, 1.0, ${query.includeActionSemantics ? 1 : 0})`, chunks.id).limit(limit);
+        const normalized = (text) => text.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]+/gu)?.join(" ") ?? "";
+        const goal = normalized((query.question.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? [])
+            .filter(word => !commonWords.has(word)).join(" "));
+        const phrase = (text) => goal.includes(" ") && (` ${normalized(text)} `).includes(` ${goal} `) ? 3 : 0;
+        const titleBonus = (title) => {
+            const name = normalized(title);
+            return name === goal ? 4 : (` ${goal} `).includes(` ${name} `) ? 1 : 0;
+        };
+        return rows.map(row => ({ row, rank: row.lexical + titleBonus(row.title) + phrase(row.content) }))
+            .sort((a, b) => b.rank - a.rank).map(item => item.row);
+    };
     const [keyword, semantic] = await Promise.all([
-        terms.length ? base().where(and(scope, sql `${lexical} >= ${Math.min(2, words.length)}`))
-            .orderBy(desc(lexical), chunks.id).limit(limit) : [],
+        keywordQuery(),
         vector ? base().where(and(scope, sql `(${similarity}) >= 0.48`)).orderBy(desc(similarity), chunks.id).limit(limit) : [],
     ]);
     const ranked = new Map();
@@ -71,18 +95,39 @@ export async function retrieveKnowledge(db, embedder, query) {
     rank(semantic, 1.25);
     rank(keyword, 1);
     const unique = new Set();
-    const matches = [...ranked.values()].sort((a, b) => b.weight - a.weight)
+    const selected = [...ranked.values()].sort((a, b) => b.weight - a.weight)
         .filter(({ row }) => {
         const key = row.content.replace(/\s+/g, " ").trim();
         if (unique.has(key))
             return false;
         unique.add(key);
         return true;
-    }).slice(0, query.topK)
-        .map(({ row, weight }) => ({
+    }).slice(0, query.topK);
+    const matches = selected.map(({ row, weight }) => ({
         chunkId: row.chunkId, documentId: row.documentId, sourceId: row.sourceId,
         title: row.title, heading: row.heading, content: row.content, url: row.url, score: weight, actionSemantics: row.actionSemantics,
     }));
+    // Expand only a split numbered procedure and only into the remaining
+    // response budget. Keep references to the original chunks for revalidation.
+    const anchors = selected.filter(({ row }) => Number.isInteger(row.position) &&
+        /(?:^|\n)\s*\d+[.)]\s/.test(row.content)).slice(0, 2);
+    if (anchors.length && matches.length < query.topK) {
+        const neighbours = await db.select(select).from(sources)
+            .innerJoin(documents, eq(documents.sourceId, sources.id)).innerJoin(chunks, eq(chunks.documentId, documents.id))
+            .where(and(scope, or(...anchors.map(({ row }) => and(eq(chunks.documentId, row.documentId), row.heading === null ? sql `${chunks.heading} IS NULL` : eq(chunks.heading, row.heading), inArray(chunks.position, [row.position - 1, row.position + 1]))))))
+            .orderBy(chunks.position).limit(4);
+        let remaining = 12_000 - matches.reduce((sum, row) => sum + row.content.length, 0);
+        for (const row of neighbours) {
+            const key = row.content.replace(/\s+/g, " ").trim();
+            if (matches.length >= query.topK || row.content.length > remaining || unique.has(key) ||
+                matches.some(item => item.chunkId === row.chunkId) || !/(?:^|\n)\s*\d+[.)]\s/.test(row.content))
+                continue;
+            unique.add(key);
+            remaining -= row.content.length;
+            const { key: _key, position: _position, ...reference } = row;
+            matches.push({ ...reference, score: 0.01 });
+        }
+    }
     if (trace) {
         const candidate = (row) => ({ document: row.documentId, chunk: row.chunkId, lexical: row.lexical, similarity: row.similarity });
         trace.record("knowledge_ranked", { query: fingerprint, semanticUsed: !!vector, durationMs: Math.round(performance.now() - started),

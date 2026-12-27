@@ -95,10 +95,20 @@ export async function processKnowledgeJob(
       if (!updated) throw new KnowledgeError("sync_cancelled");
     };
     const discovered = await readSource(config, fetcher, signal, progress, env.KNOWLEDGE_FILE_MAX_BYTES);
-    const embeddingKey = JSON.stringify([embedder?.key ?? "keyword", env.KNOWLEDGE_CHUNK_WORDS, env.KNOWLEDGE_CHUNK_OVERLAP]);
+    const embeddingKey = JSON.stringify([embedder?.key ?? "keyword", env.KNOWLEDGE_CHUNK_WORDS, env.KNOWLEDGE_CHUNK_OVERLAP, "structure-v2"]);
     const oldDocuments = source.activeRevision && source.embeddingKey === embeddingKey
       ? await db.select().from(documents).where(and(eq(documents.sourceId, source.id), eq(documents.revision, source.activeRevision))) : [];
     const oldByHash = new Map(oldDocuments.map(document => [document.contentHash, document]));
+    const cachedByDocument = new Map<string, (typeof chunks.$inferSelect)[]>();
+    if (oldDocuments.length) {
+      const cached = await db.select().from(chunks).innerJoin(documents, eq(chunks.documentId, documents.id))
+        .where(and(eq(documents.sourceId, source.id), eq(documents.revision, source.activeRevision!)))
+        .orderBy(chunks.position);
+      for (const { knowledge_chunks: chunk } of cached) {
+        const rows = cachedByDocument.get(chunk.documentId) ?? [];
+        rows.push(chunk); cachedByDocument.set(chunk.documentId, rows);
+      }
+    }
     const prepared: { doc: typeof documents.$inferInsert; chunks: (typeof chunks.$inferInsert)[] }[] = [];
     const needingEmbeddings: { row: typeof chunks.$inferInsert; text: string }[] = [];
     let chunkCount = 0;
@@ -109,7 +119,7 @@ export async function processKnowledgeJob(
       const existing = oldByHash.get(contentHash);
       const id = `kd_${randomUUID()}`;
       const rows = existing
-        ? (await db.select().from(chunks).where(eq(chunks.documentId, existing.id)).orderBy(chunks.position))
+        ? (cachedByDocument.get(existing.id) ?? [])
           .map(chunk => ({ documentId: id, position: chunk.position, heading: chunk.heading, content: chunk.content, embedding: chunk.embedding, actionSemantics: checkedSemantics(chunk.actionSemantics, chunk.content) ?? null }))
         : chunkDocument(document, env.KNOWLEDGE_CHUNK_WORDS, env.KNOWLEDGE_CHUNK_OVERLAP).map((chunk, position) => ({ ...chunk, position, documentId: id, embedding: null }));
       chunkCount += rows.length;
@@ -155,11 +165,14 @@ export async function processKnowledgeJob(
         activeRevision: revision, embeddingKey, lastSyncedAt: time, updatedAt: time, nextSyncAt: readyAt(source, time),
       }).where(and(eq(sources.id, source.id), eq(sources.generation, source.generation), eq(sources.enabled, true))).returning({ id: sources.id });
       if (!activated) throw new KnowledgeError("sync_cancelled");
-      for (const entry of prepared) {
-        await transaction.insert(documents).values(entry.doc);
-        for (let offset = 0; offset < entry.chunks.length; offset += BATCH) {
-          await transaction.insert(chunks).values(entry.chunks.slice(offset, offset + BATCH));
-        }
+      // Insert complete document batches before chunk batches; keep the same
+      // atomic revision switch and bounded statement size.
+      for (let offset = 0; offset < prepared.length; offset += BATCH) {
+        await transaction.insert(documents).values(prepared.slice(offset, offset + BATCH).map(entry => entry.doc));
+      }
+      const allChunks = prepared.flatMap(entry => entry.chunks);
+      for (let offset = 0; offset < allChunks.length; offset += BATCH) {
+        await transaction.insert(chunks).values(allChunks.slice(offset, offset + BATCH));
       }
       await transaction.delete(documents).where(and(eq(documents.sourceId, source.id), ne(documents.revision, revision)));
     });

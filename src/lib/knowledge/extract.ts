@@ -25,7 +25,8 @@ function elementsIn(root: HtmlNode, max = 40_000): HtmlElement[] {
   return result;
 }
 
-function textIn(root: HtmlNode): string {
+function textIn(root: HtmlNode, depth = 0): string {
+  if (depth > 32) return "";
   const pending: (HtmlNode | string)[] = [root];
   const pieces: string[] = [];
   let length = 0;
@@ -45,15 +46,25 @@ function textIn(root: HtmlNode): string {
       length++;
     }
     const nodes = children(node);
-    if (element(node) && node.tagName === "ol" && !attr(node, "start") && attr(node, "reversed") === undefined) {
-      const items = nodes.filter(child => element(child) && child.tagName === "li");
-      if (items.length >= 2 && items.length <= 6 && items.every(item => element(item) && attr(item, "value") === undefined
-        && attr(item, "hidden") === undefined && attr(item, "aria-hidden") !== "true"
-        && !children(item).some(child => element(child) && BLOCK.has(child.tagName)))) {
-        const numbered = items.map((item, index) => `${index + 1}. ${textIn(item)}`).join("\n");
-        pending.push(numbered);
-        continue;
-      }
+    if (element(node) && (node.tagName === "ol" || node.tagName === "ul")) {
+      const items = nodes.filter(child => element(child) && child.tagName === "li" &&
+        attr(child, "hidden") === undefined && attr(child, "aria-hidden") !== "true") as HtmlElement[];
+      const reversed = attr(node, "reversed") !== undefined;
+      let number = Number(attr(node, "start") ?? (reversed ? items.length : 1));
+      if (!Number.isSafeInteger(number)) number = 1;
+      const numbered = items.map(item => {
+        const explicit = attr(item, "value");
+        if (explicit !== undefined && Number.isSafeInteger(Number(explicit))) number = Number(explicit);
+        const prefix = node.tagName === "ol" ? `${number}.` : "-";
+        number += reversed ? -1 : 1;
+        return `${prefix} ${textIn(item, depth + 1)}`;
+      }).join("\n");
+      pending.push(numbered);
+      continue;
+    }
+    if (element(node) && node.tagName === "tr") {
+      const cells = nodes.filter(child => element(child) && ["th", "td"].includes(child.tagName));
+      if (cells.length) { pending.push(cells.map(cell => textIn(cell, depth + 1).replace(/\n/g, " ")).join(" | ")); continue; }
     }
     for (let i = nodes.length - 1; i >= 0; i--) pending.push(nodes[i]);
   }
@@ -74,6 +85,7 @@ export function extractHtml(html: string, fallback: string) {
   // Traverse containers to retain section boundaries while extracting only readable text.
   const pending = [...children(body)].reverse();
   let heading: string | null = null;
+  const ancestors: { level: number; title: string }[] = [];
   let parts: string[] = [];
   let length = 0;
   const flush = () => {
@@ -87,7 +99,11 @@ export function extractHtml(html: string, fallback: string) {
       if (REMOVED.has(node.tagName) || attr(node, "hidden") !== undefined || attr(node, "aria-hidden") === "true") continue;
       if (headingNodes.includes(node.tagName)) {
         flush();
-        heading = textIn(node).slice(0, 200) || null;
+        const level = Number(node.tagName[1]);
+        const title = textIn(node).slice(0, 200);
+        while (ancestors.length && ancestors.at(-1)!.level >= level) ancestors.pop();
+        if (title && level > 1) ancestors.push({ level, title });
+        heading = ancestors.map(item => item.title).join(" › ").slice(0, 200) || (level === 1 ? title : null);
         continue;
       }
       if (["main", "article", "div", "section", "header", "details"].includes(node.tagName)) {
@@ -130,11 +146,21 @@ export function chunkDocument(document: KnowledgeDocument, size = 360, overlap =
   if (overlap < 0 || overlap >= size) throw new Error("invalid_chunk_window");
   const chunks: { heading: string | null; content: string }[] = [];
   for (const section of document.sections) {
-    const segments = section.content.split(/\n{2,}|\n(?=\d{1,2}[.)][^\S\n])|(?<=[.!?])\s+(?=\p{Lu})/u).flatMap(segment => {
+    // Preserve intact lists, tables and paragraphs whenever they fit.
+    const segments = section.content.split(/\n{2,}/).flatMap(segment => {
+      const normalized = segment.trim();
+      if (!normalized) return [];
+      if ((normalized.match(/\S+/g)?.length ?? 0) <= size && normalized.length <= 6500) return [normalized];
       const pieces: string[] = [];
-      const words = segment.match(/\S+/g) ?? [];
-      for (let start = 0; start < words.length; start += size) pieces.push(words.slice(start, start + size).join(" "));
-      return pieces.flatMap(piece => piece.match(/[\s\S]{1,6500}/gu) ?? []);
+      // Split long procedures at line boundaries first; only split oversized lines by words.
+      for (const line of normalized.split("\n")) {
+        const words = line.match(/\S+/g) ?? [];
+        for (let start = 0; start < words.length; start += size) {
+          const piece = words.slice(start, start + size).join(" ");
+          pieces.push(...(piece.match(/[\s\S]{1,6500}/gu) ?? []));
+        }
+      }
+      return pieces;
     });
     let parts: string[] = [];
     let length = 0;
