@@ -92,6 +92,7 @@ export type InterfaceElement = z.infer<typeof interfaceElement>;
 
 export const scanElements = z.object({
   version: z.number().int().positive(),
+  publish: z.boolean().optional(), complete: z.boolean().optional(),
   elements: z.array(interfaceElement.omit({ id: true, readable: true, lastObservedAt: true, semantic: true, descriptionEdited: true })).max(MAX_ELEMENTS),
 }).strict();
 

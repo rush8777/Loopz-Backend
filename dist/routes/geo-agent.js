@@ -339,7 +339,10 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
             const rule = target && !deniedByPolicy(snapshot, scope.siteId, page, target) &&
                 (task.plan.execution.policy ? policyCurrent(snapshot, task.plan.execution) && policyOperation(snapshot, scope.siteId, page, target)
                     : workflow && operationFor(workflow, page, target));
-            const rules = workflow?.scope ?? snapshot?.policy.controls.filter(entry => entry.siteId === scope.siteId).map(entry => entry.rule) ?? [];
+            const rules = workflow?.scope ?? page.active.elements.flatMap(element => {
+                const permitted = policyOperation(snapshot, scope.siteId, page, element);
+                return permitted ? [permitted] : [];
+            });
             if (!rule || !target || pageStatus(page) !== "ready" || !policyAllowsRule(snapshot, scope.siteId, page, target, rule) || !(await taskInstruction(tx, runtime, task, page, access)).valid)
                 return;
             const completion = step.completion;
@@ -358,7 +361,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
             // duplicate reviewed input names also require explicit clarification.
             const unique = rules.filter(needsVisitorValue).every(other => other.page === rule.page && other.targetId === rule.targetId ||
                 !!rule.inputName && !!other.inputName && other.inputName.trim().toLowerCase() !== name.trim().toLowerCase());
-            const explicit = unique ? explicitVisitorValue(rule, task.request ?? task.goal, name, rules.filter(needsVisitorValue).flatMap(other => other.inputName ? [other.inputName] : [])) : undefined;
+            const explicit = unique && (!task.plan.execution.policy || snapshot?.policy.controls.some(entry => entry.siteId === scope.siteId && entry.pageId === page.id && entry.rule.targetId === target.id)) ? explicitVisitorValue(rule, task.request ?? task.goal, name, rules.filter(needsVisitorValue).flatMap(other => other.inputName ? [other.inputName] : [])) : undefined;
             const value = needsVisitorValue(rule) ? validVisitorValue(rule, pending) ? pending : explicit : rule.allowedValues[0];
             return { rule, target, policyRevision: snapshot?.revision, view: { target: targetView(target), expected: targetView(expected), completion: completion.type,
                     ...(value !== undefined && { value }),

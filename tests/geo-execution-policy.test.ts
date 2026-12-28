@@ -37,3 +37,31 @@ describe("independent execution policy", () => {
     expect(policySchema.safeParse({ ...snapshot.policy, controls: [{ ...snapshot.policy.controls[0], rule: { ...snapshot.policy.controls[0].rule, interfaceRevision: undefined } }] }).success).toBe(false);
   });
 });
+
+describe("inherited website defaults", () => {
+  const inherited: PolicySnapshot = { revision: "policy", policy: {
+    enabled: true, controls: [], denied: [], websites: [{ siteId: "site", autoApprove: true, navigation: true, inputs: true }],
+  } };
+  const link = { ...target, role: "link", label: "Reports", description: "Reports", destination: "/reports" } as InterfaceElement;
+  it("uses no individual grants at scale and respects scope and explicit exclusions", () => {
+    const start = performance.now();
+    let accepted = 0;
+    for (let p = 0; p < 20; p++) for (let e = 0; e < 50; e++) {
+      const current = { ...page, id: "page-" + p };
+      const control = { ...link, id: "control-" + e };
+      if (policyOperation(inherited, "site", current, control)) accepted++;
+      expect(policyOperation(inherited, "other", current, control)).toBeUndefined();
+    }
+    console.log("1000 inherited decisions with tenant negatives (ms)", (performance.now() - start).toFixed(2));
+    expect(accepted).toBe(1000);
+    expect(policyOperation({ ...inherited, policy: { ...inherited.policy, pages: [{ siteId: "site", pageId: page.id, navigation: false }] } }, "site", page, link)).toBeUndefined();
+    expect(policyOperation({ ...inherited, policy: { ...inherited.policy, denied: [{ siteId: "site", pageId: page.id, controlId: link.id }] } }, "site", page, link)).toBeUndefined();
+  });
+  it("only permits narrowly supported local interactions", () => {
+    const marked = { ...target, label: "Search suppliers", selectors: ['[data-movcues-target="search"]'] };
+    expect(policyOperation(inherited, "site", page, marked)).toMatchObject({ operation: "type", valuePolicy: "visitor_text" });
+    expect(policyOperation(inherited, "site", page, { ...marked, label: "Delete supplier", role: "button" })).toBeUndefined();
+    expect(policyOperation(inherited, "site", page, { ...marked, readable: false })).toBeUndefined();
+    expect(policyOperation(inherited, "site", page, { ...marked, label: "Unknown action", role: "button" })).toBeUndefined();
+  });
+});
