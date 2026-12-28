@@ -316,7 +316,7 @@ export function registerGeoAgentRoutes(
         if (step.completion.type === "route") {
           const destination = page.active.elements.find(control => control.id === step.control)?.destination;
           const graph = destination && buildNavigationGraph(await taskPages(tx, runtime, page.route, [page.id, step.completion.destination]));
-          if (!graph || !graph.edges.get(page.id)?.some(edge => edge.control.id === step.control && edge.to.id === (step.completion as { destination: string }).destination)) {
+          if (!graph || !graph.explicitEdges.get(page.id)?.some(edge => edge.control.id === step.control && edge.to.id === (step.completion as { destination: string }).destination)) {
             return { valid: false, done: false, instruction: "" };
           }
           return { valid: true, done: false, instruction: step.instruction, target: step.control, expected: step.completion.destination };
@@ -362,7 +362,8 @@ export function registerGeoAgentRoutes(
       // duplicate reviewed input names also require explicit clarification.
       const unique = rules.filter(needsVisitorValue).every(other => other.page === rule.page && other.targetId === rule.targetId ||
         !!rule.inputName && !!other.inputName && other.inputName.trim().toLowerCase() !== name.trim().toLowerCase());
-      const explicit = unique ? explicitVisitorValue(rule, task.request ?? task.goal, name, rules.filter(needsVisitorValue).flatMap(other => other.inputName ? [other.inputName] : [])) : undefined;
+      const explicit = unique ? explicitVisitorValue(rule, task.request ?? task.goal, name, rules.filter(needsVisitorValue).flatMap(other => other.inputName ? [other.inputName] : []),
+        rules.filter(other => other.targetId !== rule.targetId && other.valuePolicy === "visitor_choice").flatMap(other => other.allowedValues)) : undefined;
       const value = needsVisitorValue(rule) ? validVisitorValue(rule, pending) ? pending : explicit : rule.allowedValues[0];
       return { rule, target, policyRevision: snapshot?.revision, view: { target: targetView(target), expected: targetView(expected), completion: completion.type,
         ...(value !== undefined && { value }),

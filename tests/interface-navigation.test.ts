@@ -51,6 +51,16 @@ describe("approved interface navigation", () => {
     expect(shortestPaths(graph, "/").has(other.id)).toBe(false);
   });
 
+  it("verifies a selected unique link without guessing among shared destinations", () => {
+    const source = page("Home", "/", [link("Team", "/team", true),
+      { ...link("Members", "/team"), selectors: ['[data-testid="members"]'] }]);
+    const graph = buildNavigationGraph([source, team]);
+    expect(shortestPaths(graph, source.id).has(team.id)).toBe(false);
+    expect(graph.explicitEdges.get(source.id)?.map(edge => edge.control.id)).toEqual(["Team", "Members"]);
+    source.definition.elements[1].selectors = source.definition.elements[0].selectors;
+    expect(buildNavigationGraph([source, team]).explicitEdges.get(source.id)).toEqual([]);
+  });
+
   it("retains verified link aliases without routing on visitor wording", () => {
     const home = page("Home", "/home", [link("Continue to overview", "/")]);
     const graph = buildNavigationGraph([home, dashboard, settings, team]);

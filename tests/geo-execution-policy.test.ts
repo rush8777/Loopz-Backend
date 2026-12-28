@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { deniedByPolicy, policyAllowsRule, policyCurrent, policyOperation, policyReference, policySchema, type PolicySnapshot } from "../src/lib/geoAgent/executionPolicy.js";
+import { descriptionBasis } from "../src/lib/interfaceKnowledge/semantics.js";
 import type { InterfaceElement } from "../src/lib/interfaceKnowledge/contracts.js";
 
 const page = { id: "page", route: "/procurement", revision: "rev" };
@@ -32,7 +33,22 @@ describe("independent execution policy", () => {
     expect(policyOperation(snapshot, "site", page, { ...target, label: "Delete supplier" })).toBeUndefined();
     expect(policyAllowsRule(snapshot, "site", page, target, { ...snapshot.policy.controls[0].rule, valuePolicy: "visitor_number" })).toBe(false);
   });
-  it("rejects duplicate rules and invented semantic review", () => {
+  it("requires current semantic proof for reviewed wording and never authorizes submission", () => {
+    const navigation = { ...target, role: "link" as const, label: "New purchase order", destination: "/builder",
+      description: "Opens an empty form for review." };
+    const entry = snapshot.policy.controls[0];
+    const rule = { page: page.route, interfaceRevision: page.revision, targetId: target.id, operation: "navigate" as const, allowedValues: [] };
+    const policy = { ...snapshot, policy: { ...snapshot.policy, controls: [{ ...entry, rule }] } };
+    expect(policyOperation(policy, "site", page, navigation)).toBeUndefined();
+    const reviewed = { ...policy, policy: { ...policy.policy, controls: [{ ...entry, rule: { ...rule,
+      semanticReview: { basis: descriptionBasis(navigation), quote: navigation.description } } }] } };
+    expect(policyOperation(reviewed, "site", page, navigation)?.operation).toBe("navigate");
+    expect(policyOperation(reviewed, "site", page, { ...navigation, description: "Submits the order." })).toBeUndefined();
+    const submit = { ...navigation, label: "Submit purchase order" };
+    reviewed.policy.controls[0].rule.semanticReview.basis = descriptionBasis(submit);
+    expect(policyOperation(reviewed, "site", page, submit)).toBeUndefined();
+  });
+  it("rejects duplicate rules and missing revision bindings", () => {
     expect(policySchema.safeParse({ ...snapshot.policy, controls: [...snapshot.policy.controls, ...snapshot.policy.controls] }).success).toBe(false);
     expect(policySchema.safeParse({ ...snapshot.policy, controls: [{ ...snapshot.policy.controls[0], rule: { ...snapshot.policy.controls[0].rule, interfaceRevision: undefined } }] }).success).toBe(false);
   });

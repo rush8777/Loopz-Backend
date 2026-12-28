@@ -41,12 +41,17 @@ describe("visitor execution values", () => {
     expect(explicitVisitorValue(number, "Enter 42 in Quantity", "Quantity")).toBe("42");
     expect(explicitVisitorValue(number, "Quantity: 42, Quantity: 43", "Quantity")).toBeUndefined();
     expect(explicitVisitorValue(number, "Open item 42", "Quantity")).toBeUndefined();
+    expect(explicitVisitorValue(number, "With quantity 42", "Quantity")).toBe("42");
     expect(explicitVisitorValue(number, "Don't set Quantity to 42", "Quantity")).toBeUndefined();
     expect(explicitVisitorValue(number, "Quantity: 42 or 43", "Quantity")).toBeUndefined();
     expect(explicitVisitorValue(rule(), 'Set Name to "Alice Smith", and set Quantity to 42', "Name")).toBe("Alice Smith");
     const choice = rule({ operation: "select", valuePolicy: "visitor_choice", allowedValues: ["Blue", "Red"] });
     expect(explicitVisitorValue(choice, "Select blue for Colour", "Colour")).toBe("Blue");
     expect(explicitVisitorValue(choice, "Colour: Green", "Colour")).toBeUndefined();
+    expect(explicitVisitorValue(choice, "Prepare the Blue item", "Colour")).toBe("Blue");
+    expect(explicitVisitorValue(choice, "Prepare the Blue item", "Colour", [], ["Blue"])).toBeUndefined();
+    expect(explicitVisitorValue(choice, "Compare Blue and Red", "Colour")).toBeUndefined();
+    expect(explicitVisitorValue(choice, "Do not select Blue", "Colour")).toBeUndefined();
     const checkbox = rule({ operation: "select", valuePolicy: "visitor_checkbox" });
     expect(explicitVisitorValue(checkbox, "Uncheck Include details", "Include details")).toBe("false");
     expect(explicitVisitorValue(checkbox, "Check Include details", "Include details")).toBe("true");

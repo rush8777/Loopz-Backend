@@ -86,7 +86,7 @@ export type SkillDiagnostics = {
   degraded: boolean;
   agent?: {
     executionId: string; provider: string | null; model: string | null; flags: string[];
-    providerCalls: number; toolCalls: number; tools: { name: string; arguments: string[]; durationMs: number;
+    providerCalls: number; providerMs?: number; knowledgeMs?: number; toolCalls: number; tools: { name: string; arguments: string[]; durationMs: number;
       resultCount?: number; error?: string; cached?: boolean }[];
     fallbackReason?: string; firstDeltaMs: number | null; firstActionMs?: number | null; totalMs: number; inputTokens: number;
     localTrace?: import("../geoAgent/localTrace.js").GeoLocalTrace["events"];

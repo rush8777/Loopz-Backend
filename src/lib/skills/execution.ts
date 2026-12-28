@@ -14,7 +14,7 @@ export type ExecutionSkill = { id: string; revision: string; policy?: true };
 export type ExecutionScope = NaturalLanguageSkill["scope"][number];
 export const executionEnabled = (siteId: string) => env.GEO_EXECUTION_ENABLED && env.GEO_EXECUTION_SITE_IDS.includes(siteId);
 
-const reviewKey = (rule: ExecutionScope) => rule.page + "\0" + rule.targetId;
+export const reviewKey = (rule: ExecutionScope) => rule.page + "\0" + rule.targetId;
 const reviewText = (target: InterfaceElement) => `Control: ${target.label} (${target.role}). ${target.description}`;
 const needsSemanticReview = (target: InterfaceElement) => hasRestrictedActionWording([target.label, target.description].join(" "));
 type ExecutionReviews = Map<string, NonNullable<ExecutionScope["semanticReview"]>>;
@@ -96,10 +96,16 @@ async function loadExecutionTarget(db: DbExecutor, scope: KnowledgeScope, rule: 
  * the publication transaction. The transaction rechecks every proof and revision. */
 export async function prepareExecutionReviews(db: DbExecutor, scope: KnowledgeScope, draft: NaturalLanguageSkill, provider: AiProvider | null,
   reserve: () => Promise<((usage: AiGenerateResult["usage"]) => Promise<void>) | undefined>) {
+  if (draft.metadata.preconditions.length || !executionInputsBound(draft)) return new Map<string, NonNullable<ExecutionScope["semanticReview"]>>();
+  return prepareExecutionControlReviews(db, scope, draft.scope, provider, reserve);
+}
+
+export async function prepareExecutionControlReviews(db: DbExecutor, scope: KnowledgeScope, rules: ExecutionScope[], provider: AiProvider | null,
+  reserve: () => Promise<((usage: AiGenerateResult["usage"]) => Promise<void>) | undefined>) {
   const reviews: ExecutionReviews = new Map();
-  if (!provider || !executionEnabled(scope.siteId) || draft.metadata.preconditions.length || !executionInputsBound(draft)) return reviews;
+  if (!provider || !executionEnabled(scope.siteId)) return reviews;
   const candidates = [];
-  for (const rule of draft.scope) {
+  for (const rule of rules) {
     const found = rule.reviewed && await loadExecutionTarget(db, scope, rule);
     if (found && needsSemanticReview(found.target) && reviewableOperation(rule, found.target)) candidates.push({ rule, target: found.target });
   }
@@ -157,7 +163,7 @@ export function operationFor(workflow: NaturalLanguageSkill, page: { route: stri
 
 /** Extract only explicit, uniquely named visitor assignments. Never infer a
  * value from the model's workflow instruction or a previous demonstration. */
-export function explicitVisitorValue(rule: ExecutionScope, request: string, name: string, otherNames: string[] = []): string | undefined {
+export function explicitVisitorValue(rule: ExecutionScope, request: string, name: string, otherNames: string[] = [], otherChoices: string[] = []): string | undefined {
   if (!needsVisitorValue(rule) || !name.trim() || request.length > 4000 ||
     /\b(?:or|maybe|perhaps|instead|unless|if|not|never|don't|do not|rather)\b/i.test(request)) return;
   if (request.includes("?") && !/^\s*(?:can|could|would) you\b[^?]*\?\s*$/i.test(request)) return;
@@ -177,6 +183,19 @@ export function explicitVisitorValue(rule: ExecutionScope, request: string, name
   if (rule.valuePolicy === "visitor_checkbox") {
     const actions = new RegExp(`\\b(check|uncheck)\\s+${field}${end}`, "giu");
     for (const match of request.matchAll(actions)) candidates.push(match[1].toLowerCase() === "check" ? "true" : "false");
+  }
+  if (rule.valuePolicy === "visitor_number") {
+    // A named numeric field followed immediately by its value is an assignment.
+    const adjacent = new RegExp(`${field}\\s+(?:of\\s+)?(-?\\d+(?:\\.\\d+)?)${end}`, "giu");
+    for (const match of request.matchAll(adjacent)) candidates.push(match[1]);
+  }
+  if (rule.valuePolicy === "visitor_choice") {
+    // An explicitly named option can identify a single approved choice control.
+    // Never infer a free-form value or choose between multiple matching options.
+    const matches = rule.allowedValues.filter(option => new RegExp(
+      `(?<![\\p{L}\\p{N}_])${escape(option)}(?![\\p{L}\\p{N}_])`, "iu").test(request));
+    if (matches.length > 1) return;
+    if (!candidates.length && matches.length === 1 && !otherChoices.some(choice => choice.toLowerCase() === matches[0].toLowerCase())) candidates.push(matches[0]);
   }
   if (!candidates.length) return;
   const resolved = candidates.map(candidate => {

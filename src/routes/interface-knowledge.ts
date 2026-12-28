@@ -17,6 +17,7 @@ import { interfaceSiteOrigin, isInterfaceDevUrl, isLoopback, sameInterfaceEnviro
 import { pageScope, rescan, restrictActive, summarizePage, type InterfacePage } from "../lib/interfaceKnowledge/registry.js";
 import { loadPagePathStats } from "../lib/pages/pageAggregation.js";
 import type { PageRule } from "../lib/pages/types.js";
+import { prepareExecutionControlReviews, reviewKey } from "../lib/skills/execution.js";
 import { policyOperation, policySchema, v2Enabled } from "../lib/geoAgent/executionPolicy.js";
 import { env } from "../config.js";
 
@@ -114,6 +115,35 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
       const { orgId, siteId } = request.params as Params;
       if (!v2Enabled(siteId)) return reply.code(403).send({ error: "execution_v2_disabled" });
       const input = z.object({ revision: z.string().nullable(), policy: policySchema }).strict().parse(request.body);
+      const [prior] = await db.select().from(geoExecutionPolicies).where(eq(geoExecutionPolicies.orgId, orgId)).limit(1);
+      if ((prior?.revision ?? null) !== input.revision) return reply.code(409).send({ error: "policy_conflict" });
+      const changed = input.policy.controls.filter(entry => !prior?.policy.controls.some(old => JSON.stringify(old) === JSON.stringify(entry)));
+      // Only the current site's administrator can change its controls. Never accept
+      // a client-supplied proof for a changed rule, including a copied older proof.
+      if (changed.some(entry => entry.siteId !== siteId) || prior?.policy.controls.some(old =>
+        old.siteId !== siteId && !input.policy.controls.some(entry => JSON.stringify(old) === JSON.stringify(entry)))) {
+        return reply.code(403).send({ error: "invalid_policy_site" });
+      }
+      const reviews = await prepareExecutionControlReviews(db, { orgId, siteId },
+        changed.filter(entry => ["low", "moderate"].includes(entry.risk)).map(entry => ({ ...entry.rule, reviewed: true as const })),
+        provider, async () => {
+          const day = new Date().toISOString().slice(0, 10);
+          const reserved = ENRICHMENT_RESERVATION;
+          const [usage] = await db.insert(geoAgentUsage).values({ siteId, day, tokens: reserved }).onConflictDoUpdate({
+            target: [geoAgentUsage.siteId, geoAgentUsage.day], set: { tokens: sql`${geoAgentUsage.tokens} + ${reserved}` },
+            setWhere: lte(geoAgentUsage.tokens, env.GEO_AGENT_DAILY_TOKEN_LIMIT - reserved),
+          }).returning({ tokens: geoAgentUsage.tokens });
+          if (!usage) return;
+          return async result => {
+            await db.update(geoAgentUsage).set({ tokens: sql`max(0, ${geoAgentUsage.tokens} - ${reserved} + ${result.totalTokens})` })
+              .where(and(eq(geoAgentUsage.siteId, siteId), eq(geoAgentUsage.day, day)));
+          };
+        });
+      for (const entry of changed) {
+        delete entry.rule.semanticReview;
+        const proof = reviews.get(reviewKey(entry.rule));
+        if (proof) entry.rule.semanticReview = proof;
+      }
       const saved = await runEntitlementTransaction(db, async tx => {
         const [current] = await tx.select().from(geoExecutionPolicies).where(eq(geoExecutionPolicies.orgId, orgId)).limit(1);
         if ((current?.revision ?? null) !== input.revision) return;

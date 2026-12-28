@@ -5,7 +5,7 @@ import { geoExecutionPolicies } from "../../db/schema.js";
 import { env } from "../../config.js";
 import type { InterfaceElement } from "../interfaceKnowledge/contracts.js";
 import { interactionScope } from "../skills/contracts.js";
-import { executionEnabled, executionProposalStatus, executionValuePolicyReady, type ExecutionScope, type ExecutionSkill } from "../skills/execution.js";
+import { executionEnabled, eligibleExecutionTarget, executionValuePolicyReady, type ExecutionScope, type ExecutionSkill } from "../skills/execution.js";
 
 const risk = z.enum(["low", "moderate", "high", "critical", "unknown"]);
 const id = z.string().min(1).max(100);
@@ -21,7 +21,7 @@ export const policySchema = z.object({
   const seen = new Set<string>();
   for (const entry of policy.controls) {
     const key = [entry.siteId, entry.pageId, entry.rule.targetId].join("\0");
-    if (seen.has(key) || !entry.rule.interfaceRevision || entry.rule.semanticReview || !executionValuePolicyReady(entry.rule)) {
+    if (seen.has(key) || !entry.rule.interfaceRevision || !executionValuePolicyReady(entry.rule)) {
       ctx.addIssue({ code: "custom", message: "Invalid or duplicate execution control rule" });
     }
     seen.add(key);
@@ -66,7 +66,7 @@ export function policyOperation(snapshot: PolicySnapshot | undefined, siteId: st
   if (!entry || entry.rule.page !== page.route || entry.rule.interfaceRevision !== page.revision || !["low", "moderate"].includes(entry.risk)) return;
   // No free-form model classification, no semantic overrides from documentation.
   const rule = { ...entry.rule, reviewed: true as const };
-  if (!executionValuePolicyReady(rule) || executionProposalStatus(rule, target) !== "proposed") return;
+  if (!executionValuePolicyReady(rule) || !eligibleExecutionTarget(rule, target)) return;
   return rule;
 }
 
