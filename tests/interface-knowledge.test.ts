@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { scriptedGeoTurn } from "./fixtures/geo-model.js";
 import { createTestApp, signup } from "./helpers.js";
 import { env } from "../src/config.js";
-import { geoAgentConversations, interfaceEmbeddings, knowledgeSources, pageDefinitions, sessionEvents, sites } from "../src/db/schema.js";
+import { geoAgentConversations, geoExecutionPolicies, interfaceEmbeddings, knowledgeSources, pageDefinitions, sessionEvents, sites } from "../src/db/schema.js";
 import { matchInterfaceRoute, observationInput } from "../src/lib/interfaceKnowledge/contracts.js";
 import { currentInterfacePage } from "../src/lib/interfaceKnowledge/registry.js";
 import { processKnowledgeJob } from "../src/lib/knowledge/jobs.js";
@@ -259,6 +259,61 @@ describe("approved interface registry", () => {
       expect(manual.semantic).toBeUndefined();
       expect(manual.descriptionEdited).toBe(true);
     } finally { await ctx.app.close(); ctx.cleanup(); }
+  });
+
+  it("automatically approves the same staged controls after existing enrichment, without promoting stale or excluded entries", async () => {
+    const ctx = await setup();
+    const prior = [env.GEO_EXECUTION_ENABLED, env.GEO_EXECUTION_V2_ENABLED, env.GEO_EXECUTION_SITE_IDS] as const;
+    try {
+      env.GEO_EXECUTION_ENABLED = env.GEO_EXECUTION_V2_ENABLED = true;
+      env.GEO_EXECUTION_SITE_IDS = [ctx.site.id];
+      await ctx.db.insert(geoExecutionPolicies).values({ orgId: ctx.owner.org.id, revision: randomUUID(),
+        policy: { enabled: true, controls: [], denied: [], websites: [{ siteId: ctx.site.id, autoApprove: true, navigation: true, inputs: true }] } });
+      const admin = (method: "GET" | "POST", url: string, payload?: object) => ctx.app.inject({ method, url, headers: ctx.headers, payload });
+      const created = await admin("POST", ctx.base, { name: "Reports", url: origin + "/reports" });
+      const url = ctx.base + "/" + created.json().page.id;
+      async function exchange() {
+        const launch = await admin("POST", url + "/scan");
+        return (await ctx.app.inject({ method: "POST", url: "/public/interface-editor/exchange", headers: { origin },
+          payload: { token: new URL(launch.json().launchUrl).searchParams.get("movcues_editor_token") } })).json();
+      }
+      const session = await exchange();
+      expect(session.autoApprove).toBe(true);
+      const editor = (endpoint: string, payload: object, token = session.token) =>
+        ctx.app.inject({ method: "POST", url: "/public/interface-editor/" + endpoint,
+          headers: { origin, authorization: "Bearer " + token }, payload });
+      const elements = [
+        { ...button, label: "Search reports", role: "textbox", description: "Textbox labeled Search reports.", selectors: ['[data-movcues-target="search-reports"]'] },
+        { ...button, label: "Delete report", description: "Button labeled Delete report.", selectors: ['[data-testid="delete-report"]'] },
+        { ...button, label: "Options", description: "Button labeled Options.", selectors: ['[data-testid="options"]'] },
+      ];
+      const staged = await editor("draft", { version: 1, elements });
+      expect(staged.statusCode, staged.body).toBe(200);
+      const { pending, matches } = staged.json();
+      expect(pending).toBeTruthy();
+      const ids = matches.map(({ element }: any) => element.id);
+      const other = await exchange();
+      expect((await editor("draft", { version: 2, elements, pending }, other.token)).statusCode).toBe(400);
+      ctx.generate.mockImplementation(async () => ({ text: JSON.stringify({ suggestions: [
+        { control: 1, description: "Find reports matching a search term.", goals: ["Find reports"] },
+        { control: 2, description: "Deletes the selected report.", goals: ["Delete report"] },
+      ] }), provider: "mock", model: "fixture", usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 } }));
+      const enriched = await editor("enrich", { version: 2, ids: ids.slice(0, 2) });
+      expect(enriched.statusCode, enriched.body).toBe(200);
+      const changes = enriched.json().suggestions.map(({ id, description, semantic, proof }: any) => ({ id, description, ai: { semantic, proof } }));
+      const saved = await editor("descriptions", { version: 2, changes, pending });
+      expect(saved.statusCode, saved.body).toBe(200);
+      expect((await editor("draft", { version: 3, elements, pending, publish: true })).statusCode).toBe(400);
+      const published = await editor("draft", { version: 3, elements, pending: saved.json().pending, publish: true, complete: true });
+      expect(published.statusCode, published.body).toBe(200);
+      expect(published.json().matches.map(({ element }: any) => element.readable)).toEqual([true, false, false]);
+      const active = (await admin("GET", url)).json().page.active;
+      expect(active.elements).toHaveLength(1);
+      expect(active.elements[0]).toMatchObject({ id: ids[0], description: changes[0].description, semantic: changes[0].ai.semantic, readable: true });
+    } finally {
+      [env.GEO_EXECUTION_ENABLED, env.GEO_EXECUTION_V2_ENABLED, env.GEO_EXECUTION_SITE_IDS] = prior;
+      await ctx.app.close(); ctx.cleanup();
+    }
   });
 
   it("saves inferred and observed descriptions for undocumented scanner controls without approving them", async () => {

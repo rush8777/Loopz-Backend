@@ -86,6 +86,7 @@ export const interfaceDefinition = z.object({
 export const scanElements = z.object({
     version: z.number().int().positive(),
     publish: z.boolean().optional(), complete: z.boolean().optional(),
+    pending: z.string().max(10000).optional(),
     elements: z.array(interfaceElement.omit({ id: true, readable: true, lastObservedAt: true, semantic: true, descriptionEdited: true })).max(MAX_ELEMENTS),
 }).strict();
 export const approvedStructure = z.enum(["navigation", "dialog", "menu", "form", "table"]);

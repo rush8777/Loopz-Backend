@@ -50,6 +50,24 @@ function scannerProof(sessionHash: string, page: InterfacePage, id: string, desc
     .update(JSON.stringify(["interface-description-v1", sessionHash, page.id, page.version, id, description, interfaceSemantics.parse(semantic)]))
     .digest();
 }
+// Track only newly staged controls, scoped to this scanner session and exact
+// draft version. Rotate after every write; a stale or forged token cannot
+// promote an older excluded control. No new persistent state is needed.
+function pendingProof(session: string, pageId: string, version: number, ids: string[]) {
+  const payload = Buffer.from(JSON.stringify(ids)).toString("base64url");
+  const mac = createHmac("sha256", env.JWT_SECRET).update(JSON.stringify(["interface-pending-v1", session, pageId, version, payload])).digest("hex");
+  return payload + "." + mac;
+}
+function pendingIds(proof: string | undefined, session: string, page: InterfacePage): Set<string> | undefined {
+  if (!proof) return new Set();
+  try {
+    const ids = z.array(z.uuid()).max(160).parse(JSON.parse(Buffer.from(proof.split(".")[0], "base64url").toString()));
+    const expected = pendingProof(session, page.id, page.version, ids);
+    return expected.length === proof.length && timingSafeEqual(Buffer.from(expected), Buffer.from(proof)) ? new Set(ids) : undefined;
+  } catch { return undefined; }
+}
+const scanIdentity = (element: InterfaceElement) => JSON.stringify([element.role, element.label, element.category, element.container,
+  element.parentLabel, element.destination, element.selectors]);
 type Params = { orgId: string; siteId: string; pageId?: string };
 
 export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provider: AiProvider | null, embedder: KnowledgeEmbedder | null) {
@@ -333,8 +351,10 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
     routes.post("/descriptions", async (request, reply) => {
       const record = await editorAccess(request);
       if (!record) return reply.code(404).send({ error: "interface_scan_unavailable" });
-      const input = z.object({ version, changes: z.array(scannerChange).min(1).max(8) }).strict().parse(request.body);
+      const input = z.object({ version, changes: z.array(scannerChange).min(1).max(8), pending: z.string().max(10000).optional() }).strict().parse(request.body);
       if (input.version !== record.page.version) return reply.code(409).send({ error: "interface_conflict" });
+      const pending = pendingIds(input.pending, record.session.tokenHash, record.page);
+      if (!pending) return reply.code(400).send({ error: "invalid_interface_pending" });
       const byId = new Map(record.page.draft.elements.map(element => [element.id, element]));
       const changes = new Map<string, InterfaceElement>();
       for (const { id, description, ai } of input.changes) {
@@ -345,26 +365,49 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
           scannerProof(record.session.tokenHash, record.page, id, description, ai.semantic)))) {
           return reply.code(400).send({ error: "invalid_interface_suggestion" });
         }
+        if (!ai) pending.delete(id);
         changes.set(id, next);
       }
       const draft = { ...record.page.draft, elements: record.page.draft.elements.map(element => changes.get(element.id) ?? element) };
       const [updated] = await db.update(pages).set({ draft, version: input.version + 1, updatedAt: new Date() })
         .where(and(eq(pages.id, record.page.id), eq(pages.version, input.version))).returning({ version: pages.version });
       if (!updated) return reply.code(409).send({ error: "interface_conflict" });
-      return { version: updated.version, elements: [...changes.values()].map(scannerDescription) };
+      return { version: updated.version, pending: pendingProof(record.session.tokenHash, record.page.id, updated.version, [...pending]), elements: [...changes.values()].map(scannerDescription) };
     });
     routes.post("/draft", { bodyLimit: 65_536 }, async (request, reply) => {
       const record = await editorAccess(request);
       if (!record) return reply.code(404).send({ error: "interface_scan_unavailable" });
       const input = scanElements.parse(request.body);
       if (input.version !== record.page.version) return reply.code(409).send({ error: "interface_conflict" });
+      const pending = pendingIds(input.pending, record.session.tokenHash, record.page);
+      if (!pending) return reply.code(400).send({ error: "invalid_interface_pending" });
       const now = new Date();
       const scanned = rescan(record.page, input, now);
+      const originals = new Map(record.page.draft.elements.map(element => [element.id, element]));
+      const observed = new Set(scanned.matched.map(item => item.id));
+      for (const element of scanned.draft.elements) {
+        if (!observed.has(element.id)) continue;
+        const old = originals.get(element.id);
+        if (!old) pending.add(element.id);
+        else if (scanIdentity(old) !== scanIdentity(element)) pending.delete(element.id);
+      }
       const saved = await runEntitlementTransaction(db, async tx => {
         const snapshot = await loadExecutionPolicy(tx, record.page.orgId, record.page.siteId);
         const automatic = !!input.publish && inheritedDefaults(snapshot, record.page.siteId, record.page.id).autoApprove;
         const { differences, matched } = scanned;
-        const { draft, active } = automatic ? autoApproveScan(record.page, scanned.draft, matched, !!input.complete && !differences.overflow)
+        // Recheck source visibility at publication, not just when AI proof was saved.
+        const eligible = new Set(pending);
+        if (automatic) {
+          const checked = new Map<string, boolean>();
+          for (const element of scanned.draft.elements) {
+            if (!eligible.has(element.id) || !observed.has(element.id)) continue;
+            const evidence = currentSemantics(element)?.evidence;
+            if (evidence?.kind !== "documentation") continue;
+            if (!checked.has(evidence.id)) checked.set(evidence.id, await currentPublicChunk(tx, record.page, evidence.id));
+            if (!checked.get(evidence.id)) eligible.delete(element.id);
+          }
+        }
+        const { draft, active } = automatic ? autoApproveScan(record.page, scanned.draft, matched, !!input.complete && !differences.overflow && !differences.ambiguous, eligible)
           : { draft: scanned.draft, active: record.page.active };
         const changed = JSON.stringify(active) !== JSON.stringify(record.page.active);
         const revision = changed && active ? randomUUID() : record.page.revision;
@@ -390,7 +433,8 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
       if (!saved) return reply.code(409).send({ error: "interface_conflict" });
       const { updated, draft, automatic, differences, matched } = saved;
       const byId = new Map(draft.elements.map(element => [element.id, element]));
-      return { version: updated.version, automatic, differences, matches: matched.map(({ index, id }) => ({ index, element: scannerDescription(byId.get(id)!) })) };
+      if (automatic) for (const element of draft.elements) if (element.readable) pending.delete(element.id);
+      return { version: updated.version, automatic, pending: pendingProof(record.session.tokenHash, record.page.id, updated.version, [...pending]), differences, matches: matched.map(({ index, id }) => ({ index, element: scannerDescription(byId.get(id)!) })) };
     });
   }, { prefix: editorPrefix });
 }

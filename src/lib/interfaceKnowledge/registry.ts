@@ -3,7 +3,7 @@ import { and, eq, isNotNull, sql } from "drizzle-orm";
 import type { DbExecutor } from "../../db/client.js";
 import { interfacePages as pages } from "../../db/schema.js";
 import { interfaceDefinition, interfaceElementKey, MAX_ELEMENTS, matchInterfaceRoute, scanElements, type InterfaceDefinition } from "./contracts.js";
-import { descriptionBasis, genericDescription } from "./semantics.js";
+import { currentSemantics, genericDescription } from "./semantics.js";
 import { hasRestrictedActionWording } from "../knowledge/actionSemantics.js";
 import { isInterfaceDevUrl, isLoopback, sameInterfaceEnvironment } from "./pageUrl.js";
 
@@ -114,28 +114,30 @@ export function rescan(page: InterfacePage, input: typeof scanElements._output, 
 
 /** Auto-publication only adds newly witnessed, uniquely locatable controls.
  * Never promote previously excluded/changed controls or unsaved admin edits. */
-export function autoApproveScan(page: InterfacePage, draft: InterfaceDefinition, matched: {index: number; id: string}[], complete: boolean) {
+export function autoApproveScan(page: InterfacePage, draft: InterfaceDefinition, matched: {index: number; id: string}[], complete: boolean, staged = new Set<string>()) {
   const previous = new Map(page.draft.elements.map(element => [element.id, element]));
   const observed = new Set(matched.map(item => item.id));
   const active = new Map(page.active?.elements.map(element => [element.id, element]));
   const locatorCounts = new Map<string, number>();
   for (const element of draft.elements) for (const selector of element.selectors)
     locatorCounts.set(selector, (locatorCounts.get(selector) ?? 0) + 1);
+  const promoted = new Set<string>();
   const elements = draft.elements.map(element => {
     if (!observed.has(element.id)) return complete && previous.has(element.id) ? { ...element, readable: false } : element;
-    if (previous.has(element.id) || hasRestrictedActionWording(element.label) || !element.selectors.length || !element.selectors.every(selector => locatorCounts.get(selector) === 1)) return element;
-    // Scanner descriptions are observations, never invented outcomes.
-    const next = { ...element, readable: true };
-    return { ...next, semantic: { basis: descriptionBasis(next), goals: [], evidence: { kind: "observed" as const, id: next.id } } };
+    if (!staged.has(element.id) || active.has(element.id) || element.descriptionEdited || !currentSemantics(element) || hasRestrictedActionWording(element.label + " " + element.description) || !element.selectors.length || !element.selectors.every(selector => locatorCounts.get(selector) === 1)) return element;
+    // Retain the original validated enrichment and its provenance.
+    promoted.add(element.id);
+    return { ...element, readable: true };
   });
-  const result = interfaceDefinition.parse({ ...draft, ...(!page.active && { liveEnabled: true }), elements });
+  const result = interfaceDefinition.parse({ ...draft, ...(!page.active && promoted.size > 0 && { liveEnabled: true }), elements });
   const published = elements.flatMap(element => {
     const before = active.get(element.id);
-    if (!before && !previous.has(element.id) && element.readable) return [element];
+    if (!before && promoted.has(element.id)) return [element];
     if (!before) return [];
     // Preserve the approved definition; immediately withdraw changed or missing controls.
     return [{ ...before, readable: before.readable && element.readable }];
   });
+  if (!page.active && !promoted.size) return { draft: result, active: null };
   const definition = interfaceDefinition.parse({ ...(page.active ?? { ...page.draft, elements: [], liveEnabled: true }), elements: published });
   return { draft: result, active: definition };
 }
