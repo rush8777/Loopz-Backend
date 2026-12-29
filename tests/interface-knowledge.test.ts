@@ -29,6 +29,43 @@ async function setup(embedder: KnowledgeEmbedder | null = null, agentTurn = scri
   return { ...ctx, owner, site, headers, base, generate, scope: { orgId: owner.org.id, siteId: site.id } };
 }
 
+describe("continuous interface learning", () => {
+  it("scopes a persistent admin scan to one site, reuses routes and rejects stale and revoked writes", async () => {
+    const ctx = await setup();
+    try {
+      const start = await ctx.app.inject({ method: "POST", url: ctx.base.replace(/\/pages$/, "/learn"), headers: ctx.headers,
+        payload: { url: origin + "/workspace" } });
+      expect(start.statusCode, start.body).toBe(201);
+      const token = new URL(start.json().launchUrl).searchParams.get("movcues_editor_token");
+      const exchange = () => ctx.app.inject({ method: "POST", url: "/public/interface-editor/exchange", headers: { origin }, payload: { token } });
+      const root = (await exchange()).json();
+      expect(root.continuous).toBe(true);
+      expect((await exchange()).statusCode).toBe(404);
+      const post = (action: string, access: string, payload: object, host = origin) => ctx.app.inject({
+        method: "POST", url: "/public/interface-editor/" + action, headers: { origin: host, authorization: "Bearer " + access }, payload,
+      });
+      const resume = (path: string, siteId = ctx.site.siteId, host = origin) =>
+        post("resume", root.token, { path, siteId, name: "Projects" }, host);
+      expect((await resume("/projects", "other")).statusCode).toBe(404);
+      expect((await resume("/projects", ctx.site.siteId, "https://other.test")).statusCode).toBe(404);
+      expect((await resume("/projects?secret=private")).statusCode).toBe(400);
+      const first = (await resume("/projects")).json();
+      const elements = [{ ...button, selectors: ['[id="create-project"]'] }];
+      const saved = (await post("draft", first.token, { version: first.version, elements })).json();
+      expect(saved.differences.added).toBe(1);
+      const again = (await resume("/projects/")).json();
+      expect(again.pageId).toBe(first.pageId);
+      expect(again.elements).toHaveLength(1);
+      const unchanged = (await post("draft", again.token, { version: again.version, elements })).json();
+      expect(unchanged.version).toBe(saved.version);
+      expect((await post("draft", first.token, { version: first.version, elements })).statusCode).toBe(409);
+      expect((await post("stop", root.token, {})).statusCode).toBe(204);
+      expect((await post("draft", again.token, { version: again.version, elements })).statusCode).toBe(404);
+      expect((await resume("/another")).statusCode).toBe(404);
+    } finally { await ctx.app.close(); ctx.cleanup(); }
+  });
+});
+
 describe("approved interface registry", () => {
   it("accepts local HTML paths with digits and underscores on the configured site origin", async () => {
     const ctx = await setup();

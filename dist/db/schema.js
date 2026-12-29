@@ -1263,6 +1263,11 @@ export const interfacePages = sqliteTable("interface_pages", {
     lastScannedAt: integer("last_scanned_at", { mode: "timestamp_ms" }),
     updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 }, table => [uniqueIndex("interface_pages_route").on(table.siteId, table.route)]);
+export const interfacePreviews = sqliteTable("interface_previews", {
+    pageId: text("page_id").primaryKey().references(() => interfacePages.id, { onDelete: "cascade" }),
+    image: text("image").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+});
 export const interfaceScanSessions = sqliteTable("interface_scan_sessions", {
     tokenHash: text("token_hash").primaryKey(),
     pageId: text("page_id").notNull().references(() => interfacePages.id, { onDelete: "cascade" }),
@@ -1270,6 +1275,8 @@ export const interfaceScanSessions = sqliteTable("interface_scan_sessions", {
     origin: text("origin").notNull(),
     expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
     exchanged: integer("exchanged", { mode: "boolean" }).notNull().default(false),
+    continuous: integer("continuous", { mode: "boolean" }).notNull().default(false),
+    parentHash: text("parent_hash"),
 });
 export const interfaceEmbeddings = sqliteTable("interface_embeddings", {
     fingerprint: text("fingerprint").primaryKey(),

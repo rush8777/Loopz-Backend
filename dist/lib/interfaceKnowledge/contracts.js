@@ -44,7 +44,7 @@ export function routeOverlaps(first, second) {
     return left.length === right.length && left.every((part, i) => part === right[i] || part.startsWith(":") || right[i].startsWith(":"));
 }
 export const staticLocator = z.string().max(58)
-    .refine(value => /^\[data-(?:qa|testid|movcues-target)="[a-z][a-z-]{0,29}"\]$/i.test(value) && !deniedText.test(value.replace(/\[.*?="/, "").replace(/"\]$/, "")));
+    .refine(value => /^(?:\[(?:data-(?:qa|testid|movcues-target)|id|name)="[a-z][a-z-]{0,29}"\]|a\[href="(?:\.\/|\/)?[a-z][a-z-]{0,29}(?:\/[a-z][a-z-]{0,29})*\/?"\])$/i.test(value) && !deniedText.test(value.replace(/\[.*?="/, "").replace(/"\]$/, "")));
 const recordId = z.string().min(1).max(80).regex(/^[\w-]+$/);
 export const interfacePosition = z.enum(["top-left", "top-center", "top-right", "sidebar", "footer", "dialog", "center"]);
 export const interfaceSemantics = z.object({
@@ -66,12 +66,13 @@ export const interfaceElement = z.object({
     semantic: interfaceSemantics.optional(),
     descriptionEdited: z.literal(true).optional(),
 }).strict();
+const validLinkSelector = (element) => !element.selectors.some(selector => selector.startsWith("a[")) || element.role === "link" && !!element.destination;
 export const interfaceElementKey = ({ role, label, selectors }) => [role, label.toLowerCase(), ...selectors].join("\n");
 export const interfaceDefinition = z.object({
     schemaVersion: z.literal(1), description: approvedText(360, 0), mode: z.enum(["curated", "live"]),
     liveEnabled: z.boolean(), discoverEnabled: z.boolean().optional(), ordinaryDiscovery: z.boolean().optional(), audience: z.enum(["all", "verified"]),
     staleDays: z.number().int().min(1).max(365), skillIds: z.array(recordId).max(25),
-    elements: z.array(interfaceElement).max(MAX_ELEMENTS),
+    elements: z.array(interfaceElement.refine(validLinkSelector)).max(MAX_ELEMENTS),
 }).strict().superRefine((definition, ctx) => {
     const keys = new Set();
     const ids = new Set();
@@ -87,7 +88,7 @@ export const scanElements = z.object({
     version: z.number().int().positive(),
     publish: z.boolean().optional(), complete: z.boolean().optional(),
     pending: z.string().max(10000).optional(),
-    elements: z.array(interfaceElement.omit({ id: true, readable: true, lastObservedAt: true, semantic: true, descriptionEdited: true })).max(MAX_ELEMENTS),
+    elements: z.array(interfaceElement.omit({ id: true, readable: true, lastObservedAt: true, semantic: true, descriptionEdited: true }).refine(validLinkSelector)).max(MAX_ELEMENTS),
 }).strict();
 export const approvedStructure = z.enum(["navigation", "dialog", "menu", "form", "table"]);
 // Discovery is limited to explicitly marked static controls and a unique safe locator.

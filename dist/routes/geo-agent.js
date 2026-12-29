@@ -361,7 +361,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
             // duplicate reviewed input names also require explicit clarification.
             const unique = rules.filter(needsVisitorValue).every(other => other.page === rule.page && other.targetId === rule.targetId ||
                 !!rule.inputName && !!other.inputName && other.inputName.trim().toLowerCase() !== name.trim().toLowerCase());
-            const explicit = unique && (!task.plan.execution.policy || snapshot?.policy.controls.some(entry => entry.siteId === scope.siteId && entry.pageId === page.id && entry.rule.targetId === target.id)) ? explicitVisitorValue(rule, task.request ?? task.goal, name, rules.filter(needsVisitorValue).flatMap(other => other.inputName ? [other.inputName] : []), rules.filter(other => other.targetId !== rule.targetId && other.valuePolicy === "visitor_choice").flatMap(other => other.allowedValues)) : undefined;
+            const explicit = unique && (!task.plan.execution.policy || snapshot?.policy.controls.some(entry => entry.siteId === scope.siteId && entry.pageId === page.id && entry.rule.targetId === target.id)) ? explicitVisitorValue(rule, task.request ?? task.goal, name, rules.filter(needsVisitorValue).flatMap(other => other.inputName ? [other.inputName] : []), rules.filter(other => other.targetId !== rule.targetId && other.valuePolicy === "visitor_choice").flatMap(other => other.allowedValues), rules.filter(other => other.valuePolicy === "visitor_number").length === 1) : undefined;
             const value = needsVisitorValue(rule) ? validVisitorValue(rule, pending) ? pending : explicit : rule.allowedValues[0];
             return { rule, target, policyRevision: snapshot?.revision, view: { target: targetView(target), expected: targetView(expected), completion: completion.type,
                     ...(value !== undefined && { value }),
@@ -783,7 +783,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                             }
                             else {
                                 task.status = "completed";
-                                instruction = plan.kind === "workflow" ? (plan.steps.at(-1)?.completion.type === "route" ? "You reached the requested page." : "The verified guidance steps have ended.") : "You confirmed the documented steps.";
+                                instruction = plan.kind === "workflow" ? (plan.steps.at(-1)?.completion.type === "route" ? "You reached the requested page." : plan.execution ? "The approved steps were verified." : "The verified guidance steps have ended.") : "You confirmed the documented steps.";
                             }
                         }
                         else {

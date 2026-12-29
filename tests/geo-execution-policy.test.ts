@@ -76,6 +76,8 @@ describe("inherited website defaults", () => {
   it("only permits narrowly supported local interactions", () => {
     const marked = { ...target, label: "Search suppliers", selectors: ['[data-movcues-target="search"]'] };
     expect(policyOperation(inherited, "site", page, marked)).toMatchObject({ operation: "type", valuePolicy: "visitor_text" });
+    expect(policyOperation(inherited, "site", page, { ...marked, selectors: ['[name="search"]'] })).toMatchObject({ operation: "type" });
+    expect(policyOperation(inherited, "site", page, { ...marked, selectors: [] })).toBeUndefined();
     expect(policyOperation(inherited, "site", page, { ...marked, label: "Delete supplier", role: "button" })).toBeUndefined();
     expect(policyOperation(inherited, "site", page, { ...marked, readable: false })).toBeUndefined();
     expect(policyOperation(inherited, "site", page, { ...marked, label: "Unknown action", role: "button" })).toBeUndefined();

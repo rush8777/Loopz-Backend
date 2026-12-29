@@ -53,13 +53,13 @@ export function inheritedDefaults(snapshot, siteId, pageId) {
 export function inheritedOperation(snapshot, siteId, page, target) {
     const settings = inheritedDefaults(snapshot, siteId, page.id);
     const common = { page: page.route, interfaceRevision: page.revision, targetId: target.id, allowedValues: [], reviewed: true };
-    // A registered route is still checked by the planner and dispatch. Only explicitly
-    // marked search fields and tabs receive local interaction defaults; labels alone
+    // A registered route is still checked by the planner and dispatch. Only uniquely
+    // located search fields and tabs receive local interaction defaults; labels alone
     // cannot authorize arbitrary buttons, selects or mutations.
     let rule;
     if (settings.navigation && target.role === "link" && target.destination)
         rule = { ...common, operation: "navigate" };
-    else if (settings.inputs && target.selectors.some(s => s.startsWith('[data-movcues-target="'))) {
+    else if (settings.inputs && target.selectors.length) {
         if (target.role === "textbox" && /^(?:search|filter)(?:\s[\p{L}\p{N} ]{1,50})?$/iu.test(target.label)) {
             rule = { ...common, operation: "type", valuePolicy: "visitor_text", inputName: target.label };
         }

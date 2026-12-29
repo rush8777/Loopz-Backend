@@ -1458,6 +1458,8 @@ export const interfaceScanSessions = sqliteTable("interface_scan_sessions", {
   origin: text("origin").notNull(),
   expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
   exchanged: integer("exchanged", { mode: "boolean" }).notNull().default(false),
+  continuous: integer("continuous", { mode: "boolean" }).notNull().default(false),
+  parentHash: text("parent_hash"),
 });
 
 export const interfaceEmbeddings = sqliteTable("interface_embeddings", {
