@@ -10,9 +10,10 @@ import { approvedText, interfaceDefinition, interfaceSemantics, routeOverlaps, s
 import { enrichInterfaceDescriptions, ENRICHMENT_RESERVATION } from "../lib/interfaceKnowledge/enrichment.js";
 import { canEnrich, currentSemantics, genericDescription, needsDescription } from "../lib/interfaceKnowledge/semantics.js";
 import { interfaceSiteOrigin, isInterfaceDevUrl, isLoopback, sameInterfaceEnvironment, taggedPageSample, validInterfaceSample } from "../lib/interfaceKnowledge/pageUrl.js";
-import { pageScope, rescan, restrictActive, summarizePage } from "../lib/interfaceKnowledge/registry.js";
+import { autoApproveScan, pageScope, rescan, restrictActive, summarizePage } from "../lib/interfaceKnowledge/registry.js";
 import { loadPagePathStats } from "../lib/pages/pageAggregation.js";
-import { policyOperation, policySchema, v2Enabled } from "../lib/geoAgent/executionPolicy.js";
+import { prepareExecutionControlReviews, reviewKey } from "../lib/skills/execution.js";
+import { inheritedDefaults, loadExecutionPolicy, policyOperation, policySchema, v2Enabled } from "../lib/geoAgent/executionPolicy.js";
 import { env } from "../config.js";
 const adminPrefix = "/orgs/:orgId/sites/:siteId/knowledge/interface";
 const editorPrefix = "/public/interface-editor";
@@ -36,7 +37,7 @@ const scannerChange = z.object({
 function scannerDescription(element) {
     const { id, label, role, container, selectors, description } = element;
     const semantic = currentSemantics(element);
-    return { id, label, role, container, selectors, description, goals: semantic?.goals, provenance: semantic?.evidence.kind,
+    return { id, label, role, container, selectors, description, readable: element.readable, goals: semantic?.goals, provenance: semantic?.evidence.kind,
         needsDescription: needsDescription(element), manuallyEdited: !!element.descriptionEdited || (!element.semantic && !genericDescription(element)) };
 }
 function scannerProof(sessionHash, page, id, description, semantic) {
@@ -44,6 +45,28 @@ function scannerProof(sessionHash, page, id, description, semantic) {
         .update(JSON.stringify(["interface-description-v1", sessionHash, page.id, page.version, id, description, interfaceSemantics.parse(semantic)]))
         .digest();
 }
+// Track only newly staged controls, scoped to this scanner session and exact
+// draft version. Rotate after every write; a stale or forged token cannot
+// promote an older excluded control. No new persistent state is needed.
+function pendingProof(session, pageId, version, ids) {
+    const payload = Buffer.from(JSON.stringify(ids)).toString("base64url");
+    const mac = createHmac("sha256", env.JWT_SECRET).update(JSON.stringify(["interface-pending-v1", session, pageId, version, payload])).digest("hex");
+    return payload + "." + mac;
+}
+function pendingIds(proof, session, page) {
+    if (!proof)
+        return new Set();
+    try {
+        const ids = z.array(z.uuid()).max(160).parse(JSON.parse(Buffer.from(proof.split(".")[0], "base64url").toString()));
+        const expected = pendingProof(session, page.id, page.version, ids);
+        return expected.length === proof.length && timingSafeEqual(Buffer.from(expected), Buffer.from(proof)) ? new Set(ids) : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+const scanIdentity = (element) => JSON.stringify([element.role, element.label, element.category, element.container,
+    element.parentLabel, element.destination, element.selectors]);
 export function registerInterfaceKnowledge(app, db, provider, embedder) {
     const errors = (error, _request, reply) => {
         const status = error instanceof z.ZodError ? 400 : error.statusCode ?? 500;
@@ -110,14 +133,51 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
             if (!v2Enabled(siteId))
                 return reply.code(403).send({ error: "execution_v2_disabled" });
             const input = z.object({ revision: z.string().nullable(), policy: policySchema }).strict().parse(request.body);
+            const [prior] = await db.select().from(geoExecutionPolicies).where(eq(geoExecutionPolicies.orgId, orgId)).limit(1);
+            if ((prior?.revision ?? null) !== input.revision)
+                return reply.code(409).send({ error: "policy_conflict" });
+            const changed = input.policy.controls.filter(entry => !prior?.policy.controls.some(old => JSON.stringify(old) === JSON.stringify(entry)));
+            // Only the current site's administrator can change its controls. Never accept
+            // a client-supplied proof for a changed rule, including a copied older proof.
+            if (changed.some(entry => entry.siteId !== siteId) || prior?.policy.controls.some(old => old.siteId !== siteId && !input.policy.controls.some(entry => JSON.stringify(old) === JSON.stringify(entry)))) {
+                return reply.code(403).send({ error: "invalid_policy_site" });
+            }
+            const reviews = await prepareExecutionControlReviews(db, { orgId, siteId }, changed.filter(entry => ["low", "moderate"].includes(entry.risk)).map(entry => ({ ...entry.rule, reviewed: true })), provider, async () => {
+                const day = new Date().toISOString().slice(0, 10);
+                const reserved = ENRICHMENT_RESERVATION;
+                const [usage] = await db.insert(geoAgentUsage).values({ siteId, day, tokens: reserved }).onConflictDoUpdate({
+                    target: [geoAgentUsage.siteId, geoAgentUsage.day], set: { tokens: sql `${geoAgentUsage.tokens} + ${reserved}` },
+                    setWhere: lte(geoAgentUsage.tokens, env.GEO_AGENT_DAILY_TOKEN_LIMIT - reserved),
+                }).returning({ tokens: geoAgentUsage.tokens });
+                if (!usage)
+                    return;
+                return async (result) => {
+                    await db.update(geoAgentUsage).set({ tokens: sql `max(0, ${geoAgentUsage.tokens} - ${reserved} + ${result.totalTokens})` })
+                        .where(and(eq(geoAgentUsage.siteId, siteId), eq(geoAgentUsage.day, day)));
+                };
+            });
+            for (const entry of changed) {
+                delete entry.rule.semanticReview;
+                const proof = reviews.get(reviewKey(entry.rule));
+                if (proof)
+                    entry.rule.semanticReview = proof;
+            }
             const saved = await runEntitlementTransaction(db, async (tx) => {
                 const [current] = await tx.select().from(geoExecutionPolicies).where(eq(geoExecutionPolicies.orgId, orgId)).limit(1);
                 if ((current?.revision ?? null) !== input.revision)
                     return;
                 // Validate tenant/site/page identity and published interface revision, not
                 // merely the submitted target reference. Stale entries may be removed.
-                const pageIds = [...new Set(input.policy.controls.map(entry => entry.pageId))];
+                const websiteIds = [...new Set([...(input.policy.websites ?? []).map(entry => entry.siteId), ...(input.policy.pages ?? []).map(entry => entry.siteId)])];
+                if (websiteIds.length) {
+                    const found = await tx.select({ id: sites.id }).from(sites).where(and(eq(sites.orgId, orgId), inArray(sites.id, websiteIds)));
+                    if (found.length !== websiteIds.length)
+                        return null;
+                }
+                const pageIds = [...new Set([...input.policy.controls.map(entry => entry.pageId), ...(input.policy.pages ?? []).map(entry => entry.pageId)])];
                 const candidatePages = pageIds.length ? await tx.select().from(pages).where(and(eq(pages.orgId, orgId), inArray(pages.id, pageIds))) : [];
+                if (input.policy.pages?.some(entry => !candidatePages.some(page => page.id === entry.pageId && page.siteId === entry.siteId)))
+                    return null;
                 for (const entry of input.policy.controls) {
                     const page = candidatePages.find(page => page.id === entry.pageId && page.siteId === entry.siteId);
                     const target = page?.active?.elements.find(target => target.id === entry.rule.targetId && target.readable);
@@ -310,6 +370,7 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
             if (!changed)
                 return reply.code(404).send({ error: "interface_scan_unavailable" });
             return { token: access, route: record.page.route, version: record.page.version, expiresAt: changed.expiresAt.toISOString(),
+                autoApprove: inheritedDefaults(await loadExecutionPolicy(db, record.page.orgId, record.page.siteId), record.page.siteId, record.page.id).autoApprove,
                 elements: record.page.draft.elements.map(scannerDescription) };
         });
         async function editorAccess(request) {
@@ -342,9 +403,12 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
             const record = await editorAccess(request);
             if (!record)
                 return reply.code(404).send({ error: "interface_scan_unavailable" });
-            const input = z.object({ version, changes: z.array(scannerChange).min(1).max(8) }).strict().parse(request.body);
+            const input = z.object({ version, changes: z.array(scannerChange).min(1).max(8), pending: z.string().max(10000).optional() }).strict().parse(request.body);
             if (input.version !== record.page.version)
                 return reply.code(409).send({ error: "interface_conflict" });
+            const pending = pendingIds(input.pending, record.session.tokenHash, record.page);
+            if (!pending)
+                return reply.code(400).send({ error: "invalid_interface_pending" });
             const byId = new Map(record.page.draft.elements.map(element => [element.id, element]));
             const changes = new Map();
             for (const { id, description, ai } of input.changes) {
@@ -355,6 +419,8 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
                 if (ai && (["inferred", "observed"].includes(ai.semantic.evidence.kind) && ai.semantic.evidence.id !== id || ai.semantic.evidence.kind === "documentation" && !await currentPublicChunk(db, { orgId: record.page.orgId, siteId: record.page.siteId }, ai.semantic.evidence.id) || !currentSemantics(next) || !timingSafeEqual(Buffer.from(ai.proof, "hex"), scannerProof(record.session.tokenHash, record.page, id, description, ai.semantic)))) {
                     return reply.code(400).send({ error: "invalid_interface_suggestion" });
                 }
+                if (!ai)
+                    pending.delete(id);
                 changes.set(id, next);
             }
             const draft = { ...record.page.draft, elements: record.page.draft.elements.map(element => changes.get(element.id) ?? element) };
@@ -362,7 +428,7 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
                 .where(and(eq(pages.id, record.page.id), eq(pages.version, input.version))).returning({ version: pages.version });
             if (!updated)
                 return reply.code(409).send({ error: "interface_conflict" });
-            return { version: updated.version, elements: [...changes.values()].map(scannerDescription) };
+            return { version: updated.version, pending: pendingProof(record.session.tokenHash, record.page.id, updated.version, [...pending]), elements: [...changes.values()].map(scannerDescription) };
         });
         routes.post("/draft", { bodyLimit: 65_536 }, async (request, reply) => {
             const record = await editorAccess(request);
@@ -371,14 +437,78 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
             const input = scanElements.parse(request.body);
             if (input.version !== record.page.version)
                 return reply.code(409).send({ error: "interface_conflict" });
+            const pending = pendingIds(input.pending, record.session.tokenHash, record.page);
+            if (!pending)
+                return reply.code(400).send({ error: "invalid_interface_pending" });
             const now = new Date();
-            const { draft, differences, matched } = rescan(record.page, input, now);
-            const [updated] = await db.update(pages).set({ draft, version: input.version + 1, lastScannedAt: now, updatedAt: now })
-                .where(and(eq(pages.id, record.page.id), eq(pages.version, input.version))).returning();
-            if (!updated)
+            const scanned = rescan(record.page, input, now);
+            const originals = new Map(record.page.draft.elements.map(element => [element.id, element]));
+            const observed = new Set(scanned.matched.map(item => item.id));
+            for (const element of scanned.draft.elements) {
+                if (!observed.has(element.id))
+                    continue;
+                const old = originals.get(element.id);
+                if (!old)
+                    pending.add(element.id);
+                else if (scanIdentity(old) !== scanIdentity(element))
+                    pending.delete(element.id);
+            }
+            const saved = await runEntitlementTransaction(db, async (tx) => {
+                const snapshot = await loadExecutionPolicy(tx, record.page.orgId, record.page.siteId);
+                const automatic = !!input.publish && inheritedDefaults(snapshot, record.page.siteId, record.page.id).autoApprove;
+                const { differences, matched } = scanned;
+                // Recheck source visibility at publication, not just when AI proof was saved.
+                const eligible = new Set(pending);
+                if (automatic) {
+                    const checked = new Map();
+                    for (const element of scanned.draft.elements) {
+                        if (!eligible.has(element.id) || !observed.has(element.id))
+                            continue;
+                        const evidence = currentSemantics(element)?.evidence;
+                        if (evidence?.kind !== "documentation")
+                            continue;
+                        if (!checked.has(evidence.id))
+                            checked.set(evidence.id, await currentPublicChunk(tx, record.page, evidence.id));
+                        if (!checked.get(evidence.id))
+                            eligible.delete(element.id);
+                    }
+                }
+                const { draft, active } = automatic ? autoApproveScan(record.page, scanned.draft, matched, !!input.complete && !differences.overflow && !differences.ambiguous, eligible)
+                    : { draft: scanned.draft, active: record.page.active };
+                const changed = JSON.stringify(active) !== JSON.stringify(record.page.active);
+                const revision = changed && active ? randomUUID() : record.page.revision;
+                const [updated] = await tx.update(pages).set({ draft, active, revision, version: input.version + 1, lastScannedAt: now, updatedAt: now })
+                    .where(and(eq(pages.id, record.page.id), eq(pages.version, input.version))).returning();
+                if (!updated)
+                    return;
+                if (automatic && snapshot && changed && revision && active) {
+                    const before = new Map(record.page.active?.elements.map(element => [element.id, element]));
+                    const after = new Map(active.elements.map(element => [element.id, element]));
+                    let rebound = false;
+                    const controls = snapshot.policy.controls.map(entry => {
+                        if (entry.siteId !== record.page.siteId || entry.pageId !== record.page.id || entry.rule.interfaceRevision !== record.page.revision)
+                            return entry;
+                        const prior = before.get(entry.rule.targetId), next = after.get(entry.rule.targetId);
+                        if (!prior || !next?.readable || JSON.stringify(prior) !== JSON.stringify(next))
+                            return entry;
+                        rebound = true;
+                        return { ...entry, rule: { ...entry.rule, interfaceRevision: revision } };
+                    });
+                    if (rebound)
+                        await tx.update(geoExecutionPolicies).set({ policy: { ...snapshot.policy, controls }, revision: randomUUID() })
+                            .where(and(eq(geoExecutionPolicies.orgId, record.page.orgId), eq(geoExecutionPolicies.revision, snapshot.revision)));
+                }
+                return { updated, draft, automatic, differences, matched };
+            });
+            if (!saved)
                 return reply.code(409).send({ error: "interface_conflict" });
+            const { updated, draft, automatic, differences, matched } = saved;
             const byId = new Map(draft.elements.map(element => [element.id, element]));
-            return { version: updated.version, differences, matches: matched.map(({ index, id }) => ({ index, element: scannerDescription(byId.get(id)) })) };
+            if (automatic)
+                for (const element of draft.elements)
+                    if (element.readable)
+                        pending.delete(element.id);
+            return { version: updated.version, automatic, pending: pendingProof(record.session.tokenHash, record.page.id, updated.version, [...pending]), differences, matches: matched.map(({ index, id }) => ({ index, element: scannerDescription(byId.get(id)) })) };
         });
     }, { prefix: editorPrefix });
 }

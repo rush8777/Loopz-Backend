@@ -27,6 +27,7 @@ export function agentTools(options, signal) {
     const { access, db, scope, config, page, screen } = options;
     let policy;
     let policyPromise;
+    let knowledgeMs = 0;
     const getPolicy = () => policyPromise ??= loadExecutionPolicy(db, scope.orgId, scope.siteId).then(value => policy = value);
     const evidence = new References();
     const pages = new References();
@@ -68,7 +69,8 @@ export function agentTools(options, signal) {
             && other.role === target.element.role && other.parentLabel === target.element.parentLabel && other.container === target.element.container
             && (!target.element.selectors.length || other.selectors.some(selector => target.element.selectors.includes(selector)))).length === 1;
     const verifiedDestination = (target, navigation) => target.element.destination
-        ? navigation?.routes.get(target.element.destination) ?? undefined : undefined;
+        ? navigation?.explicitEdges.get(target.page.id)?.find(edge => edge.control.id === target.element.id &&
+            edge.to.route === target.element.destination)?.to : undefined;
     const ground = (target) => {
         const proof = target.page.grounding?.[target.element.id];
         return groundedFor(proof, options.groundingObjective ?? options.question, target.element.label, target.element.role);
@@ -111,7 +113,7 @@ export function agentTools(options, signal) {
             .map(item => ({ label: item.label, role: item.role, ref: dependencies.add(key + "/next/" + item.action + "/" + item.label + "/" + item.role, { parent: target, ...item }) }));
         const permittedOperation = !discovered && policyOperation(policy, scope.siteId, page, element);
         const details = { ref: reference, evidence: proof, label, role: element.role,
-            ...(permittedOperation && { execution: { operation: permittedOperation.operation, valuePolicy: permittedOperation.valuePolicy, inputName: permittedOperation.inputName } }),
+            ...(permittedOperation && { execution: { operation: permittedOperation.operation, valuePolicy: permittedOperation.valuePolicy, inputName: permittedOperation.inputName, choices: permittedOperation.valuePolicy === "visitor_choice" ? permittedOperation.allowedValues : undefined } }),
             description, parent: element.parentLabel, region: element.region, highlightable, ...(discovered && { source: "temporary_live", ...(knowledgeEvidence && { knowledgeEvidence, operation: documented.operation, entity: documented.entity, terminology: documented.kind, ...(nextCandidates?.length && { nextCandidates }) }) }) };
         return { ...details, ...(initial ? {} : { page: pageData(page) }),
             destination: destination ? { verified: true, ...pageData(destination) } : element.role === "link" ? { verified: false } : undefined,
@@ -411,6 +413,9 @@ export function agentTools(options, signal) {
         const workflow = execution && await currentExecutionSkill(db, scope, config.skillIds, execution);
         if (input.skill && (!workflow || options.continuation))
             return errors("execution_unavailable");
+        if (execution?.policy && new Set(selected.map(target => target.page.id + "\0" + target.element.id)).size !== selected.length) {
+            return errors("repeated_execution_control");
+        }
         const reviewPage = input.reviewPage && pages.get(input.reviewPage);
         if (input.reviewPage && (!reviewPage || execution || !reviewPage.definition.liveEnabled || input.partial))
             return errors("invalid_review_page");
@@ -646,9 +651,17 @@ export function agentTools(options, signal) {
             : await searchSemantics(options.question, candidates.filter(({ element }) => !page.discoveredIds?.has(element.id)), signal);
         candidates.sort((a, b) => (b.lexical + (semantic?.get(b.element) ?? 0) + Number(!!page.grounding?.[b.element.id]) * 3) - (a.lexical + (semantic?.get(a.element) ?? 0) + Number(!!page.grounding?.[a.element.id]) * 3));
         const selected = candidates.slice(0, 6);
-        const navigation = selected.some(({ element, lexical }) => element.destination && lexical > 0) ? await graph() : undefined;
+        const navigation = selected.some(({ element, lexical }) => element.destination && (lexical > 0 || policy?.policy.enabled)) ? await graph() : undefined;
         const live = await liveAllowed();
-        const controls = selected.map(({ element }) => controlData({ page, element }, navigation, live, true));
+        const controls = await Promise.all(selected.map(async ({ element }) => {
+            const control = controlData({ page, element }, navigation, live, true);
+            if (!control.execution || !control.highlightable || options.continuation || control.execution.operation === "click")
+                return control;
+            const proposal = await execute({ id: "policy-candidate", name: "plan_workflow",
+                arguments: { autonomous: true, steps: [{ element: control.ref }] } }, false);
+            return "verifiedPlan" in proposal && typeof proposal.verifiedPlan === "string"
+                ? { ...control, verifiedPlan: proposal.verifiedPlan } : control;
+        }));
         while (Buffer.byteLength(JSON.stringify(controls)) > 2_200)
             controls.pop();
         const heading = page.definition.elements.filter(item => item.readable && item.role === "heading")
@@ -661,9 +674,46 @@ export function agentTools(options, signal) {
             evidence: evidence.add(pageRef(page) + "/content", { text: [page.name, description, ...heading].join(". ") }),
             controls, moreControls: candidates.length > controls.length };
     }
+    async function reachableExecutionControls() {
+        if (!page || !policy?.policy.enabled || !mayOfferHighlight() || options.continuation)
+            return;
+        const navigation = await graph();
+        if (!navigation)
+            return;
+        const queue = [page.id];
+        const visited = new Set(queue);
+        const controls = [];
+        for (let index = 0; index < queue.length && index < 4; index++) {
+            const source = navigation.approvedPages.find(item => item.id === queue[index]);
+            if (!source?.definition.liveEnabled)
+                continue;
+            for (const element of source.definition.elements) {
+                const rule = policyOperation(policy, scope.siteId, source, element);
+                if (!rule || !eligibleHighlight({ page: source, element }))
+                    continue;
+                const destination = verifiedDestination({ page: source, element }, navigation);
+                if (rule.operation === "navigate" && (!destination?.definition.liveEnabled || visited.has(destination.id)))
+                    continue;
+                if (destination && rule.operation === "navigate") {
+                    visited.add(destination.id);
+                    queue.push(destination.id);
+                }
+                if (source.id === page.id)
+                    continue;
+                const ref = elements.add(pageRef(source) + "/" + element.id, { page: source, element });
+                controls.push({ ref, page: source.route, label: element.label, operation: rule.operation,
+                    destination: destination?.route, valuePolicy: rule.valuePolicy,
+                    choices: rule.valuePolicy === "visitor_choice" ? rule.allowedValues : undefined });
+                if (controls.length >= 8 || Buffer.byteLength(JSON.stringify(controls)) > 1600)
+                    return controls;
+            }
+        }
+        return controls.length ? controls : undefined;
+    }
     async function initialContext() {
         await getPolicy();
         const currentPage = await initialPage();
+        const reachableOperations = await reachableExecutionControls();
         const confident = page?.definition.elements.some(element => element.readable && !page.discoveredIds?.has(element.id) && strongInterfaceMatch(initialTerms, element));
         const progressResult = access.hasActiveGuidance || options.productContext || options.continuation ? await progress() : undefined;
         // Use the same registered searches and cache as progressive tool expansion.
@@ -685,7 +735,7 @@ export function agentTools(options, signal) {
         const capabilityText = access.permitted ? `${config.sourceIds.length ? "I can answer questions using the published help content. " : ""}I can guide you through verified controls on eligible pages. ${policy?.policy.enabled ? "Automatic execution can use administrator-reviewed interface operations without a Skill, with separate visitor consent. Unverified or restricted actions require manual guidance." : "Automatic execution is limited to reviewed Skill operations and approved values, with separate visitor consent."}` : undefined;
         const agentCapabilities = capabilityText ? { text: capabilityText,
             evidence: evidence.add("agent-capabilities", { text: capabilityText, renderedFact: capabilityText }) } : undefined;
-        return { ...(policy?.policy.enabled && { autonomousExecution: true }), currentPage, relevantKnowledge: knowledge, relevantSkills: skills, progress: progressResult, agentCapabilities };
+        return { ...(policy?.policy.enabled && { autonomousExecution: true }), currentPage, reachableOperations, relevantKnowledge: knowledge, relevantSkills: skills, progress: progressResult, agentCapabilities };
     }
     function bounded(result, size, start) {
         // Omit undefined optional properties before checking the JSON result boundary.
@@ -729,6 +779,8 @@ export function agentTools(options, signal) {
                 return resultSchema.safeParse(checked).success ? checked : errors("invalid_tool_output");
             }).catch(() => errors(work.aborted ? "tool_timeout" : "tool_failed")));
         const result = await cache.get(key);
+        if (!cached && call.name === "search_knowledge")
+            knowledgeMs += performance.now() - started;
         if (options.localTrace) {
             const refs = Array.isArray(result.items) ? result.items.flatMap(item => item && typeof item === "object" && "ref" in item && typeof item.ref === "string" ? [item.ref] : []) : [];
             const suppliedChunks = call.name === "search_knowledge" ? refs.map(ref => documents.get(ref)?.chunkId ?? "") : [];
@@ -742,7 +794,7 @@ export function agentTools(options, signal) {
                 error: typeof result.error === "string" ? result.error : undefined });
         return result;
     }
-    const definitions = [...tools.values()].filter(tool => allowed(tool.permission) && !["highlight_element", "start_guide", "start_task", "continue_task", "cancel_guidance"].includes(tool.definition.name)).map(tool => {
+    const definitions = [...tools.values()].filter(tool => allowed(tool.permission) && (config.skillIds?.length || !["search_skills", "list_guides", "get_guide_details"].includes(tool.definition.name)) && !["highlight_element", "start_guide", "start_task", "continue_task", "cancel_guidance"].includes(tool.definition.name)).map(tool => {
         if (tool.definition.name !== "create_guidance_plan")
             return tool.definition;
         const parameters = z.toJSONSchema(z.object({ kind: z.literal("document"), document: ref }).strict(), { io: "input" });
@@ -759,6 +811,6 @@ export function agentTools(options, signal) {
             }),
         referencedActions: (approved) => [...approved].flatMap(proof => actionEvidence.get(proof) ?? []),
         isRead: (name) => tools.get(name)?.effect !== "prepare",
-        embeds, trace, knowledge, get skills() { return skillMetrics; } };
+        embeds, trace, knowledge, get knowledgeMs() { return Math.round(knowledgeMs); }, get skills() { return skillMetrics; } };
 }
 //# sourceMappingURL=tools.js.map

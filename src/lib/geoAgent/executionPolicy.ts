@@ -5,12 +5,15 @@ import { geoExecutionPolicies } from "../../db/schema.js";
 import { env } from "../../config.js";
 import type { InterfaceElement } from "../interfaceKnowledge/contracts.js";
 import { interactionScope } from "../skills/contracts.js";
-import { executionEnabled, eligibleExecutionTarget, executionValuePolicyReady, type ExecutionScope, type ExecutionSkill } from "../skills/execution.js";
+import { executionEnabled, eligibleExecutionTarget, executionProposalStatus, executionValuePolicyReady, type ExecutionScope, type ExecutionSkill } from "../skills/execution.js";
 
 const risk = z.enum(["low", "moderate", "high", "critical", "unknown"]);
 const id = z.string().min(1).max(100);
+const defaults = z.object({ autoApprove: z.boolean(), navigation: z.boolean(), inputs: z.boolean() }).strict();
 export const policySchema = z.object({
   enabled: z.boolean(),
+  websites: z.array(defaults.extend({ siteId: id })).max(250).optional(),
+  pages: z.array(defaults.partial().extend({ siteId: id, pageId: id })).max(250).optional(),
   controls: z.array(z.object({
     siteId: id, pageId: id, risk, rule: interactionScope,
   }).strict()).max(500),
@@ -19,6 +22,10 @@ export const policySchema = z.object({
     pageId: id.optional(), controlId: id.optional() }).strict().refine(item => !!(item.siteId || item.routePrefix || item.pageId || item.controlId))).max(100),
 }).strict().superRefine((policy, ctx) => {
   const seen = new Set<string>();
+  for (const scope of [...(policy.websites ?? []).map(item => item.siteId), ...(policy.pages ?? []).map(item => item.siteId + "\0" + item.pageId)]) {
+    if (seen.has(scope)) ctx.addIssue({ code: "custom", message: "Duplicate permission scope" });
+    seen.add(scope);
+  }
   for (const entry of policy.controls) {
     const key = [entry.siteId, entry.pageId, entry.rule.targetId].join("\0");
     if (seen.has(key) || !entry.rule.interfaceRevision || !executionValuePolicyReady(entry.rule)) {
@@ -39,6 +46,28 @@ export async function loadExecutionPolicy(db: DbExecutor, orgId: string, siteId:
   return { revision: row.revision, policy: parsed.success ? parsed.data : { enabled: false, controls: [], denied: [] } };
 }
 type Page = { id: string; route: string; revision: string };
+export function inheritedDefaults(snapshot: PolicySnapshot | undefined, siteId: string, pageId: string) {
+  const site = snapshot?.policy.websites?.find(item => item.siteId === siteId);
+  const page = snapshot?.policy.pages?.find(item => item.siteId === siteId && item.pageId === pageId);
+  return { autoApprove: !!site?.autoApprove && page?.autoApprove !== false,
+    navigation: !!site?.navigation && page?.navigation !== false,
+    inputs: !!site?.inputs && page?.inputs !== false };
+}
+export function inheritedOperation(snapshot: PolicySnapshot, siteId: string, page: Page, target: InterfaceElement): ExecutionScope | undefined {
+  const settings = inheritedDefaults(snapshot, siteId, page.id);
+  const common = { page: page.route, interfaceRevision: page.revision, targetId: target.id, allowedValues: [], reviewed: true as const };
+  // A registered route is still checked by the planner and dispatch. Only explicitly
+  // marked search fields and tabs receive local interaction defaults; labels alone
+  // cannot authorize arbitrary buttons, selects or mutations.
+  let rule: ExecutionScope | undefined;
+  if (settings.navigation && target.role === "link" && target.destination) rule = { ...common, operation: "navigate" };
+  else if (settings.inputs && target.selectors.some(s => s.startsWith('[data-movcues-target="'))) {
+    if (target.role === "textbox" && /^(?:search|filter)(?:\s[\p{L}\p{N} ]{1,50})?$/iu.test(target.label)) {
+      rule = { ...common, operation: "type", valuePolicy: "visitor_text", inputName: target.label };
+    } else if (target.role === "tab") rule = { ...common, operation: "click" };
+  }
+  return rule && executionProposalStatus(rule, target) === "proposed" && executionValuePolicyReady(rule) ? rule : undefined;
+}
 const scopeMatches = (restriction: ExecutionPolicy["denied"][number], siteId: string, page: Page, target: InterfaceElement) =>
   (!restriction.siteId || restriction.siteId === siteId) &&
   (!restriction.pageId || restriction.pageId === page.id) &&
@@ -63,7 +92,8 @@ export function policyCurrent(snapshot: PolicySnapshot | undefined, reference: E
 export function policyOperation(snapshot: PolicySnapshot | undefined, siteId: string, page: Page, target: InterfaceElement): ExecutionScope | undefined {
   if (!snapshot?.policy.enabled || deniedByPolicy(snapshot, siteId, page, target)) return;
   const entry = snapshot.policy.controls.find(item => item.siteId === siteId && item.pageId === page.id && item.rule.targetId === target.id);
-  if (!entry || entry.rule.page !== page.route || entry.rule.interfaceRevision !== page.revision || !["low", "moderate"].includes(entry.risk)) return;
+  if (!entry) return inheritedOperation(snapshot, siteId, page, target);
+  if (entry.rule.page !== page.route || entry.rule.interfaceRevision !== page.revision || !["low", "moderate"].includes(entry.risk)) return;
   // No free-form model classification, no semantic overrides from documentation.
   const rule = { ...entry.rule, reviewed: true as const };
   if (!executionValuePolicyReady(rule) || !eligibleExecutionTarget(rule, target)) return;

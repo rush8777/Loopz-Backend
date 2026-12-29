@@ -93,6 +93,7 @@ export async function answerFromKnowledge(options) {
     let correctionOutput;
     let firstActionMs = null;
     let initialContextMs = 0;
+    let providerMs = 0;
     let fallback = config.fallback;
     let groundedFallback;
     let fallbackCitations = [];
@@ -140,7 +141,7 @@ export async function answerFromKnowledge(options) {
             const remaining = env.GEO_AGENT_REASONING_MS - (performance.now() - started);
             const turnSignal = AbortSignal.any([work, AbortSignal.timeout(Math.max(1, Math.ceil(finalOnly ? remaining : remaining * 0.85)))]);
             providerCalls++;
-            const modelStarted = localTrace ? performance.now() : 0;
+            const modelStarted = performance.now();
             // Repair only the decision using already retrieved references. Omit tool
             // schemas/native transcript on recovery; never repeat retrieval.
             const recovery = correction || finalOnly && contextBytes >= 16_000
@@ -159,6 +160,7 @@ export async function answerFromKnowledge(options) {
                 tools: recovery || finalOnly ? [] : round === 0 ? tools.definitions.filter(tool => ["search_knowledge", "search_skills", "search_interface", "plan_navigation", "create_guidance_plan", "get_page_content", "get_task_progress", "get_guide_details"].includes(tool.name)) : tools.definitions, finalOnly,
                 maxOutputTokens: env.GEO_AGENT_OUTPUT_TOKENS, signal: turnSignal,
             }), turnSignal);
+            providerMs += performance.now() - modelStarted;
             localTrace?.record("model_turn", { round, finalOnly, contextBytes, corrected: !!correction,
                 durationMs: Math.round(performance.now() - modelStarted), finish: turn.finishReason,
                 inputTokens: turn.usage.promptTokens, outputTokens: turn.usage.completionTokens,
@@ -315,7 +317,7 @@ export async function answerFromKnowledge(options) {
     const reasoning = { executionId, provider: provider?.name ?? null, model: provider?.model ?? null, flags: [...flags],
         providerCalls, toolCalls, tools: tools.trace, retrievalRounds: tools.trace.filter(tool => !tool.cached && /^(?:search_|list_)/.test(tool.name)).length,
         path: providerCalls > 1 ? "adaptive" : proposal?.type === "start_task" && proposal.target ? "fast" : "standard", fallbackReason, embeddingCalls: tools.embeds.usage.calls,
-        initialContextMs, localTrace: localTrace?.events, embeddingTokens: tools.embeds.usage.tokens, inputTokens: usage.promptTokens, cachedInputTokens, outputTokens: usage.completionTokens,
+        initialContextMs, providerMs: Math.round(providerMs), knowledgeMs: tools.knowledgeMs, localTrace: localTrace?.events, embeddingTokens: tools.embeds.usage.tokens, inputTokens: usage.promptTokens, cachedInputTokens, outputTokens: usage.completionTokens,
         totalTokens: usage.totalTokens + tools.embeds.usage.tokens, firstDeltaMs, firstActionMs, totalMs: Math.round(performance.now() - started) };
     const diagnostics = { recommendation, retrievalMs: metrics?.retrievalMs ?? 0,
         eligibleCount: metrics?.eligibleCount ?? 0, embeddingTokens: tools.embeds.usage.tokens,

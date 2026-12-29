@@ -25,6 +25,9 @@ export function buildNavigationGraph(pages) {
             routes.set(page.route, routes.has(page.route) ? null : page);
     }
     const edges = new Map();
+    // A route search needs a single choice. An explicitly selected control can
+    // instead be verified by its own unique locator, even for a shared destination.
+    const explicitEdges = new Map();
     for (const from of pages) {
         const targets = new Map();
         const links = from.definition.elements.filter(control => control.readable && control.role === "link");
@@ -47,13 +50,16 @@ export function buildNavigationGraph(pages) {
             choices.push({ from, to, control });
             targets.set(to.id, choices);
         }
-        edges.set(from.id, [...targets.values()].flatMap(choices => {
+        const choicesByDestination = [...targets.values()];
+        const explicit = choicesByDestination.flatMap(choices => choices.filter(({ control }) => control.selectors.length > 0 && !from.definition.elements.some(other => other.role === "link" && other.id !== control.id && other.selectors.some(selector => control.selectors.includes(selector)))));
+        edges.set(from.id, choicesByDestination.flatMap(choices => {
             const best = choices.filter(edge => edge.control.selectors.length);
             return best.length === 1 ? best : choices.length === 1 ? choices : [];
         }).sort((a, b) => Number(!!b.control.selectors.length) - Number(!!a.control.selectors.length)
             || a.to.route.localeCompare(b.to.route)));
+        explicitEdges.set(from.id, [...explicit, ...(edges.get(from.id) ?? []).filter(edge => !edge.control.selectors.length)]);
     }
-    return { approvedPages: pages, pages: pages.map(page => ({ ...page, definition: { ...page.definition,
+    return { approvedPages: pages, explicitEdges, pages: pages.map(page => ({ ...page, definition: { ...page.definition,
                 elements: page.definition.elements.filter(control => !control.destination || routes.get(control.destination)) } })), edges, routes };
 }
 export function shortestPaths(graph, source) {
