@@ -42,6 +42,9 @@ describe("visitor execution values", () => {
     expect(explicitVisitorValue(number, "Quantity: 42, Quantity: 43", "Quantity")).toBeUndefined();
     expect(explicitVisitorValue(number, "Open item 42", "Quantity")).toBeUndefined();
     expect(explicitVisitorValue(number, "With quantity 42", "Quantity")).toBe("42");
+    expect(explicitVisitorValue(number, "Enter quantity 12 for me. Stop before creating the order.", "Quantity")).toBe("12");
+    expect(explicitVisitorValue(number, "Order 12 boxes", "Quantity", ["Product", "Quantity"], ["boxes"], true)).toBe("12");
+    expect(explicitVisitorValue(number, "Order 12 boxes for 3 people", "Quantity", ["Product", "Quantity"], ["boxes"], true)).toBeUndefined();
     expect(explicitVisitorValue(number, "Don't set Quantity to 42", "Quantity")).toBeUndefined();
     expect(explicitVisitorValue(number, "Quantity: 42 or 43", "Quantity")).toBeUndefined();
     expect(explicitVisitorValue(rule(), 'Set Name to "Alice Smith", and set Quantity to 42', "Name")).toBe("Alice Smith");
@@ -51,6 +54,10 @@ describe("visitor execution values", () => {
     expect(explicitVisitorValue(choice, "Prepare the Blue item", "Colour")).toBe("Blue");
     expect(explicitVisitorValue(choice, "Prepare the Blue item", "Colour", [], ["Blue"])).toBeUndefined();
     expect(explicitVisitorValue(choice, "Compare Blue and Red", "Colour")).toBeUndefined();
+    const named = rule({ operation: "select", valuePolicy: "visitor_choice", allowedValues: ["Atlas Packaging", "Prime Materials"] });
+    expect(explicitVisitorValue(named, "Select the supplier Atlas and then order 12 boxes", "Supplier")).toBe("Atlas Packaging");
+    expect(explicitVisitorValue(named, "Select Atlas", "Supplier")).toBeUndefined();
+    expect(explicitVisitorValue(named, "Select supplier Atlas", "Supplier", [], ["Atlas Tools"])).toBeUndefined();
     expect(explicitVisitorValue(choice, "Do not select Blue", "Colour")).toBeUndefined();
     const checkbox = rule({ operation: "select", valuePolicy: "visitor_checkbox" });
     expect(explicitVisitorValue(checkbox, "Uncheck Include details", "Include details")).toBe("false");

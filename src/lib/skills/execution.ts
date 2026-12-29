@@ -163,12 +163,17 @@ export function operationFor(workflow: NaturalLanguageSkill, page: { route: stri
 
 /** Extract only explicit, uniquely named visitor assignments. Never infer a
  * value from the model's workflow instruction or a previous demonstration. */
-export function explicitVisitorValue(rule: ExecutionScope, request: string, name: string, otherNames: string[] = [], otherChoices: string[] = []): string | undefined {
+export function explicitVisitorValue(rule: ExecutionScope, request: string, name: string, otherNames: string[] = [], otherChoices: string[] = [], soleNumeric = false): string | undefined {
   if (!needsVisitorValue(rule) || !name.trim() || request.length > 4000 ||
     /\b(?:or|maybe|perhaps|instead|unless|if|not|never|don't|do not|rather)\b/i.test(request)) return;
   if (request.includes("?") && !/^\s*(?:can|could|would) you\b[^?]*\?\s*$/i.test(request)) return;
   request = request.replace(/\?\s*$/, "");
 
+  // A separate instruction to stop before a later action is not part of the input.
+  if (rule.valuePolicy === "visitor_number") {
+    request = request.replace(/(?:[.;,]\s*|\s+)(?:then\s+)?stop before [^,;.!?]+[.!]?$/i, "")
+      .replace(/\s+for me[.!]?$/i, "");
+  }
   const escape = (name: string) => name.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const field = `(?<![\\p{L}\\p{N}_])(?:the\\s+)?${escape(name)}(?![\\p{L}\\p{N}_])`;
   // Bound an unquoted value to a clause; longer or unclear phrasing is clarified.
@@ -188,6 +193,16 @@ export function explicitVisitorValue(rule: ExecutionScope, request: string, name
     // A named numeric field followed immediately by its value is an assignment.
     const adjacent = new RegExp(`${field}\\s+(?:of\\s+)?(-?\\d+(?:\\.\\d+)?)${end}`, "giu");
     for (const match of request.matchAll(adjacent)) candidates.push(match[1]);
+    // A count directly attached to an approved choice can identify the sole
+    // numeric field. Never infer a value from a bare number or a second count.
+    if (!candidates.length && soleNumeric && otherChoices.length &&
+        (request.match(/\d+(?:\.\d+)?/g) ?? []).length === 1) {
+      for (const choice of otherChoices) {
+        const count = new RegExp("(?<![\\p{L}\\p{N}_.+-])(\\d+)\\s+" + escape(choice) + "(?![\\p{L}\\p{N}_])", "iu");
+        const matched = request.match(count);
+        if (matched) candidates.push(matched[1]);
+      }
+    }
   }
   if (rule.valuePolicy === "visitor_choice") {
     // An explicitly named option can identify a single approved choice control.
@@ -195,6 +210,16 @@ export function explicitVisitorValue(rule: ExecutionScope, request: string, name
     const matches = rule.allowedValues.filter(option => new RegExp(
       `(?<![\\p{L}\\p{N}_])${escape(option)}(?![\\p{L}\\p{N}_])`, "iu").test(request));
     if (matches.length > 1) return;
+    // A field-qualified first word may abbreviate a reviewed option. Require
+    // an exact token and a unique match, including across other controls.
+    if (!candidates.length && !matches.length) {
+      const short = new RegExp(field + "\\s+([\\p{L}][\\p{L}\\p{N}-]{2,})" + "(?=\\s*(?:[,;.!]|$|and\\s+then\\b|then\\b))", "iu").exec(request)?.[1];
+      if (short) {
+        const startsWith = (option: string) => option.split(/\s+/)[0].toLowerCase() === short.toLowerCase();
+        const options = rule.allowedValues.filter(startsWith);
+        if (options.length === 1 && !otherChoices.some(startsWith)) candidates.push(options[0]);
+      }
+    }
     if (!candidates.length && matches.length === 1 && !otherChoices.some(choice => choice.toLowerCase() === matches[0].toLowerCase())) candidates.push(matches[0]);
   }
   if (!candidates.length) return;

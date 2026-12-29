@@ -140,6 +140,9 @@ describe("approved interface registry", () => {
       expect((await ctx.app.inject({ method: "POST", url: ctx.base, headers: ctx.headers, payload: { ...create, route: "/projects/example" } })).statusCode).toBe(409);
       expect((await ctx.app.inject({ method: "POST", url: ctx.base, headers: ctx.headers, payload: { ...create, url: origin + "/projects/example?token=private" } })).statusCode).toBe(400);
       const url = `${ctx.base}/${page.id}`;
+      const target = await ctx.app.inject({ method: "POST", url: ctx.base, headers: ctx.headers,
+        payload: { name: "Inventory", url: origin + "/inventory" } });
+      expect(target.statusCode).toBe(201);
       const scan = await ctx.app.inject({ method: "POST", url: url + "/scan", headers: ctx.headers });
       const token = new URL(scan.json().launchUrl).searchParams.get("movcues_editor_token");
       expect(token).toMatch(/^isc_/);
@@ -147,6 +150,7 @@ describe("approved interface registry", () => {
       expect((await exchange("https://other.test")).statusCode).toBe(404);
       const access = (await exchange(origin)).json();
       expect(access.version).toBe(1);
+      expect(access.destinationRoutes).toEqual(["/inventory"]);
       expect((await exchange(origin)).statusCode).toBe(404);
       const scanHeaders = { origin, authorization: `Bearer ${access.token}` };
       const save = (version: number, elements: unknown[]) => ctx.app.inject({ method: "POST", url: "/public/interface-editor/draft", headers: scanHeaders, payload: { version, elements } });
@@ -154,6 +158,19 @@ describe("approved interface registry", () => {
       const saved = await save(1, [button]);
       expect(saved.statusCode, saved.body).toBe(200);
       expect(saved.json().differences).toMatchObject({ unchanged: 0, added: 1, missing: 0, changed: 0 });
+      const preview = (version: number, image: string) => ctx.app.inject({ method: "POST", url: "/public/interface-editor/preview",
+        headers: scanHeaders, payload: { version, image } });
+      const jpeg = Buffer.from([255, 216, ...Array(40).fill(0), 255, 217]);
+      expect((await preview(2, "invalid")).statusCode).toBe(400);
+      expect((await preview(1, jpeg.toString("base64"))).statusCode).toBe(409);
+      expect((await preview(2, jpeg.toString("base64"))).statusCode).toBe(200);
+      const imageUrl = url + "/preview";
+      expect((await ctx.app.inject({ url: imageUrl })).statusCode).toBe(401);
+      const image = await ctx.app.inject({ url: imageUrl, headers: ctx.headers });
+      expect(image.headers["content-type"]).toBe("image/jpeg");
+      expect(image.rawPayload).toEqual(jpeg);
+      expect((await ctx.app.inject({ method: "DELETE", url: imageUrl, headers: ctx.headers })).statusCode).toBe(204);
+      expect((await ctx.app.inject({ url: imageUrl, headers: ctx.headers })).statusCode).toBe(404);
       expect(await currentInterfacePage(ctx.db, ctx.scope, new URL(origin + "/projects/customer-id"), false)).toBeNull();
       const load = async () => (await ctx.app.inject({ url, headers: ctx.headers })).json().page;
       const details = await load();

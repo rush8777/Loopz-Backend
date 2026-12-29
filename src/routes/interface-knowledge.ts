@@ -4,7 +4,7 @@ import type { FastifyInstance, FastifyReply } from "fastify";
 import { and, eq, gt, inArray, lt, lte, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Db, DbExecutor } from "../db/client.js";
-import { geoExecutionPolicies, agentSkills, geoAgentUsage, interfacePages as pages, interfaceScanSessions as sessions, memberships, pageDefinitions, sites } from "../db/schema.js";
+import { geoExecutionPolicies, agentSkills, geoAgentUsage, interfacePreviews, interfacePages as pages, interfaceScanSessions as sessions, memberships, pageDefinitions, sites } from "../db/schema.js";
 import { runEntitlementTransaction } from "../db/transaction.js";
 import { authenticate } from "../middleware/authenticate.js";
 import { requireOrgRole } from "../middleware/requireOrgRole.js";
@@ -215,7 +215,27 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
         id, name, sample: sample ?? (origin && observedPaths.length ? taggedPageSample(origin, rules, observedPaths) : null),
       })) };
     });
-    routes.get("/pages", async request => ({ pages: (await db.select().from(pages).where(pageScope(request.params as Params)).limit(100)).map(summarizePage) }));
+    routes.get("/pages", async request => {
+      const rows = await db.select({ page: pages, preview: interfacePreviews.updatedAt }).from(pages)
+        .leftJoin(interfacePreviews, eq(interfacePreviews.pageId, pages.id))
+        .where(pageScope(request.params as Params)).limit(100);
+      return { pages: rows.map(({ page, preview }) => ({ ...summarizePage(page), preview })) };
+    });
+    routes.get(pagePath + "/preview", async (request, reply) => {
+      const params = request.params as Params;
+      const [row] = await db.select({ image: interfacePreviews.image }).from(interfacePreviews)
+        .innerJoin(pages, eq(pages.id, interfacePreviews.pageId))
+        .where(and(pageScope(params), eq(pages.id, params.pageId!)));
+      if (!row) return reply.code(404).send({ error: "preview_missing" });
+      return reply.header("Cache-Control", "private, no-store").header("X-Content-Type-Options", "nosniff")
+        .type("image/jpeg").send(Buffer.from(row.image, "base64"));
+    });
+    routes.delete(pagePath + "/preview", async (request, reply) => {
+      const page = await load(request.params as Params);
+      if (!page) return reply.code(404).send({ error: "page_not_found" });
+      await db.delete(interfacePreviews).where(eq(interfacePreviews.pageId, page.id));
+      return reply.code(204).send();
+    });
     routes.post("/pages", async (request, reply) => {
       const params = request.params as Params;
       const input = createInput.parse(request.body);
@@ -333,6 +353,13 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
   app.register(async routes => {
     routes.setErrorHandler(errors);
     routes.addHook("onRequest", async (_request, reply) => { reply.header("Cache-Control", "private, no-store"); });
+    async function scanDestinations(tx: DbExecutor, page: InterfacePage) {
+      const rows = await tx.select({ route: pages.route, launchUrl: pages.launchUrl }).from(pages)
+        .where(and(pageScope(page), eq(pages.archived, false), eq(pages.enabled, true))).limit(100);
+      const origin = new URL(page.launchUrl).origin;
+      return new Set(rows.filter(row => row.route !== page.route && !row.route.includes(":")
+        && new URL(row.launchUrl).origin === origin).map(row => row.route));
+    }
     async function authorized(token: string, origin: string | undefined, exchanged: boolean) {
       const url = origin && URL.parse(origin);
       // Recheck the opt-in for both exchange and draft save so older tokens cannot bypass it.
@@ -353,7 +380,8 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
       const [changed] = await db.update(sessions).set({ tokenHash: digest(access), exchanged: true })
         .where(and(eq(sessions.tokenHash, record.session.tokenHash), eq(sessions.exchanged, false))).returning();
       if (!changed) return reply.code(404).send({ error: "interface_scan_unavailable" });
-      return { token: access, route: record.page.route, version: record.page.version, expiresAt: changed.expiresAt.toISOString(),
+      const destinationRoutes = await scanDestinations(db, record.page);
+      return { destinationRoutes: [...destinationRoutes], token: access, route: record.page.route, version: record.page.version, expiresAt: changed.expiresAt.toISOString(),
         autoApprove: inheritedDefaults(await loadExecutionPolicy(db, record.page.orgId, record.page.siteId), record.page.siteId, record.page.id).autoApprove,
         elements: record.page.draft.elements.map(scannerDescription) };
     });
@@ -404,6 +432,25 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
       if (!updated) return reply.code(409).send({ error: "interface_conflict" });
       return { version: updated.version, pending: pendingProof(record.session.tokenHash, record.page.id, updated.version, [...pending]), elements: [...changes.values()].map(scannerDescription) };
     });
+    routes.post("/preview", { bodyLimit: 132_000, config: { rateLimit: { max: 8, timeWindow: "1 minute" } } }, async (request, reply) => {
+      const record = await editorAccess(request);
+      if (!record) return reply.code(404).send({ error: "interface_scan_unavailable" });
+      const input = z.object({ version, image: z.string().max(131072).regex(/^[A-Za-z0-9+/]+={0,2}$/) }).strict().parse(request.body);
+      const bytes = Buffer.from(input.image, "base64");
+      if (bytes.length < 32 || bytes.toString("base64") !== input.image || bytes.readUInt16BE(0) !== 0xffd8 ||
+          bytes.readUInt16BE(bytes.length - 2) !== 0xffd9) return reply.code(400).send({ error: "invalid_preview" });
+      const saved = await runEntitlementTransaction(db, async tx => {
+        const page = await tx.query.interfacePages.findFirst({ where: and(eq(pages.id, record.page.id),
+          eq(pages.version, input.version), eq(pages.archived, false)), columns: { id: true, lastScannedAt: true } });
+        if (!page?.lastScannedAt) return false;
+        const values = { image: input.image, updatedAt: Date.now() };
+        await tx.insert(interfacePreviews).values({ pageId: page.id, ...values })
+          .onConflictDoUpdate({ target: interfacePreviews.pageId, set: values });
+        return true;
+      });
+      if (!saved) return reply.code(409).send({ error: "interface_conflict" });
+      return { saved: true };
+    });
     routes.post("/draft", { bodyLimit: 65_536 }, async (request, reply) => {
       const record = await editorAccess(request);
       if (!record) return reply.code(404).send({ error: "interface_scan_unavailable" });
@@ -413,6 +460,7 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
       if (!pending) return reply.code(400).send({ error: "invalid_interface_pending" });
       const now = new Date();
       const scanned = rescan(record.page, input, now);
+      const destinations = input.elements.filter(element => element.destination);
       const originals = new Map(record.page.draft.elements.map(element => [element.id, element]));
       const observed = new Set(scanned.matched.map(item => item.id));
       for (const element of scanned.draft.elements) {
@@ -424,6 +472,12 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
       const saved = await runEntitlementTransaction(db, async tx => {
         const snapshot = await loadExecutionPolicy(tx, record.page.orgId, record.page.siteId);
         const automatic = !!input.publish && inheritedDefaults(snapshot, record.page.siteId, record.page.id).autoApprove;
+        if (destinations.length) {
+          const routes = await scanDestinations(tx, record.page);
+          if (destinations.some(element => element.role !== "link" || !routes.has(element.destination!))) {
+            return "destination" as const;
+          }
+        }
         const { differences, matched } = scanned;
         // Recheck source visibility at publication, not just when AI proof was saved.
         const eligible = new Set(pending);
@@ -461,6 +515,7 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
         return { updated, draft, automatic, differences, matched };
       });
       if (!saved) return reply.code(409).send({ error: "interface_conflict" });
+      if (saved === "destination") return reply.code(400).send({ error: "interface_destination" });
       const { updated, draft, automatic, differences, matched } = saved;
       const byId = new Map(draft.elements.map(element => [element.id, element]));
       if (automatic) for (const element of draft.elements) if (element.readable) pending.delete(element.id);

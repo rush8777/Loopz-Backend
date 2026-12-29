@@ -1445,6 +1445,12 @@ export const interfacePages = sqliteTable("interface_pages", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 }, table => [uniqueIndex("interface_pages_route").on(table.siteId, table.route)]);
 
+export const interfacePreviews = sqliteTable("interface_previews", {
+  pageId: text("page_id").primaryKey().references(() => interfacePages.id, { onDelete: "cascade" }),
+  image: text("image").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
 export const interfaceScanSessions = sqliteTable("interface_scan_sessions", {
   tokenHash: text("token_hash").primaryKey(),
   pageId: text("page_id").notNull().references(() => interfacePages.id, { onDelete: "cascade" }),
