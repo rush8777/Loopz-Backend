@@ -49,15 +49,23 @@ describe("continuous interface learning", () => {
       expect((await resume("/projects", "other")).statusCode).toBe(404);
       expect((await resume("/projects", ctx.site.siteId, "https://other.test")).statusCode).toBe(404);
       expect((await resume("/projects?secret=private")).statusCode).toBe(400);
-      const first = (await resume("/projects")).json();
+      expect((await resume("/projects")).json()).toEqual({ newPage: true });
+      expect((await ctx.app.inject({ url: ctx.base, headers: ctx.headers })).json().pages.map((page: { route: string }) => page.route)).toEqual(["/workspace"]);
+      const first = (await post("resume", root.token, { path: "/projects", siteId: ctx.site.siteId, save: true })).json();
       const elements = [{ ...button, selectors: ['[id="create-project"]'] }];
       const saved = (await post("draft", first.token, { version: first.version, elements })).json();
       expect(saved.differences.added).toBe(1);
       const again = (await resume("/projects/")).json();
       expect(again.pageId).toBe(first.pageId);
       expect(again.elements).toHaveLength(1);
-      const unchanged = (await post("draft", again.token, { version: again.version, elements })).json();
+      const unchanged = (await post("draft", again.token, { version: again.version, elements, pending: saved.pending })).json();
       expect(unchanged.version).toBe(saved.version);
+      const changes = [{ id: saved.matches[0].element.id, description: "Open the project form." }];
+      const invalid = await post("descriptions", again.token, { version: again.version, changes, pending: saved.pending + "x" });
+      expect(invalid.json().error).toBe("invalid_interface_pending");
+      const edited = await post("descriptions", again.token, { version: again.version, changes, pending: unchanged.pending });
+      expect(edited.statusCode, edited.body).toBe(200);
+      expect(edited.json().elements[0].description).toBe(changes[0].description);
       expect((await post("draft", first.token, { version: first.version, elements })).statusCode).toBe(409);
       expect((await post("stop", root.token, {})).statusCode).toBe(204);
       expect((await post("draft", again.token, { version: again.version, elements })).statusCode).toBe(404);
@@ -67,6 +75,91 @@ describe("continuous interface learning", () => {
 });
 
 describe("approved interface registry", () => {
+  it("toggles screen access without publishing draft controls or accepting stale versions", async () => {
+    const ctx = await setup();
+    try {
+      const created = await ctx.app.inject({ method: "POST", url: ctx.base, headers: ctx.headers,
+        payload: { name: "Reports", url: origin + "/reports" } });
+      const url = ctx.base + "/" + created.json().page.id;
+      const patch = (payload: object) => ctx.app.inject({ method: "PATCH", url, headers: ctx.headers, payload });
+      const draft = (await patch({ version: 1, liveEnabled: true })).json().page;
+      expect(draft.active).toBeNull();
+      expect(draft.draftLiveEnabled).toBe(true);
+      await ctx.app.inject({ method: "POST", url: url + "/approve", headers: ctx.headers, payload: { version: 2 } });
+      const elements = [{ ...button, id: randomUUID(), readable: true }];
+      await patch({ version: 3, draft: { ...draft.draft, elements } });
+      const off = (await patch({ version: 4, liveEnabled: false })).json().page;
+      expect(off.active.liveEnabled).toBe(false);
+      expect((await patch({ version: 4, liveEnabled: true })).statusCode).toBe(409);
+      const on = (await patch({ version: 5, liveEnabled: true })).json().page;
+      expect(on.active.liveEnabled).toBe(true);
+      expect(on.active.elements).toEqual([]);
+      expect(on.draft.elements).toEqual(elements);
+      expect(on.revision).not.toBe(off.revision);
+      const disabled = (await patch({ version: 6, enabled: false, liveEnabled: false })).json().page;
+      expect(disabled.enabled).toBe(false);
+      expect(disabled.liveEnabled).toBe(false);
+      const restored = (await patch({ version: 7, enabled: true, liveEnabled: true })).json().page;
+      expect(restored.enabled).toBe(true);
+      expect(restored.liveEnabled).toBe(true);
+      expect(restored.active.elements).toEqual([]);
+      expect(restored.draft.elements).toEqual(elements);
+    } finally { await ctx.app.close(); ctx.cleanup(); }
+  });
+
+  it("shares exact routes in both directions without publishing, duplicating or expanding analytics groups", async () => {
+    const ctx = await setup();
+    try {
+      const analytics = ctx.base.replace("/knowledge/interface/pages", "/pages");
+      const sync = ctx.base.replace(/\/pages$/, "/sync-pages");
+      const post = (url: string, payload?: object) => ctx.app.inject({ method: "POST", url, headers: ctx.headers, payload });
+      const tag = (name: string, operator: string, value: string) =>
+        post(analytics, { name, rules: [{ id: "route", operator, kind: "include", value }] });
+      expect((await tag("Reports", "equals", "/reports")).statusCode).toBe(201);
+      expect((await tag("Projects", "starts_with", "/projects")).statusCode).toBe(201);
+      const created = await post(ctx.base, { name: "Search", url: origin + "/search" });
+      expect(created.statusCode).toBe(201);
+      const launch = await post(ctx.base + "/" + created.json().page.id + "/scan");
+      const token = new URL(launch.json().launchUrl).searchParams.get("movcues_editor_token");
+      const access = await ctx.app.inject({ method: "POST", url: "/public/interface-editor/exchange",
+        headers: { origin }, payload: { token } });
+      expect(access.json().destinationRoutes).toEqual(["/reports"]);
+      expect((await post(sync)).statusCode).toBe(204);
+      const pages = (await ctx.app.inject({ url: ctx.base, headers: ctx.headers })).json().pages;
+      expect(pages.map((page: { route: string }) => page.route).sort()).toEqual(["/reports", "/search"]);
+      expect(pages.every((page: { revision: string | null }) => page.revision === null)).toBe(true);
+      const tags = await ctx.db.select().from(pageDefinitions).where(eq(pageDefinitions.siteId, ctx.site.id));
+      expect(tags.map(row => row.name).sort()).toEqual(["Projects", "Reports", "Search"]);
+    } finally { await ctx.app.close(); ctx.cleanup(); }
+  });
+
+  it("allows unchanged sibling-site rules with reordered fields but rejects changes to them", async () => {
+    const ctx = await setup();
+    const prior = [env.GEO_EXECUTION_ENABLED, env.GEO_EXECUTION_V2_ENABLED, env.GEO_EXECUTION_SITE_IDS] as const;
+    try {
+      env.GEO_EXECUTION_ENABLED = env.GEO_EXECUTION_V2_ENABLED = true;
+      env.GEO_EXECUTION_SITE_IDS = [ctx.site.id];
+      const sibling = randomUUID();
+      await ctx.db.insert(sites).values({ id: sibling, orgId: ctx.owner.org.id, publicId: randomUUID(), name: "Sibling" });
+      const revision = randomUUID();
+      const rule = { page: "/reports", targetId: randomUUID(), operation: "navigate" as const,
+        interfaceRevision: randomUUID(), allowedValues: [], semanticReview: { basis: "a".repeat(32), quote: "Open reports" } };
+      const control = { siteId: sibling, pageId: randomUUID(), risk: "low" as const, rule };
+      const policy = { enabled: true, controls: [control], denied: [] };
+      await ctx.db.insert(geoExecutionPolicies).values({ orgId: ctx.owner.org.id, revision, policy });
+      const put = (rev: string, next: typeof policy) => ctx.app.inject({ method: "PUT",
+        url: ctx.base.replace(/\/pages$/, "/execution-policy"), headers: ctx.headers, payload: { revision: rev, policy: next } });
+      const saved = await put(revision, policy);
+      expect(saved.statusCode, saved.body).toBe(200);
+      const changed = await put(saved.json().revision, { ...policy, controls: [{ ...control, rule: { ...rule, targetId: randomUUID() } }] });
+      expect(changed.statusCode).toBe(403);
+      expect(changed.json().error).toBe("invalid_policy_site");
+    } finally {
+      [env.GEO_EXECUTION_ENABLED, env.GEO_EXECUTION_V2_ENABLED, env.GEO_EXECUTION_SITE_IDS] = prior;
+      await ctx.app.close(); ctx.cleanup();
+    }
+  });
+
   it("accepts local HTML paths with digits and underscores on the configured site origin", async () => {
     const ctx = await setup();
     const localOrigin = "http://localhost:8000";
@@ -364,6 +457,9 @@ describe("approved interface registry", () => {
       const active = (await admin("GET", url)).json().page.active;
       expect(active.elements).toHaveLength(1);
       expect(active.elements[0]).toMatchObject({ id: ids[0], description: changes[0].description, semantic: changes[0].ai.semantic, readable: true });
+      const regenerated = await editor("enrich", { version: 4, ids: ids.slice(0, 2), regenerate: true });
+      expect(regenerated.statusCode, regenerated.body).toBe(200);
+      expect(regenerated.json().suggestions.map((item: { id: string }) => item.id)).toContain(ids[0]);
     } finally {
       [env.GEO_EXECUTION_ENABLED, env.GEO_EXECUTION_V2_ENABLED, env.GEO_EXECUTION_SITE_IDS] = prior;
       await ctx.app.close(); ctx.cleanup();

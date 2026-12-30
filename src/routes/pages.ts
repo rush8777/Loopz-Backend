@@ -1,3 +1,5 @@
+import { syncPages } from "../lib/interfaceKnowledge/pageSync.js";
+import { runEntitlementTransaction } from "../db/transaction.js";
 import type { FastifyInstance } from "fastify";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
@@ -59,17 +61,21 @@ export function registerPageRoutes(app: FastifyInstance, db: Db) {
         return reply.code(400).send({ error: "duplicate_rule_id" });
       }
 
-      const [page] = await db
-        .insert(pageDefinitions)
-        .values({
-          siteId: site.id,
-          name: parsed.data.name,
-          description: parsed.data.description ?? null,
-          area: parsed.data.area ?? null,
-          pageType: parsed.data.pageType ?? null,
-          rules: parsed.data.rules,
+      const page = await runEntitlementTransaction(db, async tx => {
+        const [page] = await tx
+          .insert(pageDefinitions)
+          .values({
+            siteId: site.id,
+            name: parsed.data.name,
+            description: parsed.data.description ?? null,
+            area: parsed.data.area ?? null,
+            pageType: parsed.data.pageType ?? null,
+            rules: parsed.data.rules,
         })
-        .returning();
+          .returning();
+        await syncPages(tx, { orgId: site.orgId, siteId: site.id });
+        return page;
+      });
 
       const pathStats = await loadPagePathStats(db, site.id);
       const matchedPaths = filterMatchingPaths(
@@ -240,11 +246,15 @@ export function registerPageRoutes(app: FastifyInstance, db: Db) {
         return reply.code(400).send({ error: "duplicate_rule_id" });
       }
 
-      const [updated] = await db
-        .update(pageDefinitions)
-        .set({ ...parsed.data, updatedAt: new Date() })
-        .where(eq(pageDefinitions.id, pageId))
-        .returning();
+      const updated = await runEntitlementTransaction(db, async tx => {
+        const [updated] = await tx
+          .update(pageDefinitions)
+          .set({ ...parsed.data, updatedAt: new Date() })
+          .where(eq(pageDefinitions.id, pageId))
+          .returning();
+        await syncPages(tx, { orgId: site.orgId, siteId: site.id });
+        return updated;
+      });
 
       const pathStats = await loadPagePathStats(db, site.id);
       const matchedPaths = filterMatchingPaths(

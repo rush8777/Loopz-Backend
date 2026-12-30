@@ -1,5 +1,7 @@
+import { interfaceDraft, syncPages } from "../lib/interfaceKnowledge/pageSync.js";
 import { currentPublicChunk } from "../lib/knowledge/retrieval.js";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { and, eq, gt, inArray, lt, lte, sql } from "drizzle-orm";
 import { z } from "zod";
 import { geoExecutionPolicies, agentSkills, geoAgentUsage, interfacePreviews, interfacePages as pages, interfaceScanSessions as sessions, memberships, pageDefinitions, sites } from "../db/schema.js";
@@ -25,8 +27,10 @@ const createInput = z.object({
     name: approvedText(100), url: z.url().max(500), route: z.string().max(180).optional(),
     description: approvedText(360, 0).default(""), mode: z.enum(["curated", "live"]).default("curated"),
 }).strict();
-const editInput = z.object({ version, draft: interfaceDefinition.optional(), name: approvedText(100).optional(),
-    enabled: z.boolean().optional(), archived: z.boolean().optional() }).strict();
+const editInput = z.object({ version, liveEnabled: z.boolean().optional(), draft: interfaceDefinition.optional(), name: approvedText(100).optional(),
+    enabled: z.boolean().optional(), archived: z.boolean().optional() }).strict()
+    .refine(input => input.liveEnabled === undefined || (input.draft === undefined && input.name === undefined &&
+    input.archived === undefined && (input.enabled === undefined || input.enabled === input.liveEnabled)));
 const batchIds = z.array(z.uuid()).min(1).max(8);
 const enrichRate = { config: { rateLimit: { max: 3, timeWindow: "1 minute" } } };
 const scannerChange = z.object({
@@ -49,6 +53,9 @@ function scannerProof(sessionHash, page, id, description, semantic) {
 // Track only newly staged controls, scoped to this scanner session and exact
 // draft version. Rotate after every write; a stale or forged token cannot
 // promote an older excluded control. No new persistent state is needed.
+function pendingScope(session) {
+    return session.parentHash ?? session.tokenHash;
+}
 function pendingProof(session, pageId, version, ids) {
     const payload = Buffer.from(JSON.stringify(ids)).toString("base64url");
     const mac = createHmac("sha256", env.JWT_SECRET).update(JSON.stringify(["interface-pending-v1", session, pageId, version, payload])).digest("hex");
@@ -107,7 +114,24 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
                 .where(and(eq(geoAgentUsage.siteId, page.siteId), eq(geoAgentUsage.day, day)));
         }
     }
-    async function learningPage(tx, scope, sample, name) {
+    async function rebindUnchanged(tx, snapshot, page, active, revision) {
+        const before = new Map(page.active?.elements.map(element => [element.id, element]));
+        const after = new Map(active.elements.map(element => [element.id, element]));
+        let rebound = false;
+        const controls = snapshot.policy.controls.map(entry => {
+            if (entry.siteId !== page.siteId || entry.pageId !== page.id || entry.rule.interfaceRevision !== page.revision)
+                return entry;
+            const prior = before.get(entry.rule.targetId), next = after.get(entry.rule.targetId);
+            if (!prior || !next?.readable || JSON.stringify(prior) !== JSON.stringify(next))
+                return entry;
+            rebound = true;
+            return { ...entry, rule: { ...entry.rule, interfaceRevision: revision } };
+        });
+        if (rebound)
+            await tx.update(geoExecutionPolicies).set({ policy: { ...snapshot.policy, controls }, revision: randomUUID() })
+                .where(and(eq(geoExecutionPolicies.orgId, page.orgId), eq(geoExecutionPolicies.revision, snapshot.revision)));
+    }
+    async function learningPage(tx, scope, sample, name, create = true) {
         const origin = new URL(sample.url).origin;
         const rows = await tx.select().from(pages).where(pageScope(scope)).limit(100);
         const matches = rows.filter(page => matchInterfaceRoute(page.route, sample.route));
@@ -119,11 +143,13 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
         }
         if (rows.length >= 100 || rows.some(page => routeOverlaps(page.route, sample.route)))
             return;
-        const [created] = await tx.insert(pages).values({
-            id: randomUUID(), orgId: scope.orgId, siteId: scope.siteId, route: sample.route, launchUrl: sample.url,
-            name: name || sample.route.split("/").at(-1)?.replaceAll("-", " ") || "Home", updatedAt: new Date(),
-            draft: { schemaVersion: 1, description: "", mode: "curated", audience: "all", liveEnabled: false, staleDays: 30, skillIds: [], elements: [] },
-        }).onConflictDoNothing().returning();
+        if (!create)
+            return "new";
+        const pageName = name || sample.route.split("/").at(-1)?.replaceAll("-", " ") || "Home";
+        const [created] = await tx.insert(pages).values(interfaceDraft(pageName, sample.route, sample.url, scope))
+            .onConflictDoNothing().returning();
+        if (created)
+            await syncPages(tx, scope);
         return created;
     }
     app.register(async (routes) => {
@@ -156,10 +182,10 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
             const [prior] = await db.select().from(geoExecutionPolicies).where(eq(geoExecutionPolicies.orgId, orgId)).limit(1);
             if ((prior?.revision ?? null) !== input.revision)
                 return reply.code(409).send({ error: "policy_conflict" });
-            const changed = input.policy.controls.filter(entry => !prior?.policy.controls.some(old => JSON.stringify(old) === JSON.stringify(entry)));
+            const changed = input.policy.controls.filter(entry => !prior?.policy.controls.some(old => isDeepStrictEqual(old, entry)));
             // Only the current site's administrator can change its controls. Never accept
             // a client-supplied proof for a changed rule, including a copied older proof.
-            if (changed.some(entry => entry.siteId !== siteId) || prior?.policy.controls.some(old => old.siteId !== siteId && !input.policy.controls.some(entry => JSON.stringify(old) === JSON.stringify(entry)))) {
+            if (changed.some(entry => entry.siteId !== siteId) || prior?.policy.controls.some(old => old.siteId !== siteId && !input.policy.controls.some(entry => isDeepStrictEqual(old, entry)))) {
                 return reply.code(403).send({ error: "invalid_policy_site" });
             }
             const reviews = await prepareExecutionControlReviews(db, { orgId, siteId }, changed.filter(entry => ["low", "moderate"].includes(entry.risk)).map(entry => ({ ...entry.rule, reviewed: true })), provider, async () => {
@@ -201,7 +227,7 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
                 for (const entry of input.policy.controls) {
                     const page = candidatePages.find(page => page.id === entry.pageId && page.siteId === entry.siteId);
                     const target = page?.active?.elements.find(target => target.id === entry.rule.targetId && target.readable);
-                    const unchanged = current?.policy.controls.some(old => JSON.stringify(old) === JSON.stringify(entry));
+                    const unchanged = current?.policy.controls.some(old => isDeepStrictEqual(old, entry));
                     if (!page?.active || !page.revision || page.revision !== entry.rule.interfaceRevision || page.route !== entry.rule.page || !target) {
                         if (unchanged)
                             continue;
@@ -238,6 +264,10 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
             return { pages: options.map(({ id, name, rules, sample }) => ({
                     id, name, sample: sample ?? (origin && observedPaths.length ? taggedPageSample(origin, rules, observedPaths) : null),
                 })) };
+        });
+        routes.post("/sync-pages", async (request, reply) => {
+            await runEntitlementTransaction(db, tx => syncPages(tx, request.params));
+            return reply.code(204).send();
         });
         routes.get("/pages", async (request) => {
             const rows = await db.select({ page: pages, preview: interfacePreviews.updatedAt }).from(pages)
@@ -276,11 +306,11 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
                 const rows = await tx.select({ route: pages.route, launchUrl: pages.launchUrl }).from(pages).where(pageScope(params)).limit(100);
                 if (rows.length >= 100 || rows.some(page => sameInterfaceEnvironment(page.launchUrl, target) && routeOverlaps(page.route, route)))
                     return null;
+                const pageDraft = interfaceDraft(input.name, route, sample.url, params);
                 const [page] = await tx.insert(pages).values({
-                    id: randomUUID(), orgId: params.orgId, siteId: params.siteId, name: input.name, route,
-                    launchUrl: sample.url, updatedAt: new Date(),
-                    draft: { schemaVersion: 1, description: input.description, mode: input.mode, audience: "all", liveEnabled: false, staleDays: 30, skillIds: [], elements: [] },
+                    ...pageDraft, draft: { ...pageDraft.draft, description: input.description, mode: input.mode },
                 }).returning();
+                await syncPages(tx, params);
                 return page;
             });
             return created ? reply.code(201).send({ page: summarizePage(created) }) : reply.code(409).send({ error: "interface_route_conflict" });
@@ -298,6 +328,28 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
                     return "missing";
                 if (page.version !== input.version)
                     return "conflict";
+                if (input.liveEnabled !== undefined) {
+                    const combined = input.enabled !== undefined;
+                    if (page.archived || (!combined && !page.enabled))
+                        return "conflict";
+                    const draft = { ...page.draft, liveEnabled: input.liveEnabled };
+                    // First activation approves the scanned draft. Later toggles preserve pending edits.
+                    const active = page.active ? { ...page.active, liveEnabled: input.liveEnabled }
+                        : combined && input.liveEnabled ? draft : null;
+                    const enabled = input.enabled ?? page.enabled;
+                    const changed = active && (active.liveEnabled !== page.active?.liveEnabled || enabled !== page.enabled);
+                    const revision = changed ? randomUUID() : page.revision;
+                    const [updated] = await tx.update(pages).set({ draft, active, enabled, revision, version: input.version + 1, updatedAt: new Date() })
+                        .where(and(eq(pages.id, page.id), eq(pages.version, input.version))).returning();
+                    if (!updated)
+                        return "conflict";
+                    if (changed && page.active && active && revision) {
+                        const snapshot = await loadExecutionPolicy(tx, page.orgId, page.siteId);
+                        if (snapshot)
+                            await rebindUnchanged(tx, snapshot, page, active, revision);
+                    }
+                    return updated;
+                }
                 const prior = new Map(page.draft.elements.map(element => [element.id, element]));
                 const draft = input.draft ? { ...input.draft, elements: input.draft.elements.map(element => {
                         const previous = prior.get(element.id);
@@ -361,7 +413,7 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
             if (!sample)
                 return reply.code(400).send({ error: "invalid_interface_page_url" });
             const page = await runEntitlementTransaction(db, tx => learningPage(tx, scope, sample, undefined));
-            if (!page)
+            if (!page || page === "new")
                 return reply.code(409).send({ error: "interface_route_conflict" });
             return launchScanner(page, request.user.id, true, reply);
         });
@@ -377,6 +429,7 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
             // Saved loopback pages can outlive the opt-in, so check it again before issuing a scan token.
             if (isLoopback(url) && !isInterfaceDevUrl(url))
                 return reply.code(400).send({ error: "invalid_interface_page_url" });
+            await runEntitlementTransaction(db, tx => syncPages(tx, page));
             const token = "isc_" + randomBytes(32).toString("base64url");
             const now = Date.now();
             await db.delete(sessions).where(lt(sessions.expiresAt, new Date(now)));
@@ -457,7 +510,7 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
         }
         routes.post("/resume", { config: { rateLimit: { max: 120, timeWindow: "1 minute" } } }, async (request, reply) => {
             const record = await editorAccess(request);
-            const input = z.object({ siteId: z.string().max(100), path: z.string().max(180), name: z.string().max(100).optional() }).strict().parse(request.body);
+            const input = z.object({ siteId: z.string().max(100), path: z.string().max(180), name: z.string().max(100).optional(), save: z.literal(true).optional() }).strict().parse(request.body);
             if (!record?.session.continuous || !await db.query.sites.findFirst({
                 where: and(eq(sites.id, record.page.siteId), eq(sites.publicId, input.siteId)), columns: { id: true },
             }))
@@ -470,8 +523,10 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
             const token = randomBytes(32).toString("base64url");
             const page = await runEntitlementTransaction(db, async (tx) => {
                 // A parameterized route can only reuse an approved pattern, never register a raw record identifier.
-                const page = sample ? await learningPage(tx, record.page, sample, name.success ? name.data : undefined)
+                const page = sample ? await learningPage(tx, record.page, sample, name.success ? name.data : undefined, input.save === true)
                     : await tx.query.interfacePages.findFirst({ where: and(pageScope(record.page), eq(pages.route, input.path), eq(pages.enabled, true), eq(pages.archived, false)) });
+                if (page === "new")
+                    return page;
                 if (page && new URL(page.launchUrl).origin !== record.session.origin)
                     return;
                 if (!page)
@@ -482,6 +537,8 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
             });
             if (!page)
                 return reply.code(409).send({ error: "interface_route_conflict" });
+            if (page === "new")
+                return { newPage: true };
             return { ...await scanAccess(page, token, record.session.expiresAt), pageId: page.id };
         });
         routes.post("/stop", async (request, reply) => {
@@ -502,10 +559,9 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
             const input = z.object({ version, ids: batchIds, regenerate: z.literal(true).optional() }).strict().parse(request.body);
             if (input.version !== record.page.version)
                 return reply.code(409).send({ error: "interface_conflict" });
-            if (input.regenerate && input.ids.length !== 1)
-                return reply.code(400).send({ error: "invalid_interface_request" });
             const ids = new Set(input.ids);
-            const elements = record.page.draft.elements.filter(element => ids.has(element.id) && (input.regenerate || needsDescription(element)));
+            const elements = record.page.draft.elements.filter(element => ids.has(element.id) &&
+                (needsDescription(element) || input.regenerate && (ids.size === 1 || !element.descriptionEdited && !!currentSemantics(element))));
             return enrich(reply, record.page, elements, async (result) => {
                 const current = await editorAccess(request);
                 if (!current)
@@ -524,7 +580,7 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
             const input = z.object({ version, changes: z.array(scannerChange).min(1).max(8), pending: z.string().max(10000).optional() }).strict().parse(request.body);
             if (input.version !== record.page.version)
                 return reply.code(409).send({ error: "interface_conflict" });
-            const pending = pendingIds(input.pending, record.session.tokenHash, record.page);
+            const pending = pendingIds(input.pending, pendingScope(record.session), record.page);
             if (!pending)
                 return reply.code(400).send({ error: "invalid_interface_pending" });
             const byId = new Map(record.page.draft.elements.map(element => [element.id, element]));
@@ -546,7 +602,7 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
                 .where(and(eq(pages.id, record.page.id), eq(pages.version, input.version))).returning({ version: pages.version });
             if (!updated)
                 return reply.code(409).send({ error: "interface_conflict" });
-            return { version: updated.version, pending: pendingProof(record.session.parentHash ?? record.session.tokenHash, record.page.id, updated.version, [...pending]), elements: [...changes.values()].map(scannerDescription) };
+            return { version: updated.version, pending: pendingProof(pendingScope(record.session), record.page.id, updated.version, [...pending]), elements: [...changes.values()].map(scannerDescription) };
         });
         routes.post("/preview", { bodyLimit: 132_000, config: { rateLimit: { max: 8, timeWindow: "1 minute" } } }, async (request, reply) => {
             const record = await editorAccess(request);
@@ -577,7 +633,7 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
             const input = scanElements.parse(request.body);
             if (input.version !== record.page.version)
                 return reply.code(409).send({ error: "interface_conflict" });
-            const pending = pendingIds(input.pending, record.session.tokenHash, record.page);
+            const pending = pendingIds(input.pending, pendingScope(record.session), record.page);
             if (!pending)
                 return reply.code(400).send({ error: "invalid_interface_pending" });
             const now = new Date();
@@ -633,21 +689,7 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
                 if (!updated)
                     return;
                 if ((automatic || record.session.parentHash) && snapshot && changed && revision && active) {
-                    const before = new Map(record.page.active?.elements.map(element => [element.id, element]));
-                    const after = new Map(active.elements.map(element => [element.id, element]));
-                    let rebound = false;
-                    const controls = snapshot.policy.controls.map(entry => {
-                        if (entry.siteId !== record.page.siteId || entry.pageId !== record.page.id || entry.rule.interfaceRevision !== record.page.revision)
-                            return entry;
-                        const prior = before.get(entry.rule.targetId), next = after.get(entry.rule.targetId);
-                        if (!prior || !next?.readable || JSON.stringify(prior) !== JSON.stringify(next))
-                            return entry;
-                        rebound = true;
-                        return { ...entry, rule: { ...entry.rule, interfaceRevision: revision } };
-                    });
-                    if (rebound)
-                        await tx.update(geoExecutionPolicies).set({ policy: { ...snapshot.policy, controls }, revision: randomUUID() })
-                            .where(and(eq(geoExecutionPolicies.orgId, record.page.orgId), eq(geoExecutionPolicies.revision, snapshot.revision)));
+                    await rebindUnchanged(tx, snapshot, record.page, active, revision);
                 }
                 return { updated, draft, automatic, differences, matched };
             });
@@ -661,7 +703,7 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
                 for (const element of draft.elements)
                     if (element.readable)
                         pending.delete(element.id);
-            return { version: updated.version, automatic, pending: pendingProof(record.session.parentHash ?? record.session.tokenHash, record.page.id, updated.version, [...pending]), differences, matches: matched.map(({ index, id }) => ({ index, element: scannerDescription(byId.get(id)) })) };
+            return { version: updated.version, automatic, pending: pendingProof(pendingScope(record.session), record.page.id, updated.version, [...pending]), differences, matches: matched.map(({ index, id }) => ({ index, element: scannerDescription(byId.get(id)) })) };
         });
     }, { prefix: editorPrefix });
 }

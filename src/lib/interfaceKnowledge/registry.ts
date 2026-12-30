@@ -32,7 +32,7 @@ export function pageStatus(page: InterfacePage) {
 export function summarizePage(page: InterfacePage) {
   const { id, name, route, launchUrl, version, enabled, archived, revision, lastScannedAt, updatedAt } = page;
   return { id, name, route, launchUrl, version, enabled, archived, revision, lastScannedAt, updatedAt, status: pageStatus(page),
-    mode: page.active?.mode ?? page.draft.mode, liveEnabled: !!page.active?.liveEnabled && enabled && !archived,
+    draftLiveEnabled: page.draft.liveEnabled, mode: page.active?.mode ?? page.draft.mode, liveEnabled: !!page.active?.liveEnabled && enabled && !archived,
     elementCount: page.active?.elements.filter(element => element.readable).length ?? 0, skillCount: page.active?.skillIds.length ?? 0 };
 }
 
