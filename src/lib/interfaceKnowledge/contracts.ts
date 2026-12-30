@@ -48,7 +48,7 @@ export function routeOverlaps(first: string, second: string) {
 }
 
 export const staticLocator = z.string().max(58)
-  .refine(value => /^(?:\[(?:data-(?:qa|testid|movcues-target)|id|name)="[a-z][a-z-]{0,29}"\]|a\[href="(?:\.\/|\/)?[a-z][a-z-]{0,29}(?:\/[a-z][a-z-]{0,29})*\/?"\])$/i.test(value) && !deniedText.test(value.replace(/\[.*?="/, "").replace(/"\]$/, "")));
+  .refine(value => /^(?:\[(?:data-(?:qa|testid|movcues-target)|id|name)="[a-z][a-z-]{0,29}"\]|(?:(?:nav|aside|main|header|footer|section|article|dialog) )?a\[href="(?:\.\/|\/)?[a-z][a-z-]{0,29}(?:\/[a-z][a-z-]{0,29})*\/?"\])$/i.test(value) && !deniedText.test(value.replace(/\[.*?="/, "").replace(/"\]$/, "")));
 const recordId = z.string().min(1).max(80).regex(/^[\w-]+$/);
 export const interfacePosition = z.enum(["top-left", "top-center", "top-right", "sidebar", "footer", "dialog", "center"]);
 export const interfaceSemantics = z.object({
@@ -71,7 +71,7 @@ export const interfaceElement = z.object({
   descriptionEdited: z.literal(true).optional(),
 }).strict();
 const validLinkSelector = (element: { selectors: string[]; role: string; destination?: string }) =>
-  !element.selectors.some(selector => selector.startsWith("a[")) || element.role === "link" && !!element.destination;
+  !element.selectors.some(selector => selector.includes("a[href=")) || element.role === "link" && !!element.destination;
 export const interfaceElementKey = ({ role, label, selectors }: Pick<InterfaceElement, "role" | "label" | "selectors">) =>
   [role, label.toLowerCase(), ...selectors].join("\n");
 export const interfaceDefinition = z.object({
