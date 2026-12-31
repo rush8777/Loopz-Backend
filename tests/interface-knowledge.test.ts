@@ -442,12 +442,13 @@ describe("approved interface registry", () => {
       const other = await exchange();
       expect((await editor("draft", { version: 2, elements, pending }, other.token)).statusCode).toBe(400);
       ctx.generate.mockImplementation(async () => ({ text: JSON.stringify({ suggestions: [
-        { control: 1, description: "Find reports matching a search term.", goals: ["Find reports"] },
-        { control: 2, description: "Deletes the selected report.", goals: ["Delete report"] },
+        { control: 1, description: "Find reports matching a search term.", goals: ["Find reports"], risk: "low" },
+        { control: 2, description: "Deletes the selected report.", goals: ["Delete report"], risk: "low" },
       ] }), provider: "mock", model: "fixture", usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 } }));
       const enriched = await editor("enrich", { version: 2, ids: ids.slice(0, 2) });
       expect(enriched.statusCode, enriched.body).toBe(200);
       const changes = enriched.json().suggestions.map(({ id, description, semantic, proof }: any) => ({ id, description, ai: { semantic, proof } }));
+      expect(changes.map((item: any) => item.ai.semantic.suggestedRisk)).toEqual(["low", "unknown"]);
       const saved = await editor("descriptions", { version: 2, changes, pending });
       expect(saved.statusCode, saved.body).toBe(200);
       expect((await editor("draft", { version: 3, elements, pending, publish: true })).statusCode).toBe(400);

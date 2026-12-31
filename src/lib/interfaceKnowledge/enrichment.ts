@@ -8,7 +8,7 @@ import { plainEvidence } from "../geoAgent/evidence.js";
 import { resolveGuidanceGuide } from "../geoAgent/guidance.js";
 import { requestEmbeddings } from "../geoAgent/queryEmbeddings.js";
 import type { KnowledgeEmbedder } from "../knowledge/embeddings.js";
-import { checkedSemantics, type SemanticAction } from "../knowledge/actionSemantics.js";
+import { checkedSemantics, hasRestrictedActionWording, type SemanticAction } from "../knowledge/actionSemantics.js";
 import { currentKnowledgeMatches, type KnowledgeMatch } from "../knowledge/retrieval.js";
 import { retrieveSkills } from "../skills/retrieval.js";
 import { approvedText, type InterfaceElement } from "./contracts.js";
@@ -21,7 +21,8 @@ const system = "Draft editable interface descriptions for a product administrato
   "Use relevant evidence when available; preserve conditions and negations. Never invent specific effects, permissions, destinations, data or side effects. " +
   "If ambiguous, use a cautious description of the observable control instead. Goals are optional search phrases for the same purpose. " +
   "Cite one evidence number only when it actually supports the description; otherwise omit evidence. These are suggestions, not authorization. " +
-  "Return JSON {suggestions:[{control:1,description:\"...\",goals:[\"...\"],evidence:1}]} including all controls.";
+  "Classify the effect of interacting with this control alone. Low: navigation or reversible local input before submission. Moderate: bounded reversible changes. High: persistent changes, sending or publishing. Critical: payments, deletion, access or security changes. Unknown: unclear effects, sensitive input, automatic saving or conflicting evidence. Distinguish editing a draft field from committing it. " +
+  "Return JSON {suggestions:[{control:1,description:\"...\",goals:[\"...\"],evidence:1,risk:\"low|moderate|high|critical|unknown\"}]} including all controls.";
 const MAX_INPUT_BYTES = 5_400;
 export const ENRICHMENT_OUTPUT_TOKENS = 1500;
 export const ENRICHMENT_RESERVATION = 8_000;
@@ -36,6 +37,7 @@ const output = z.object({ suggestions: z.array(z.unknown()).max(8), uncertain: z
 const item = z.object({
   control: z.number().int().min(1).max(8), evidence: z.number().int().positive().nullish(),
   description: approvedText(240), goals: z.array(approvedText(64)).max(3).default([]),
+  risk: z.enum(["low", "moderate", "high", "critical", "unknown"]).catch("unknown"),
 }).strict();
 const normalized = (text: string) => text.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
 const labelTerms = (text: string) => normalized(text).replace(/[^\p{L}\p{N}]+/gu, " ").trim();
@@ -294,6 +296,7 @@ export async function enrichInterfaceDescriptions(db: Db, provider: AiProvider, 
       const row = rows.get(n);
       let description = observed(target);
       let goals: string[] = [];
+      let suggestedRisk: Suggestion["semantic"]["suggestedRisk"] = "unknown";
       let source: Source = { kind: "observed", id: target.id };
       if (row && !duplicates.has(n) && !ambiguous.has(n) && !genericDescription({ ...target, description: row.description })) {
         const proof = row.evidence ? proofs[row.evidence - 1] : undefined;
@@ -312,10 +315,13 @@ export async function enrichInterfaceDescriptions(db: Db, provider: AiProvider, 
           description = row.description;
           goals = [...new Set(row.goals)];
           source = proof?.source ?? { kind: "inferred", id: target.id };
+          const restricted = hasRestrictedActionWording([target.label, target.parentLabel, description, ...goals].join(" "));
+          const uncertain = proof?.action && (proof.action.risk !== "low" || proof.action.status !== "unconditional" || !!proof.action.preconditions.trim());
+          if (row.risk === "high" || row.risk === "critical" || !restricted && !uncertain) suggestedRisk = row.risk;
         }
       }
       suggestions.push({ id: target.id, description, semantic: {
-        basis: descriptionBasis({ ...target, description }), goals, evidence: source,
+        basis: descriptionBasis({ ...target, description }), goals, evidence: source, suggestedRisk,
       } });
     }
     // Every successfully identified target gets a draft. Uncertainty is represented

@@ -44,10 +44,14 @@ const scannerChange = z.object({
   description: approvedText(360, 0),
   ai: z.object({ semantic: interfaceSemantics, proof: z.string().regex(/^[a-f0-9]{64}$/) }).strict().optional(),
 }).strict();
+function needsEnrichment(element: InterfaceElement) {
+  const semantic = currentSemantics(element);
+  return canEnrich(element) || (element.readable && !!semantic && !semantic.suggestedRisk);
+}
 function scannerDescription(element: InterfaceElement) {
   const { id, label, role, container, selectors, description } = element;
   const semantic = currentSemantics(element);
-  return { id, label, role, container, selectors, description, readable: element.readable, goals: semantic?.goals, provenance: semantic?.evidence.kind,
+  return { id, label, role, container, selectors, description, readable: element.readable, goals: semantic?.goals, provenance: semantic?.evidence.kind, suggestedRisk: semantic?.suggestedRisk,
     destination: element.destination, parentLabel: element.parentLabel,
     needsDescription: needsDescription(element), manuallyEdited: !!element.descriptionEdited || (!element.semantic && !genericDescription(element)) };
 }
@@ -161,7 +165,7 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
 
     const details = (page: NonNullable<Awaited<ReturnType<typeof load>>>) => ({
       ...summarizePage(page), draft: page.draft, active: page.active,
-      enrichmentCandidates: page.draft.elements.filter(canEnrich).map(element => element.id),
+      enrichmentCandidates: page.draft.elements.filter(needsEnrichment).map(element => element.id),
     });
 
     // Workspace-wide policy edited from an authenticated site settings surface.
@@ -422,7 +426,7 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
       if (!page || page.archived) return reply.code(404).send({ error: "interface_page_not_found" });
       if (input.version !== undefined && page.version !== input.version) return reply.code(409).send({ error: "interface_conflict" });
       const ids = new Set(input.ids);
-      return enrich(reply, page, page.draft.elements.filter(element => ids.has(element.id) && canEnrich(element)), async result => {
+      return enrich(reply, page, page.draft.elements.filter(element => ids.has(element.id) && needsEnrichment(element)), async result => {
         const [current] = await db.select({ version: pages.version }).from(pages)
           .where(and(pageScope(params), eq(pages.id, page.id), eq(pages.archived, false)));
         if (current?.version !== page.version) return reply.code(409).send({ error: "interface_conflict" });

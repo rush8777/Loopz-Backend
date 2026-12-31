@@ -50,6 +50,7 @@ export const interfacePosition = z.enum(["top-left", "top-center", "top-right", 
 export const interfaceSemantics = z.object({
     basis: z.string().regex(/^[a-f0-9]{32}$/),
     goals: z.array(approvedText(64)).max(3),
+    suggestedRisk: z.enum(["low", "moderate", "high", "critical", "unknown"]).optional(),
     evidence: z.object({
         kind: z.enum(["documentation", "interface", "destination", "walkthrough", "inferred", "observed"]),
         id: recordId,
