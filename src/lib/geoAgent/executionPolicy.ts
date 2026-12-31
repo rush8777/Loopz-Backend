@@ -3,7 +3,10 @@ import { z } from "zod";
 import type { DbExecutor } from "../../db/client.js";
 import { geoExecutionPolicies } from "../../db/schema.js";
 import { env } from "../../config.js";
-import type { InterfaceElement } from "../interfaceKnowledge/contracts.js";
+import type { InterfaceDefinition, InterfaceElement } from "../interfaceKnowledge/contracts.js";
+import type { TrustedLabel } from "../interfaceKnowledge/trusted.js";
+import { currentSemantics } from "../interfaceKnowledge/semantics.js";
+import { hasRestrictedActionWording } from "../knowledge/actionSemantics.js";
 import { interactionScope } from "../skills/contracts.js";
 import { executionEnabled, eligibleExecutionTarget, executionProposalStatus, executionValuePolicyReady, type ExecutionScope, type ExecutionSkill } from "../skills/execution.js";
 
@@ -15,7 +18,7 @@ export const policySchema = z.object({
   websites: z.array(defaults.extend({ siteId: id })).max(250).optional(),
   pages: z.array(defaults.partial().extend({ siteId: id, pageId: id })).max(250).optional(),
   controls: z.array(z.object({
-    siteId: id, pageId: id, risk, rule: interactionScope,
+    siteId: id, pageId: id, risk, rule: interactionScope, liveMatch: z.literal(true).optional(),
   }).strict()).max(500),
   // All matching restrictions deny; neither a control rule nor a Skill overrides one.
   denied: z.array(z.object({ siteId: id.optional(), routePrefix: z.string().max(180).regex(/^\/(?:[a-z-]+(?:\/[a-z-]+)*)?$/i).optional(),
@@ -80,6 +83,20 @@ export function deniedByPolicy(snapshot: PolicySnapshot | undefined, siteId: str
   const entry = snapshot.policy.controls.find(item => item.siteId === siteId && item.pageId === page.id && item.rule.targetId === target.id);
   return !!entry && !["low", "moderate"].includes(entry.risk);
 }
+/** Temporary inputs have no durable grant. Use only the site's existing
+ * search/filter permission on a Trusted Page with a documented live identity. */
+export function discoveredOperation(snapshot: PolicySnapshot | undefined, siteId: string, page: Page, definition: InterfaceDefinition,
+  target: InterfaceElement, proof?: TrustedLabel): ExecutionScope | undefined {
+  if (!snapshot || deniedByPolicy(snapshot, siteId, page, target) || !definition.liveEnabled ||
+    definition.mode !== "live" || !definition.ordinaryDiscovery || !definition.discoverEnabled ||
+    !target.readable || target.role !== "textbox" || target.selectors.length || proof?.kind !== "documented" ||
+    proof.label !== target.label || !proof.roles.includes("textbox") ||
+    definition.elements.some(item => item.id !== target.id && item.label.toLowerCase() === target.label.toLowerCase() && item.role === target.role) ||
+    !inheritedDefaults(snapshot, siteId, page.id).inputs) return;
+  if (!/^(?:search|filter)(?:\s[\p{L}\p{N} ]{1,50})?$/iu.test(target.label)) return;
+  return { page: page.route, interfaceRevision: page.revision, targetId: target.id, operation: "type",
+    valuePolicy: "visitor_text", inputName: target.label, allowedValues: [], reviewed: true };
+}
 export const policyReference = (snapshot: PolicySnapshot): ExecutionSkill => ({ id: "organization-policy", revision: snapshot.revision, policy: true });
 export function policyCurrent(snapshot: PolicySnapshot | undefined, reference: ExecutionSkill) {
   return !!snapshot?.policy.enabled && reference.policy === true && reference.id === "organization-policy" && reference.revision === snapshot.revision;
@@ -96,7 +113,18 @@ export function policyOperation(snapshot: PolicySnapshot | undefined, siteId: st
   if (entry.rule.page !== page.route || entry.rule.interfaceRevision !== page.revision || !["low", "moderate"].includes(entry.risk)) return;
   // No free-form model classification, no semantic overrides from documentation.
   const rule = { ...entry.rule, reviewed: true as const };
-  if (!executionValuePolicyReady(rule) || !eligibleExecutionTarget(rule, target)) return;
+  if (!executionValuePolicyReady(rule)) return;
+  if (entry.liveMatch) {
+    // Only an explicitly approved, published input can use the bounded live
+    // resolver. Never promote an arbitrary discovery or a button to execution.
+    if (!target.readable || target.selectors.length || !target.label.trim() ||
+      currentSemantics(target)?.suggestedRisk !== "low" ||
+      hasRestrictedActionWording([target.label, target.parentLabel, target.description].join(" "))) return;
+    if (target.role === "checkbox" && rule.valuePolicy === "visitor_checkbox" ||
+      target.role === "textbox" && rule.valuePolicy === "visitor_text") return rule;
+    return;
+  }
+  if (!eligibleExecutionTarget(rule, target)) return;
   return rule;
 }
 

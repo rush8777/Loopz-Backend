@@ -24,7 +24,7 @@ const restricted = /\b(?:ignore|override|system prompt|execute|script|delete|des
 export const hasRestrictedActionWording = (text) => restricted.test(text);
 export function safeOrdinaryAction(item) {
     return item.status === "unconditional" && item.risk === "low" && !item.preconditions.trim()
-        && item.roles.every(role => ["button", "combobox", "option", "tab", "menuitem"].includes(role))
+        && item.roles.every(role => ["button", "combobox", "option", "tab", "menuitem", "textbox", "checkbox"].includes(role))
         && !hasRestrictedActionWording([item.operation, item.entity, item.quote, item.outcome, ...item.names.map(name => name.label)].join(" "));
 }
 export function checkedSemantics(raw, content) {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { deniedByPolicy, policyAllowsRule, policyCurrent, policyOperation, policyReference, policySchema, type PolicySnapshot } from "../src/lib/geoAgent/executionPolicy.js";
+import { discoveredOperation, deniedByPolicy, policyAllowsRule, policyCurrent, policyOperation, policyReference, policySchema, type PolicySnapshot } from "../src/lib/geoAgent/executionPolicy.js";
 import { descriptionBasis } from "../src/lib/interfaceKnowledge/semantics.js";
 import type { InterfaceElement } from "../src/lib/interfaceKnowledge/contracts.js";
 
@@ -10,6 +10,34 @@ const snapshot: PolicySnapshot = { revision: "policy-rev", policy: { enabled: tr
   rule: { page: page.route, interfaceRevision: page.revision, targetId: target.id, operation: "type", valuePolicy: "visitor_text", inputName: target.label, allowedValues: [] },
 }] } };
 describe("independent execution policy", () => {
+  it("limits temporary execution to documented search inputs on opted-in Trusted Pages", () => {
+    const live = { ...snapshot, policy: { ...snapshot.policy, controls: [],
+      websites: [{ siteId: "site", inputs: true, autoApprove: false, navigation: false }] } };
+    const field = { ...target, label: "Search suppliers", selectors: [] };
+    const definition = { schemaVersion: 1 as const, description: "", mode: "live" as const, audience: "all" as const,
+      liveEnabled: true, discoverEnabled: true, ordinaryDiscovery: true, staleDays: 30, skillIds: [], elements: [field] };
+    const proof = { label: field.label, kind: "documented" as const, chunk: "doc", instruction: "Search suppliers",
+      operation: "filter", entity: "suppliers", roles: ["textbox" as const], action: 0, objective: "request", reveals: [] };
+    expect(discoveredOperation(live, "site", page, definition, field, proof)?.operation).toBe("type");
+    expect(discoveredOperation(live, "site", page, definition, field)).toBeUndefined();
+    expect(discoveredOperation(live, "site", page, definition, field, { ...proof, kind: "alias" })).toBeUndefined();
+    expect(discoveredOperation(live, "site", page, { ...definition, ordinaryDiscovery: false }, field, proof)).toBeUndefined();
+    expect(discoveredOperation(live, "site", page, { ...definition, elements: [{ ...field, id: "excluded", readable: false }] }, field, proof)).toBeUndefined();
+    const blocked = { ...live, policy: { ...live.policy, denied: [{ siteId: "site", pageId: page.id }] } };
+    expect(discoveredOperation(blocked, "site", page, definition, field, proof)).toBeUndefined();
+  });
+  it("allows live matching only on an explicitly approved, current low-risk input", () => {
+    const field = { ...target, selectors: [] };
+    const approved: InterfaceElement = { ...field, semantic: { basis: descriptionBasis(field), goals: [],
+      evidence: { kind: "documentation", id: "doc" }, suggestedRisk: "low" } };
+    const live: PolicySnapshot = { ...snapshot, policy: { ...snapshot.policy,
+      controls: [{ ...snapshot.policy.controls[0], liveMatch: true }] } };
+    expect(policyOperation(snapshot, "site", page, approved)).toBeUndefined();
+    expect(policyOperation(live, "site", page, approved)?.operation).toBe("type");
+    expect(policyOperation(live, "site", page, { ...approved, description: "Changes the account" })).toBeUndefined();
+    expect(policyOperation(live, "site", page, { ...approved, role: "button" })).toBeUndefined();
+    expect(policyOperation(live, "site", { ...page, revision: "old" }, approved)).toBeUndefined();
+  });
   it("permits an explicitly reviewed low-risk control without a Skill", () => {
     expect(policySchema.safeParse(snapshot.policy).success).toBe(true);
     expect(policyOperation(snapshot, "site", page, target)).toMatchObject({ operation: "type", reviewed: true });

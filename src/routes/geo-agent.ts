@@ -1,4 +1,4 @@
-import { loadExecutionPolicy, policyOperation, policyCurrent, deniedByPolicy, policyAllowsRule } from "../lib/geoAgent/executionPolicy.js";
+import { discoveredOperation, loadExecutionPolicy, policyOperation, policyCurrent, deniedByPolicy, policyAllowsRule } from "../lib/geoAgent/executionPolicy.js";
 import { retrieveSkills } from "../lib/skills/retrieval.js";
 import { explicitNumericValue } from "../lib/geoAgent/task.js";
 import { currentExecutionSkill, operationFor, needsVisitorValue, validVisitorValue, explicitVisitorValue } from "../lib/skills/execution.js";
@@ -336,13 +336,15 @@ export function registerGeoAgentRoutes(
       if (task.plan.kind !== "workflow" || !task.plan.execution || !task.executionConsent || !page ||
         !hasScreenAccess(access, page) || task.executionConsent !== access?.consent || task.status !== "guiding") return;
       const step = task.plan.steps[task.step];
-      if (!step || step.page !== page.id || step.revision !== page.revision || step.temporary) return;
+      if (!step || step.page !== page.id || step.revision !== page.revision || step.temporary && !task.plan.execution.policy) return;
       const scope = { orgId: runtime.agent.site.orgId, siteId: runtime.agent.site.id };
       const snapshot = await loadExecutionPolicy(tx, scope.orgId, scope.siteId);
       const workflow = await currentExecutionSkill(tx, scope, runtime.agent.definition.geoAgent.skillIds, task.plan.execution);
-      const target = page.active.elements.find(element => element.id === step.control);
+      const target = (step.temporary ? currentDiscovered(access, page) : page.active.elements).find(element => element.id === step.control);
       const rule = target && !deniedByPolicy(snapshot, scope.siteId, page, target) &&
-        (task.plan.execution.policy ? policyCurrent(snapshot, task.plan.execution) && policyOperation(snapshot, scope.siteId, page, target)
+        (task.plan.execution.policy ? policyCurrent(snapshot, task.plan.execution) && (step.temporary
+          ? discoveredOperation(snapshot, scope.siteId, page, page.active, target, access?.discovery?.grounding?.[step.control])
+          : policyOperation(snapshot, scope.siteId, page, target))
           : workflow && operationFor(workflow, page, target));
       const rules = workflow?.scope ?? page.active.elements.flatMap(element => {
         const permitted = policyOperation(snapshot, scope.siteId, page, element);
@@ -365,11 +367,12 @@ export function registerGeoAgentRoutes(
       // duplicate reviewed input names also require explicit clarification.
       const unique = rules.filter(needsVisitorValue).every(other => other.page === rule.page && other.targetId === rule.targetId ||
         !!rule.inputName && !!other.inputName && other.inputName.trim().toLowerCase() !== name.trim().toLowerCase());
-      const explicit = unique && (!task.plan.execution.policy || snapshot?.policy.controls.some(entry => entry.siteId === scope.siteId && entry.pageId === page.id && entry.rule.targetId === target.id)) ? explicitVisitorValue(rule, task.request ?? task.goal, name, rules.filter(needsVisitorValue).flatMap(other => other.inputName ? [other.inputName] : []),
+      const explicit = unique && (!task.plan.execution.policy || step.temporary || snapshot?.policy.controls.some(entry => entry.siteId === scope.siteId && entry.pageId === page.id && entry.rule.targetId === target.id)) ? explicitVisitorValue(rule, task.request ?? task.goal, name, rules.filter(needsVisitorValue).flatMap(other => other.inputName ? [other.inputName] : []),
         rules.filter(other => other.targetId !== rule.targetId && other.valuePolicy === "visitor_choice").flatMap(other => other.allowedValues),
         rules.filter(other => other.valuePolicy === "visitor_number").length === 1) : undefined;
       const value = needsVisitorValue(rule) ? validVisitorValue(rule, pending) ? pending : explicit : rule.allowedValues[0];
-      return { rule, target, policyRevision: snapshot?.revision, view: { target: targetView(target), expected: targetView(expected), completion: completion.type,
+      const liveMatch = !target.selectors.length && !!task.plan.execution.policy;
+      return { rule, target, policyRevision: snapshot?.revision, view: { target: { ...targetView(target), ...(liveMatch && { liveMatch: true }) }, expected: targetView(expected), completion: completion.type,
         ...(value !== undefined && { value }),
         ...(["visitor_checkbox", "checkbox_state"].includes(rule.valuePolicy ?? "") && { valueKind: "checkbox_state" as const }) } };
     }
@@ -513,7 +516,10 @@ export function registerGeoAgentRoutes(
         // accept an outcome from a stale policy or changed interface revision.
         const source = operation && (await tx.select().from(interfacePages).where(and(eq(interfacePages.id, operation.page),
           eq(interfacePages.orgId, scope.orgId), eq(interfacePages.siteId, scope.siteId), eq(interfacePages.enabled, true), eq(interfacePages.archived, false))).limit(1))[0];
-        const sourceTarget = source?.active?.elements.find(target => target.id === operation?.target);
+        const sourceTarget = source?.active?.elements.find(target => target.id === operation?.target) ??
+          (source?.active && source.revision && task.plan.kind === "workflow" && task.plan.steps[task.step]?.temporary
+            ? currentDiscovered(conversation.screenAccess, { ...source, active: source.active, revision: source.revision }).find(target => target.id === operation?.target)
+            : undefined);
         const policyStillCurrent = !operation || operation.policyRevision === snapshot?.revision;
         const sourceCurrent = !!source && !!sourceTarget && sourceTarget.readable && canHighlight(sourceTarget) && !!source.active?.liveEnabled && pageStatus(source) === "ready" && source.revision === operation?.pageRevision &&
           !deniedByPolicy(snapshot, scope.siteId, { id: source.id, route: source.route, revision: source.revision! }, sourceTarget);

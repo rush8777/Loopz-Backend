@@ -57,7 +57,8 @@ export async function consumeScreen(db, conversation, raw, page, requestId, now,
         const rawProof = access.trustedLabels?.find(item => item.label === control.label);
         const proof = rawProof && groundedFor(rawProof, objective ?? "", control.label, control.role);
         if (control.ordinary ? !page.active.ordinaryDiscovery || !proof || data.complete === false || control.selector
-            || !["button", "combobox", "option", "tab", "menuitem"].includes(control.role)
+            || !["button", "combobox", "option", "tab", "menuitem", "textbox", "checkbox"].includes(control.role)
+            || page.active.elements.some(item => item.role === control.role && item.label.toLowerCase() === control.label.toLowerCase())
             : !control.selector?.startsWith('[data-movcues-target="'))
             return undefined;
         const key = JSON.stringify([control.role, control.label, control.selector ?? ""]);
