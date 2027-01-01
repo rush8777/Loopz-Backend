@@ -10,6 +10,49 @@ const snapshot: PolicySnapshot = { revision: "policy-rev", policy: { enabled: tr
   rule: { page: page.route, interfaceRevision: page.revision, targetId: target.id, operation: "type", valuePolicy: "visitor_text", inputName: target.label, allowedValues: [] },
 }] } };
 describe("independent execution policy", () => {
+  it("requires a readable dependent control before allowing a disclosure", () => {
+    const button: InterfaceElement = { ...target, label: "Filters", role: "button", selectors: [] };
+    button.semantic = { basis: descriptionBasis(button), goals: [], suggestedRisk: "low", evidence: { kind: "documentation", id: "doc" } };
+    const active = { schemaVersion: 1 as const, description: "", mode: "curated" as const, audience: "all" as const,
+      liveEnabled: true, staleDays: 30, skillIds: [], elements: [button] };
+    const defaults: PolicySnapshot = { ...snapshot, policy: { enabled: true, controls: [], denied: [],
+      pages: [{ siteId: "site", pageId: page.id, access: "execute" }] } };
+    expect(policyOperation(defaults, "site", { ...page, active }, button)).toBeUndefined();
+    active.elements.push({ ...target, id: "child", parentLabel: button.label });
+    expect(policyOperation(defaults, "site", { ...page, active }, button)?.operation).toBe("click");
+  });
+  it("derives dropdown choices from approved low-risk children only", () => {
+    const low = (element: InterfaceElement): InterfaceElement => ({ ...element, semantic: {
+      basis: descriptionBasis(element), goals: [], suggestedRisk: "low", evidence: { kind: "documentation", id: "doc" },
+    } });
+    const select = low({ ...target, label: "Country", role: "combobox", selectors: [] });
+    const option = low({ ...target, id: "option", role: "option", label: "Canada", parentLabel: "Country", selectors: [] });
+    const active = { schemaVersion: 1 as const, description: "", mode: "curated" as const, audience: "all" as const,
+      liveEnabled: true, staleDays: 30, skillIds: [], elements: [select, option, { ...option, id: "hidden", readable: false }] };
+    const defaults: PolicySnapshot = { ...snapshot, policy: { enabled: true, controls: [], denied: [],
+      pages: [{ siteId: "site", pageId: page.id, access: "execute" }] } };
+    expect(policyOperation(defaults, "site", { ...page, active }, select)?.allowedValues).toEqual(["Canada"]);
+    active.elements.push({ ...option, id: "duplicate" });
+    expect(policyOperation(defaults, "site", { ...page, active }, select)).toBeUndefined();
+  });
+  it("applies the page default only to eligible controls and honors explicit overrides", () => {
+    const field = { ...target, label: "Table name", selectors: [] };
+    const approved: InterfaceElement = { ...field, semantic: { basis: descriptionBasis(field), goals: [],
+      evidence: { kind: "documentation", id: "doc" }, suggestedRisk: "low" } };
+    const defaults: PolicySnapshot = { ...snapshot, policy: { enabled: true, denied: [], controls: [],
+      pages: [{ siteId: "site", pageId: page.id, access: "execute" }] } };
+    expect(policySchema.safeParse(defaults.policy).success).toBe(true);
+    expect(policyOperation(defaults, "site", page, approved)?.operation).toBe("type");
+    expect(policyOperation(defaults, "site", page, { ...approved, readable: false })).toBeUndefined();
+    expect(policyOperation(defaults, "site", page, { ...approved, role: "button" })).toBeUndefined();
+    expect(policyOperation(defaults, "site", page, { ...approved, semantic: { ...approved.semantic!, suggestedRisk: "high" } })).toBeUndefined();
+    expect(policyOperation(defaults, "other", page, approved)).toBeUndefined();
+    const read = { ...defaults, policy: { ...defaults.policy, pages: [{ siteId: "site", pageId: page.id, access: "read" as const }] } };
+    expect(policyOperation(read, "site", page, approved)).toBeUndefined();
+    expect(policyOperation({ ...read, policy: { ...read.policy, controls: snapshot.policy.controls } }, "site", page, target)?.operation).toBe("type");
+    const denied = { ...defaults, policy: { ...defaults.policy, denied: [{ siteId: "site", pageId: page.id, controlId: field.id }] } };
+    expect(policyOperation(denied, "site", page, approved)).toBeUndefined();
+  });
   it("limits temporary execution to documented search inputs on opted-in Trusted Pages", () => {
     const live = { ...snapshot, policy: { ...snapshot.policy, controls: [],
       websites: [{ siteId: "site", inputs: true, autoApprove: false, navigation: false }] } };

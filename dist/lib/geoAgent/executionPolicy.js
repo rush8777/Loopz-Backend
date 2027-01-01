@@ -12,7 +12,7 @@ const defaults = z.object({ autoApprove: z.boolean(), navigation: z.boolean(), i
 export const policySchema = z.object({
     enabled: z.boolean(),
     websites: z.array(defaults.extend({ siteId: id })).max(250).optional(),
-    pages: z.array(defaults.partial().extend({ siteId: id, pageId: id })).max(250).optional(),
+    pages: z.array(defaults.partial().extend({ siteId: id, pageId: id, access: z.enum(["read", "execute"]).optional() })).max(250).optional(),
     controls: z.array(z.object({
         siteId: id, pageId: id, risk, rule: interactionScope, liveMatch: z.literal(true).optional(),
     }).strict()).max(500),
@@ -45,20 +45,56 @@ export async function loadExecutionPolicy(db, orgId, siteId) {
     // Invalid persisted policy must fail closed.
     return { revision: row.revision, policy: parsed.success ? parsed.data : { enabled: false, controls: [], denied: [] } };
 }
+function approvedChoices(snapshot, siteId, page, target) {
+    const elements = (page.definition ?? page.active)?.elements;
+    if (!elements || elements.filter(item => item.role === "combobox" && item.label === target.label).length !== 1)
+        return;
+    const options = elements.filter(item => item.role === "option" && item.parentLabel === target.label &&
+        item.readable && currentSemantics(item)?.suggestedRisk === "low" && !deniedByPolicy(snapshot, siteId, page, item) &&
+        !hasRestrictedActionWording(item.label + " " + item.description));
+    if (!options.length || options.length > 12 || new Set(options.map(item => item.label.toLowerCase())).size !== options.length)
+        return;
+    return options.map(item => item.label);
+}
+function approvedReveal(page, target) {
+    const elements = (page.definition ?? page.active)?.elements;
+    return target.role === "button" && !!elements &&
+        elements.filter(item => item.role === "button" && item.label === target.label).length === 1 &&
+        elements.some(item => item.readable && item.parentLabel === target.label && item.id !== target.id);
+}
 export function inheritedDefaults(snapshot, siteId, pageId) {
     const site = snapshot?.policy.websites?.find(item => item.siteId === siteId);
     const page = snapshot?.policy.pages?.find(item => item.siteId === siteId && item.pageId === pageId);
-    return { autoApprove: !!site?.autoApprove && page?.autoApprove !== false,
+    const autoApprove = !!site?.autoApprove && page?.autoApprove !== false;
+    if (page?.access)
+        return { autoApprove, navigation: page.access === "execute", inputs: page.access === "execute" };
+    return { autoApprove,
         navigation: !!site?.navigation && page?.navigation !== false,
         inputs: !!site?.inputs && page?.inputs !== false };
 }
 export function inheritedOperation(snapshot, siteId, page, target) {
     const settings = inheritedDefaults(snapshot, siteId, page.id);
+    const pageAccess = snapshot.policy.pages?.find(item => item.siteId === siteId && item.pageId === page.id)?.access;
     const common = { page: page.route, interfaceRevision: page.revision, targetId: target.id, allowedValues: [], reviewed: true };
-    // A registered route is still checked by the planner and dispatch. Only uniquely
-    // located search fields and tabs receive local interaction defaults; labels alone
-    // cannot authorize arbitrary buttons, selects or mutations.
+    // The explicit page default adds reversible inputs. Legacy website defaults
+    // remain limited to verified links, search fields and tabs.
     let rule;
+    if (pageAccess === "execute" && currentSemantics(target)?.suggestedRisk === "low" && target.readable &&
+        !hasRestrictedActionWording([target.label, target.parentLabel, target.description].join(" "))) {
+        if (target.role === "textbox")
+            return { ...common, operation: "type", valuePolicy: "visitor_text", inputName: target.label };
+        if (target.role === "checkbox")
+            return { ...common, operation: "select", valuePolicy: "visitor_checkbox", inputName: target.label };
+        if (approvedReveal(page, target))
+            return { ...common, operation: "click" };
+        if (target.role === "combobox") {
+            const allowedValues = approvedChoices(snapshot, siteId, page, target);
+            if (allowedValues)
+                return { ...common, operation: "select", valuePolicy: "visitor_choice", inputName: target.label, allowedValues };
+        }
+    }
+    if (pageAccess && target.semantic?.suggestedRisk && target.semantic.suggestedRisk !== "low")
+        return;
     if (settings.navigation && target.role === "link" && target.destination)
         rule = { ...common, operation: "navigate" };
     else if (settings.inputs && target.selectors.length) {
@@ -120,12 +156,17 @@ export function policyOperation(snapshot, siteId, page, target) {
     if (entry.liveMatch) {
         // Only an explicitly approved, published input can use the bounded live
         // resolver. Never promote an arbitrary discovery or a button to execution.
-        if (!target.readable || target.selectors.length || !target.label.trim() ||
+        if (!target.readable || target.selectors.length && !["combobox", "button"].includes(target.role) || !target.label.trim() ||
             currentSemantics(target)?.suggestedRisk !== "low" ||
             hasRestrictedActionWording([target.label, target.parentLabel, target.description].join(" ")))
             return;
         if (target.role === "checkbox" && rule.valuePolicy === "visitor_checkbox" ||
             target.role === "textbox" && rule.valuePolicy === "visitor_text")
+            return rule;
+        if (target.role === "combobox" && rule.valuePolicy === "visitor_choice" &&
+            JSON.stringify(approvedChoices(snapshot, siteId, page, target)) === JSON.stringify(rule.allowedValues))
+            return rule;
+        if (rule.operation === "click" && approvedReveal(page, target))
             return rule;
         return;
     }

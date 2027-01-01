@@ -129,9 +129,10 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
     if (knowledgeEvidence) actionEvidence.set(knowledgeEvidence, { type: "start_task", target: reference });
     const nextCandidates = documented?.reveals.filter(item => !page.definition.elements.some(control => control.label === item.label && control.role === item.role)).slice(0, 4)
       .map(item => ({ label: item.label, role: item.role, ref: dependencies.add(key + "/next/" + item.action + "/" + item.label + "/" + item.role, { parent: target, ...item }) }));
-    const permittedOperation = discovered
-      ? live && currentPage(page) && discoveredOperation(policy, scope.siteId, page, page.definition, element, documented)
-      : (element.selectors.length || observation?.enabled === true) && policyOperation(policy, scope.siteId, page, element);
+    const operation = discovered
+      ? live && currentPage(page) ? discoveredOperation(policy, scope.siteId, page, page.definition, element, documented) : undefined
+      : element.selectors.length || observation?.enabled === true ? policyOperation(policy, scope.siteId, page, element) : undefined;
+    const permittedOperation = operation?.operation === "click" && element.role === "button" && observation?.expanded !== false ? undefined : operation;
     const details = { ref: reference, evidence: proof, label, role: element.role,
       ...(permittedOperation && { execution: { operation: permittedOperation.operation, valuePolicy: permittedOperation.valuePolicy, inputName: permittedOperation.inputName, choices: permittedOperation.valuePolicy === "visitor_choice" ? permittedOperation.allowedValues : undefined } }),
       description, parent: element.parentLabel, region: element.region, highlightable, ...(discovered && { source: "temporary_live", ...(knowledgeEvidence && { knowledgeEvidence, operation: documented!.operation, entity: documented!.entity, terminology: documented!.kind, ...(nextCandidates?.length && { nextCandidates }) }) }) };
@@ -466,6 +467,8 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
           : workflow && !temporary && !deniedByPolicy(snapshot, scope.siteId, target.page, target.element) ? operationFor(workflow, target.page, target.element) : undefined;
         if (execution && rule && !policyAllowsRule(snapshot, scope.siteId, target.page, target.element, rule)) return errors("execution_unavailable");
         if (execution?.policy && (!rule || !snapshot || !policyCurrent(snapshot, execution))) return errors("execution_unavailable");
+        if (execution?.policy && rule?.operation === "click" && target.element.role === "button" &&
+          (observed(target)?.expanded !== false || reveal && elements.get(reveal)?.element.parentLabel !== target.element.label)) return errors("unverified_transition");
         const valueSkill = input.steps[i].valueSkill ? skills.get(input.steps[i].valueSkill!) : undefined;
         const valueReference = valueSkill?.workflow?.mode === "execute" ? { id: valueSkill.id, revision: valueSkill.versionId } : undefined;
         const valueWorkflow = valueReference && await currentExecutionSkill(db, scope, config.skillIds, valueReference);
@@ -663,9 +666,10 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
     const live = await liveAllowed();
     const controls = await Promise.all(selected.map(async ({ element }) => {
       const control = controlData({ page, element }, navigation, live, true);
-      if (!control.execution || !control.highlightable || options.continuation || control.execution.operation === "click") return control;
+      if (!control.execution || !control.highlightable || options.continuation || control.execution.operation === "click" && element.role !== "button") return control;
       const proposal = await execute({ id: "policy-candidate", name: "plan_workflow",
-        arguments: { autonomous: true, steps: [{ element: control.ref, ...(control.knowledgeEvidence && { knowledge: control.knowledgeEvidence }) }] } }, false);
+        arguments: { autonomous: true, steps: [{ element: control.ref, ...(control.knowledgeEvidence && { knowledge: control.knowledgeEvidence }),
+          ...(control.execution.operation === "click" && { expanded: true }) }] } }, false);
       return "verifiedPlan" in proposal && typeof proposal.verifiedPlan === "string"
         ? { ...control, verifiedPlan: proposal.verifiedPlan } : control;
     }));
@@ -693,7 +697,7 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
       if (!source?.definition.liveEnabled) continue;
       for (const element of source.definition.elements) {
         const rule = policyOperation(policy, scope.siteId, source, element);
-        if (!rule || !element.selectors.length || !eligibleHighlight({ page: source, element })) continue;
+        if (!rule || !element.selectors.length || element.role === "button" || !eligibleHighlight({ page: source, element })) continue;
         const destination = verifiedDestination({ page: source, element }, navigation);
         if (rule.operation === "navigate" && (!destination?.definition.liveEnabled || visited.has(destination.id))) continue;
         if (destination && rule.operation === "navigate") {
