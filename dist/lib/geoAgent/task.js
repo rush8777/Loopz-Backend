@@ -18,7 +18,7 @@ export const taskEvent = z.discriminatedUnion("event", [
     z.object({ event: z.literal("claim_operation"), taskId: z.uuid(), revision: z.number().int().min(1),
         identityToken: z.string().max(5000).optional() }).strict(),
     z.object({ event: z.literal("operation_result"), taskId: z.uuid(), revision: z.number().int().min(1),
-        operationId: z.uuid(), outcome: z.enum(["verified", "unknown"]), identityToken: z.string().max(5000).optional() }).strict(),
+        operationId: z.uuid(), outcome: z.enum(["verified", "unknown"]), nextObservationRequestId: z.uuid().optional(), identityToken: z.string().max(5000).optional() }).strict(),
     z.object({ event: z.literal("observe"), taskId: z.uuid(), revision: z.number().int().min(1),
         identityToken: z.string().max(5000).optional(), operationId: z.uuid().optional(), actionId: z.uuid(), requestId: z.uuid(), screen: z.unknown(),
     }).strict(),

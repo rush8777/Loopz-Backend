@@ -1,12 +1,12 @@
 import { liveScope, targetPermitted, type LiveScope } from "../lib/geoAgent/liveScope.js";
-import { initialLiveState, liveSnapshot, liveBudget, liveActionBudget, directLiveNavigation, liveFingerprint, reasonLive, targetIdentity, semanticTargetIdentity, verifiedLiveGoal, type LiveSnapshot, type LiveAction, type LiveTarget } from "../lib/geoAgent/liveExecution.js";
+import { initialLiveState, materializeLiveSnapshot, liveBudget, liveActionBudget, directLiveNavigation, liveFingerprint, liveInterfaceFingerprint, reasonLive, targetIdentity, semanticTargetIdentity, verifiedLiveGoal, type LiveSnapshot, type LiveAction, type LiveTarget } from "../lib/geoAgent/liveExecution.js";
 import { loadExecutionPolicy, policyOperation, policyCurrent, deniedByPolicy, policyAllowsRule } from "../lib/geoAgent/executionPolicy.js";
 import { retrieveSkills } from "../lib/skills/retrieval.js";
 import { explicitNumericValue } from "../lib/geoAgent/task.js";
 import { currentExecutionSkill, operationFor, needsVisitorValue, validVisitorValue, explicitVisitorValue } from "../lib/skills/execution.js";
 import { requestEmbeddings } from "../lib/geoAgent/queryEmbeddings.js";
 import { trustedCandidates, objectiveKey, verifiedReveal, type TrustedContext } from "../lib/interfaceKnowledge/trusted.js";
-import { retrieveGeoKnowledge } from "../lib/geoAgent/adaptiveRetrieval.js";
+import { retrieveGeoKnowledge, queryTerms } from "../lib/geoAgent/adaptiveRetrieval.js";
 import { currentPublicChunk, currentKnowledgeMatches, knowledgeRevisionKey, listPublicResources, readPublicResource } from "../lib/knowledge/retrieval.js";
 import { acceptsNewTask, activeDocumentSteps, graphPlan, taskClarification, taskEvent, taskOffer, taskStatus, type AdaptiveTask, type WorkflowStep } from "../lib/geoAgent/task.js";
 import { buildNavigationGraph, eligibleNavigationPages, navigationSummary, shortestPaths } from "../lib/interfaceKnowledge/navigation.js";
@@ -192,10 +192,7 @@ export function registerGeoAgentRoutes(
         const access = conversation.screenAccess;
         if (!page || conversation.guidanceRevokedAt || !access || access.scope!=="site" || access.consent!==input.consent || access.expiresAt<=Date.now()) return;
         if (conversation.adaptiveTask?.live && conversation.adaptiveTask.live.policyRevision!==page.policy.revision) throw new GeoError(403,"screen_unavailable");
-        const ticket=randomUUID();
-        await tx.update(conversations).set({screenAccess:{...access,pageId:page.id,revision:page.revision,ticket,requestId:input.requestId,ticketExpiresAt:Date.now()+SCREEN_TICKET_MS}})
-          .where(eq(conversations.id,conversation.id));
-        return {ticket,policy:{page:page.route,revision:page.revision,mode:"live",elements:[],live:true}};
+        return issueLiveObservationTicket(tx,conversation,page,input.requestId);
       });
       if(liveTicket) return liveTicket;
       const check = async (tx: DbExecutor) => {
@@ -426,10 +423,23 @@ export function registerGeoAgentRoutes(
       !!page && !conversation.guidanceRevokedAt && conversation.screenAccess?.scope==="site" &&
       conversation.screenAccess.expiresAt>Date.now() && conversation.screenAccess.consent===task.executionConsent &&
       page.policy.revision===task.live.policyRevision;
+    async function issueLiveObservationTicket(tx:DbExecutor,conversation:LiveConversation,page:LiveScope,requestId:string) {
+      const access=conversation.screenAccess!;
+      const ticket=randomUUID(),expiresAt=Math.min(Date.now()+SCREEN_TICKET_MS,access.expiresAt);
+      const task=conversation.adaptiveTask;
+      const prior=access.liveObservation?.taskId===task?.id?access.liveObservation?.snapshot:undefined;
+      const base=task?.executionConsent===access.consent&&prior?.page===page.route&&prior.revision===page.revision&&prior.complete?prior.ticket:undefined;
+      // The observation belongs to the consent grant, not the execution
+      // task JSON. Claim/result writes do not serialize the live catalog.
+      await tx.update(conversations).set({screenAccess:{...access,liveObservation:base?access.liveObservation:undefined,pageId:page.id,revision:page.revision,ticket,requestId,ticketExpiresAt:expiresAt}})
+        .where(eq(conversations.id,conversation.id));
+      const focusTerms=task?.live?[...queryTerms(task.request??task.goal)].slice(0,16):[];
+      return {ticket,requestId,expiresAt,policy:{page:page.route,revision:page.revision,mode:"live",elements:[],live:true,liveObservationId:ticket,...(base&&{liveBase:base}),focusTerms}};
+    }
     function livePresentation(task:LiveTask, conversation:LiveConversation, page:LiveScope|undefined, observe=false) {
       const state=task.live;
       const clarification=state.clarification && {id:task.id+":"+task.revision,prompt:state.clarification,choices:[{id:"manual",label:"Take control"}],input:{type:"text",maxLength:160}};
-      return {id:task.id,revision:task.revision,status:taskStatus(task),expiresAt:task.expiresAt,execution:true,
+      return {id:task.id,revision:task.revision,status:taskStatus(task),expiresAt:task.expiresAt,execution:true,live:true as const,
         instruction:state.instruction??"Inspecting the interface.",step:state.actions+1,
         automatic:task.status==="guiding" && !!state.pending && !task.operation && !state.reasoning,
         ...(clarification&&{clarification}),canConfirm:!!state.review,uncertain:!!state.uncertain,
@@ -450,7 +460,7 @@ export function registerGeoAgentRoutes(
       state.firstActionMs??=state.lastActionMs;
       state.history.push({route:pending.route,label:pending.target.label,action:pending.action.action,destination:pending.target.destination,
         value:pending.action.value,key:targetIdentity(pending.target)});
-      state.history=state.history.slice(-40);
+      state.history=state.history.slice(-100);
       delete task.operation; delete state.pending;
       state.instruction="Checking the result and the next action.";
     }
@@ -539,28 +549,31 @@ export function registerGeoAgentRoutes(
       } else if(input.event==="extend") {
         if(task.status!=="guiding"||task.operation||state.pending||state.reasoning||state.uncertain||state.review||state.clarification) throw new GeoError(409,"task_conflict");
         const access=conversation.screenAccess!;
-        const parsed=liveSnapshot.safeParse(input.screen);
-        if(!parsed.success||Buffer.byteLength(JSON.stringify(input.screen))>32_000||
-          parsed.data.page!==page.route||parsed.data.revision!==page.revision||access.pageId!==page.id||access.revision!==page.revision||
-          access.ticket!==parsed.data.ticket||access.requestId!==input.requestId||(access.ticketExpiresAt??0)<=Date.now()||
-          parsed.data.capturedAt<Date.now()-SCREEN_TICKET_MS||parsed.data.capturedAt>Date.now()+1000) throw new GeoError(409,"screen_changed");
-        const snapshot=parsed.data;
-        const consumed=await tx.update(conversations).set({screenAccess:{consent:access.consent,scope:"site",pageId:page.id,revision:page.revision,expiresAt:access.expiresAt}})
+        const bytes=Buffer.byteLength(JSON.stringify(input.screen??null));
+        const snapshot=bytes<=32000?materializeLiveSnapshot(input.screen,access.liveObservation?.taskId===task.id?access.liveObservation.snapshot:undefined):undefined;
+        if(!snapshot||
+          snapshot.page!==page.route||snapshot.revision!==page.revision||access.pageId!==page.id||access.revision!==page.revision||
+          access.ticket!==snapshot.ticket||access.requestId!==input.requestId||(access.ticketExpiresAt??0)<=Date.now()||
+          snapshot.capturedAt<Date.now()-SCREEN_TICKET_MS||snapshot.capturedAt>Date.now()+1000) throw new GeoError(409,"screen_changed");
+        const consumed=await tx.update(conversations).set({screenAccess:{consent:access.consent,scope:"site",pageId:page.id,revision:page.revision,expiresAt:access.expiresAt,liveObservation:{taskId:task.id,snapshot}}})
           .where(and(eq(conversations.id,conversation.id),sql`json_extract(${conversations.screenAccess}, '$.ticket') = ${access.ticket}`)).returning({id:conversations.id});
         if(!consumed.length) throw new GeoError(409,"screen_changed");
+        state.observations=(state.observations??0)+1;state.observationBytes=(state.observationBytes??0)+bytes;
+        if(input.screen&&typeof input.screen==="object"&&"base" in input.screen)state.deltaObservations=(state.deltaObservations??0)+1;
         if(snapshot.complete && verifiedLiveGoal(task.request??task.goal,state,snapshot)) {
           task.status="completed";state.instruction="The requested page was reached and verified.";
         } else if(!snapshot.complete || !liveActionBudget(state,page.config)) {
           task.status="blocked";state.instruction=!snapshot.complete?"The live interface is incomplete; Geo cannot safely resolve targets.":"The task budget was reached. Review the progress and take control.";
         } else {
-          const queued=state.queue?.shift();
+          const queued=state.queue?.length&&state.queueFingerprint===liveInterfaceFingerprint(snapshot)?state.queue.shift():undefined;
+          if(!queued){delete state.queue;delete state.queueFingerprint;}
           if(queued) {
             const matches=snapshot.controls.filter(c=>targetIdentity(c)===targetIdentity(queued.target));
             if(matches.length===1 && await prepareLiveAction(tx,runtime,page,task,snapshot,{...queued.action,target:matches[0].id},matches[0])) {
               await saveLive(tx,runtime,conversation.id,task,previous.revision);
               return livePresentation(task,conversation,page);
             }
-            delete state.queue;
+            delete state.queue;delete state.queueFingerprint;
           }
           const direct=directLiveNavigation(task.request??task.goal,snapshot);
           if(direct && await prepareLiveAction(tx,runtime,page,task,snapshot,{action:"navigate",target:direct.id},direct)) {
@@ -583,30 +596,64 @@ export function registerGeoAgentRoutes(
         }
       } else throw new GeoError(409,"task_conflict");
       await saveLive(tx,runtime,conversation.id,task,previous.revision);
-      return livePresentation(task,conversation,page,needsObservation&&task.status==="guiding");
+      const view=livePresentation(task,conversation,page,needsObservation&&task.status==="guiding");
+      // Issue the next one-use ticket in the same transaction that verified
+      // the previous action. No new action is dispatched or authorized here.
+      if(needsObservation&&task.status==="guiding"&&input.event==="operation_result"&&input.nextObservationRequestId)
+        return {...view,observationTicket:await issueLiveObservationTicket(tx,conversation,page,input.nextObservationRequestId)};
+      return view;
     }
     async function finishLiveReason(request:FastifyRequest,lease:ReasonLease,url:string,identityToken?:string) {
       const {runtime,conversationId,task,marker,page,snapshot,usageDay}=lease;
       let result:Awaited<ReturnType<typeof reasonLive>>|undefined;
       let knowledgeCache=task.live.knowledgeCache;
+      let retrievalMs=0,modelMs=0;
       try {
         if(provider) {
           const signal=AbortSignal.timeout(20_000);
           // Use the existing scoped, public knowledge retrieval; no parallel index.
           const scope={...scopeOf(runtime),sourceIds:runtime.agent.definition.geoAgent.sourceIds};
           let snippets:string[]=[];
+          const retrievalStart=performance.now();
           if(scope.sourceIds.length) {
             const revision=await knowledgeRevisionKey(db,scope);
-            if(knowledgeCache?.revision===revision) {
+            const objective=task.request??task.goal;
+            const terms=queryTerms(objective);
+            const relevant=snapshot.controls.filter(c=>c.role==="heading"||c.parentLabel&&[...terms].some(term=>c.parentLabel!.toLowerCase().includes(term))).map(c=>c.parentLabel??c.label);
+            const contextLabels=[...new Set(relevant)].slice(0,3);
+            const context=createHash("sha256").update(JSON.stringify([snapshot.page,contextLabels,task.live.answers.length])).digest("hex");
+            // Keep full paragraphs/numbered procedural chunks where possible;
+            // do not cut a sentence halfway through an instruction.
+            const excerpts=(matches:Awaited<ReturnType<typeof currentKnowledgeMatches>>)=>{
+              let remaining=3200;
+              return matches.flatMap(item=>{
+                const title=item.heading??item.title;
+                let text=item.content;
+                if(text.length+title.length+2>remaining){
+                  const paragraphs=text.split(/\n\s*\n/);
+                  text=paragraphs.filter(paragraph=>paragraph.length+title.length+2<=remaining&&[...terms].some(term=>paragraph.toLowerCase().includes(term))).join("\n\n");
+                }
+                const excerpt=title+"\n"+text;
+                if(!text||excerpt.length>remaining)return [];
+                remaining-=excerpt.length;return [excerpt];
+              });
+            };
+            if(knowledgeCache?.revision===revision&&knowledgeCache.context===context) {
               const current=await currentKnowledgeMatches(db,scope,knowledgeCache.chunks);
-              snippets=current.map(item=>item.content.slice(0,500));
+              snippets=excerpts(current);
             } else {
-              const knowledge=await retrieveGeoKnowledge(db,null,{...scope,publicOnly:true,question:task.request??task.goal,topK:3,signal},false,()=>{}).catch(()=>undefined);
-              snippets=knowledge?.matches.map(item=>item.content.slice(0,500))??[];
-              knowledgeCache={revision,chunks:knowledge?.matches.map(item=>item.chunkId)??[]};
+              const embeddings=requestEmbeddings(embedder,signal);
+              const pageContext=snapshot.page.replace(/[/-]/g," ").trim();
+              const question=[objective,pageContext,...contextLabels].filter(Boolean).join(" — ");
+              const knowledge=await retrieveGeoKnowledge(db,embeddings.embedder,{...scope,publicOnly:true,question,topK:3,signal},false,()=>{}).catch(()=>undefined);
+              snippets=excerpts(knowledge?.matches??[]);
+              knowledgeCache=knowledge?{revision,context,chunks:knowledge.matches.map(item=>item.chunkId)}:undefined;
             }
           }
-          result=await reasonLive(provider,task.request??task.goal,task.live,snapshot,snippets,signal);
+          retrievalMs=performance.now()-retrievalStart;
+          const modelStart=performance.now();
+          result=await reasonLive(provider,task.request??task.goal,task.live,snapshot,snippets,signal,page.config);
+          modelMs=performance.now()-modelStart;
         }
       } catch { /* uncertain reasoning is not an authorization */ }
       // Settle the reserved usage even if the task was cancelled or access
@@ -622,16 +669,18 @@ export function registerGeoAgentRoutes(
           !liveConsent(conversation,fresh,current)||conversation.screenAccess?.consent!==lease.consent||taskStatus(fresh)!=="guiding") throw new GeoError(409,"task_revision_changed");
         const state=fresh.live;delete state.reasoning;state.knowledgeCache=knowledgeCache;
         state.promptTokens+=result?.usage.promptTokens??0;state.completionTokens+=result?.usage.completionTokens??0;
+        state.cachedPromptTokens=(state.cachedPromptTokens??0)+(result?.usage.cachedPromptTokens??0);
+        state.retrievalMs=(state.retrievalMs??0)+retrievalMs;state.modelMs=(state.modelMs??0)+modelMs;state.contextAssemblyMs=(state.contextAssemblyMs??0)+(result?.contextAssemblyMs??0);
         const choice=result?.decision;
         if(choice?.kind==="act") {
           const action=choice.actions[0],target=snapshot.controls.find(c=>c.id===action.target);
           if(target && await prepareLiveAction(tx,freshRuntime,current,fresh,snapshot,action,target)) {
             // Only independent draft value operations may be batched. Each is rebound
             // against a new ticketed snapshot and authorized again before dispatch.
-            if(["type","select"].includes(action.action) && target.form==="draft") state.queue=choice.actions.slice(1).flatMap(next=>{
+            if(["type","select"].includes(action.action) && target.form==="draft") {state.queueFingerprint=liveInterfaceFingerprint(snapshot);state.queue=choice.actions.slice(1).filter((next,i)=>choice.actions.findIndex(item=>item.target===next.target)===i+1).flatMap(next=>{
               const control=snapshot.controls.find(c=>c.id===next.target);
               return control?.form==="draft"&&control.id!==target.id&&["type","select"].includes(next.action)?[{action:next,target:control}]:[];
-            });
+            });}
           } else {fresh.status="blocked";state.instruction="The next action is restricted, ambiguous, repeated, or unverifiable. Please take control.";}
         } else if(choice?.kind==="clarify" && state.answers.length<5 && !/\b(?:password|credential|secret|token|otp|payment|card number|security code)\b/i.test(choice.question)) {
           state.followupQuestions=(state.followupQuestions??0)+1;state.clarification=choice.question.replace(/[<>]/g,"");state.instruction="Geo needs a value to continue.";

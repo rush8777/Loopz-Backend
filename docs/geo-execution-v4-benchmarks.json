@@ -1,0 +1,541 @@
+{
+  "environment": "cloud local Fastify inject, file-backed libSQL, mocked provider; Chromium 158 for DOM tests",
+  "baselineV2": {
+    "backend": [
+      {
+        "domain": "ERP",
+        "steps": 5,
+        "completed": false,
+        "actions": 0,
+        "ms": 267
+      },
+      {
+        "domain": "CRM",
+        "steps": 10,
+        "completed": false,
+        "actions": 0,
+        "ms": 494
+      },
+      {
+        "domain": "Project management",
+        "steps": 20,
+        "completed": false,
+        "actions": 0,
+        "ms": 192
+      },
+      {
+        "domain": "Cloud management",
+        "steps": 32,
+        "completed": false,
+        "actions": 0,
+        "ms": 123
+      }
+    ]
+  },
+  "originalV4": {
+    "backend": [
+      {
+        "domain": "ERP",
+        "steps": 5,
+        "completed": true,
+        "actions": 5,
+        "modelCalls": 4,
+        "promptTokens": 280,
+        "completionTokens": 60,
+        "firstActionMs": 179,
+        "totalMs": 368,
+        "meanActionMs": 43
+      },
+      {
+        "domain": "CRM",
+        "steps": 10,
+        "completed": true,
+        "actions": 10,
+        "modelCalls": 9,
+        "promptTokens": 630,
+        "completionTokens": 135,
+        "firstActionMs": 82,
+        "totalMs": 447,
+        "meanActionMs": 38
+      },
+      {
+        "domain": "Project management",
+        "steps": 20,
+        "completed": true,
+        "actions": 20,
+        "modelCalls": 19,
+        "promptTokens": 1330,
+        "completionTokens": 285,
+        "firstActionMs": 51,
+        "totalMs": 797,
+        "meanActionMs": 38
+      },
+      {
+        "domain": "Cloud management",
+        "steps": 32,
+        "completed": true,
+        "actions": 32,
+        "modelCalls": 31,
+        "promptTokens": 2170,
+        "completionTokens": 465,
+        "firstActionMs": 66,
+        "totalMs": 1539,
+        "meanActionMs": 46
+      }
+    ],
+    "browserActions": [
+      [
+        {
+          "label": "Search projects",
+          "outcome": "local",
+          "ms": 320
+        },
+        {
+          "label": "Project title",
+          "outcome": "local",
+          "ms": 331
+        },
+        {
+          "label": "Quantity",
+          "outcome": "local",
+          "ms": 327
+        },
+        {
+          "label": "Status",
+          "outcome": "local",
+          "ms": 334
+        },
+        {
+          "label": "Include archived",
+          "outcome": "local",
+          "ms": 312
+        },
+        {
+          "label": "More settings",
+          "outcome": "local",
+          "ms": 433
+        },
+        {
+          "label": "Notes",
+          "outcome": "local",
+          "ms": 332
+        },
+        {
+          "label": "Review",
+          "outcome": "local",
+          "ms": 346
+        }
+      ]
+    ],
+    "draftPerformance": [
+      {
+        "count": 5,
+        "completed": true,
+        "incorrect": 0,
+        "initialModelCalls": 2,
+        "initialPromptTokens": 5739,
+        "initialOutputTokens": 103,
+        "modelCalls": 3,
+        "promptTokens": 10280,
+        "outputTokens": 100,
+        "firstMs": 354,
+        "totalMs": 663,
+        "medianActionMs": 54,
+        "p95ActionMs": 115,
+        "bytes": 72456,
+        "deltaCount": 0,
+        "toolCalls": 26
+      },
+      {
+        "count": 10,
+        "completed": true,
+        "incorrect": 0,
+        "initialModelCalls": 2,
+        "initialPromptTokens": 5748,
+        "initialOutputTokens": 106,
+        "modelCalls": 4,
+        "promptTokens": 14327,
+        "outputTokens": 179,
+        "firstMs": 111,
+        "totalMs": 590,
+        "medianActionMs": 44,
+        "p95ActionMs": 66,
+        "bytes": 132836,
+        "deltaCount": 0,
+        "toolCalls": 46
+      },
+      {
+        "count": 20,
+        "completed": true,
+        "incorrect": 0,
+        "initialModelCalls": 2,
+        "initialPromptTokens": 5739,
+        "initialOutputTokens": 100,
+        "modelCalls": 6,
+        "promptTokens": 22917,
+        "outputTokens": 337,
+        "firstMs": 205,
+        "totalMs": 1951,
+        "medianActionMs": 38,
+        "p95ActionMs": 362,
+        "bytes": 253596,
+        "deltaCount": 0,
+        "toolCalls": 86
+      },
+      {
+        "count": 32,
+        "completed": true,
+        "incorrect": 0,
+        "initialModelCalls": 2,
+        "initialPromptTokens": 5740,
+        "initialOutputTokens": 102,
+        "modelCalls": 9,
+        "promptTokens": 35616,
+        "outputTokens": 532,
+        "firstMs": 105,
+        "totalMs": 2218,
+        "medianActionMs": 38,
+        "p95ActionMs": 129,
+        "bytes": 398508,
+        "deltaCount": 0,
+        "toolCalls": 134
+      }
+    ],
+    "browserScale": [
+      {
+        "pageCount": 10,
+        "controls": 420,
+        "mismatches": 1,
+        "cold": {
+          "medianMs": 29.6,
+          "p95Ms": 73.2,
+          "medianSerializeMs": 0.1,
+          "medianBytes": 8955,
+          "complete": 9,
+          "delta": 0
+        },
+        "warm": {
+          "medianMs": 12.3,
+          "p95Ms": 23.7,
+          "medianSerializeMs": 0.2,
+          "medianBytes": 8955,
+          "complete": 10,
+          "delta": 0
+        },
+        "changed": {
+          "medianMs": 12.3,
+          "p95Ms": 20.4,
+          "medianSerializeMs": 0.1,
+          "medianBytes": 8956,
+          "complete": 10,
+          "delta": 0
+        }
+      },
+      {
+        "pageCount": 50,
+        "controls": 2100,
+        "mismatches": 1,
+        "cold": {
+          "medianMs": 21.6,
+          "p95Ms": 46,
+          "medianSerializeMs": 0.1,
+          "medianBytes": 8956,
+          "complete": 49,
+          "delta": 0
+        },
+        "warm": {
+          "medianMs": 9.3,
+          "p95Ms": 17.6,
+          "medianSerializeMs": 0.1,
+          "medianBytes": 8956,
+          "complete": 49,
+          "delta": 0
+        },
+        "changed": {
+          "medianMs": 9,
+          "p95Ms": 24.4,
+          "medianSerializeMs": 0.1,
+          "medianBytes": 8957,
+          "complete": 50,
+          "delta": 0
+        }
+      },
+      {
+        "pageCount": 105,
+        "controls": 4410,
+        "mismatches": 2,
+        "cold": {
+          "medianMs": 20.8,
+          "p95Ms": 40,
+          "medianSerializeMs": 0.1,
+          "medianBytes": 8956,
+          "complete": 104,
+          "delta": 0
+        },
+        "warm": {
+          "medianMs": 9.5,
+          "p95Ms": 23.9,
+          "medianSerializeMs": 0.1,
+          "medianBytes": 8956,
+          "complete": 105,
+          "delta": 0
+        },
+        "changed": {
+          "medianMs": 9.5,
+          "p95Ms": 19.3,
+          "medianSerializeMs": 0.1,
+          "medianBytes": 8957,
+          "complete": 104,
+          "delta": 0
+        }
+      }
+    ]
+  },
+  "optimizedV4": {
+    "draftPerformance": [
+      {
+        "count": 5,
+        "completed": true,
+        "incorrect": 0,
+        "initialModelCalls": 1,
+        "initialPromptTokens": 2420,
+        "initialOutputTokens": 45,
+        "modelCalls": 2,
+        "promptTokens": 4806,
+        "outputTokens": 91,
+        "firstMs": 206,
+        "totalMs": 395,
+        "medianActionMs": 34,
+        "p95ActionMs": 92,
+        "bytes": 13451,
+        "deltaCount": 5,
+        "toolCalls": 21,
+        "modelMs": 7.744001000002754,
+        "retrievalMs": 0.0030859999988024356,
+        "contextAssemblyMs": 0.4234680000008666
+      },
+      {
+        "count": 10,
+        "completed": true,
+        "incorrect": 0,
+        "initialModelCalls": 1,
+        "initialPromptTokens": 2421,
+        "initialOutputTokens": 45,
+        "modelCalls": 2,
+        "promptTokens": 4911,
+        "outputTokens": 161,
+        "firstMs": 96,
+        "totalMs": 392,
+        "medianActionMs": 27,
+        "p95ActionMs": 54,
+        "bytes": 14826,
+        "deltaCount": 10,
+        "toolCalls": 36,
+        "modelMs": 2.2379929999988235,
+        "retrievalMs": 0.0035670000015670666,
+        "contextAssemblyMs": 0.24470600000131526
+      },
+      {
+        "count": 20,
+        "completed": true,
+        "incorrect": 0,
+        "initialModelCalls": 1,
+        "initialPromptTokens": 2422,
+        "initialOutputTokens": 45,
+        "modelCalls": 3,
+        "promptTokens": 7660,
+        "outputTokens": 310,
+        "firstMs": 83,
+        "totalMs": 556,
+        "medianActionMs": 22,
+        "p95ActionMs": 33,
+        "bytes": 17576,
+        "deltaCount": 20,
+        "toolCalls": 66,
+        "modelMs": 3.5972860000001674,
+        "retrievalMs": 0.00560100000075181,
+        "contextAssemblyMs": 0.4786530000001221
+      },
+      {
+        "count": 32,
+        "completed": true,
+        "incorrect": 0,
+        "initialModelCalls": 1,
+        "initialPromptTokens": 2422,
+        "initialOutputTokens": 45,
+        "modelCalls": 4,
+        "promptTokens": 10575,
+        "outputTokens": 487,
+        "firstMs": 91,
+        "totalMs": 1087,
+        "medianActionMs": 24,
+        "p95ActionMs": 43,
+        "bytes": 20876,
+        "deltaCount": 32,
+        "toolCalls": 102,
+        "modelMs": 6.063725999996677,
+        "retrievalMs": 0.005710999999791966,
+        "contextAssemblyMs": 0.466668999999456
+      }
+    ],
+    "browserScale": [
+      {
+        "pageCount": 10,
+        "controls": 420,
+        "mismatches": 0,
+        "cold": {
+          "medianMs": 27.2,
+          "p95Ms": 50.5,
+          "medianSerializeMs": 0.1,
+          "medianBytes": 8955,
+          "complete": 10,
+          "delta": 0
+        },
+        "warm": {
+          "medianMs": 0.3,
+          "p95Ms": 0.7,
+          "medianSerializeMs": 0,
+          "medianBytes": 233,
+          "complete": 10,
+          "delta": 10
+        },
+        "changed": {
+          "medianMs": 12.3,
+          "p95Ms": 23.8,
+          "medianSerializeMs": 0,
+          "medianBytes": 437,
+          "complete": 10,
+          "delta": 10
+        }
+      },
+      {
+        "pageCount": 50,
+        "controls": 2100,
+        "mismatches": 0,
+        "cold": {
+          "medianMs": 21.8,
+          "p95Ms": 36.4,
+          "medianSerializeMs": 0.1,
+          "medianBytes": 8956,
+          "complete": 50,
+          "delta": 0
+        },
+        "warm": {
+          "medianMs": 0.2,
+          "p95Ms": 0.4,
+          "medianSerializeMs": 0,
+          "medianBytes": 234,
+          "complete": 50,
+          "delta": 50
+        },
+        "changed": {
+          "medianMs": 8.8,
+          "p95Ms": 14.4,
+          "medianSerializeMs": 0,
+          "medianBytes": 438,
+          "complete": 50,
+          "delta": 50
+        }
+      },
+      {
+        "pageCount": 105,
+        "controls": 4410,
+        "mismatches": 0,
+        "cold": {
+          "medianMs": 21.9,
+          "p95Ms": 30.2,
+          "medianSerializeMs": 0.1,
+          "medianBytes": 8956,
+          "complete": 105,
+          "delta": 0
+        },
+        "warm": {
+          "medianMs": 0.3,
+          "p95Ms": 0.5,
+          "medianSerializeMs": 0,
+          "medianBytes": 234,
+          "complete": 105,
+          "delta": 105
+        },
+        "changed": {
+          "medianMs": 8.9,
+          "p95Ms": 15.1,
+          "medianSerializeMs": 0,
+          "medianBytes": 438,
+          "complete": 105,
+          "delta": 105
+        }
+      }
+    ],
+    "browserActions": [
+      [
+        {
+          "label": "Search projects",
+          "outcome": "local",
+          "ms": 321
+        },
+        {
+          "label": "Project title",
+          "outcome": "local",
+          "ms": 311
+        },
+        {
+          "label": "Quantity",
+          "outcome": "local",
+          "ms": 318
+        },
+        {
+          "label": "Status",
+          "outcome": "local",
+          "ms": 309
+        },
+        {
+          "label": "Include archived",
+          "outcome": "local",
+          "ms": 385
+        },
+        {
+          "label": "More settings",
+          "outcome": "local",
+          "ms": 618
+        },
+        {
+          "label": "Notes",
+          "outcome": "local",
+          "ms": 308
+        },
+        {
+          "label": "Review",
+          "outcome": "local",
+          "ms": 325
+        }
+      ]
+    ],
+    "knowledge": [
+      {
+        "docs": 50000,
+        "seedAndQueryMs": 6709,
+        "stats": {
+          "lexical": {
+            "top1": 6,
+            "top3": 6,
+            "queries": 10,
+            "coldMedian": 1.74,
+            "coldP95": 7.86,
+            "warmMedian": 0.91,
+            "warmP95": 1.97
+          },
+          "hybrid": {
+            "top1": 10,
+            "top3": 10,
+            "queries": 10,
+            "coldMedian": 134.81,
+            "coldP95": 167.99,
+            "warmMedian": 1.61,
+            "warmP95": 8.91
+          }
+        }
+      }
+    ]
+  }
+}

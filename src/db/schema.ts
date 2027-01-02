@@ -1479,6 +1479,7 @@ export const geoAgentConversations = sqliteTable("geo_agent_conversations", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
   screenAccess: text("screen_access", { mode: "json" }).$type<{
     pageId: string; revision: string; expiresAt: number; consent: string; scope?: "site"; ticket?: string; ticketExpiresAt?: number; requestId?: string;
+    liveObservation?: { taskId: string; snapshot: import("../lib/geoAgent/liveExecution.js").LiveSnapshot };
     trustedLabels?: import("../lib/interfaceKnowledge/trusted.js").TrustedLabel[];
     trustedContext?: import("../lib/interfaceKnowledge/trusted.js").TrustedContext;
     discovery?: { grounding?: Record<string, import("../lib/interfaceKnowledge/trusted.js").TrustedLabel>; pageId: string; revision: string; expiresAt: number; elements: import("../lib/interfaceKnowledge/contracts.js").InterfaceElement[] };

@@ -197,9 +197,22 @@ export async function answerFromKnowledge(options: AgentOptions) {
         // The model can propose a workflow directly in its final decision. The
         // existing planner still validates every reference, transition and permission.
         // Only the verified plan ref reaches the regular response validator.
-        let inline: { kind?: unknown; action?: { type?: unknown; workflow?: unknown; target?: unknown } } | undefined;
+        let inline: { kind?: unknown; action?: { type?: unknown; workflow?: unknown; adaptive?: unknown; target?: unknown } } | undefined;
         try { inline = JSON.parse(turn.text.replace(/^\s*```(?:json)?\s*\n|\n\s*```\s*$/g, "")); } catch { /* Normal validation reports malformed JSON. */ }
-        if (inline && (inline.kind === "guide" || inline.kind === "execute") && inline.action?.type === "start_task" && inline.action.workflow !== undefined) {
+        if (inline?.kind === "execute" && inline.action?.type === "start_task" && inline.action.adaptive === true) {
+          if (Object.keys(inline.action).some(key=>key!=="type"&&key!=="adaptive") || !access.adaptiveExecution || toolCalls>=env.GEO_AGENT_TOOL_CALLS) {
+            parseError="Invalid inline live execution proposal.";
+          } else {
+            toolCalls++;
+            const call={id:"inline-live-"+round,name:"plan_live_task",arguments:{}};
+            const planned=await withinSignal(tools.execute(call),work);
+            retrievedResults.push({call,result:planned});
+            if("verifiedPlan" in planned&&typeof planned.verifiedPlan==="string"){
+              inline.action={type:"start_task",target:planned.verifiedPlan};
+              finalText=JSON.stringify(inline);
+            } else parseError="Live execution proposal rejected.";
+          }
+        } else if (inline && (inline.kind === "guide" || inline.kind === "execute") && inline.action?.type === "start_task" && inline.action.workflow !== undefined) {
           const action = inline.action;
           if (action.target !== undefined || Object.keys(action).some(key => key !== "type" && key !== "workflow") || toolCalls >= env.GEO_AGENT_TOOL_CALLS) {
             parseError = "Invalid inline workflow proposal.";
