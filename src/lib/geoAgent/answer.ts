@@ -173,7 +173,7 @@ export async function answerFromKnowledge(options: AgentOptions) {
         system: correction ? systemPrompt + "\n\nThe previous final decision failed validation. " + correction +
           " Return a corrected final JSON object using only the references already provided." : systemPrompt,
         messages: recovery ? [{ role: "user", text: JSON.stringify(recovery) }] : messages,
-        tools: recovery || finalOnly ? [] : round === 0 ? tools.definitions.filter(tool => ["search_knowledge", "search_skills", "search_interface", "plan_navigation", "create_guidance_plan", "get_page_content", "get_task_progress", "get_guide_details"].includes(tool.name)) : tools.definitions, finalOnly,
+        tools: recovery || finalOnly ? [] : round === 0 ? tools.definitions.filter(tool => ["plan_live_task", "search_knowledge", "search_skills", "search_interface", "plan_navigation", "create_guidance_plan", "get_page_content", "get_task_progress", "get_guide_details"].includes(tool.name)) : tools.definitions, finalOnly,
         maxOutputTokens: env.GEO_AGENT_OUTPUT_TOKENS, signal: turnSignal,
       }), turnSignal);
       providerMs += performance.now() - modelStarted;

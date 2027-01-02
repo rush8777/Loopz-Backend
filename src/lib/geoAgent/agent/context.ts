@@ -42,6 +42,7 @@ export type AgentOptions = {
     permitted: boolean;
     preview?: boolean;
     canStart: boolean;
+    adaptiveExecution?: boolean;
     hasActiveGuidance?: boolean;
   };
 };

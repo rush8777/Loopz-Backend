@@ -1,3 +1,5 @@
+import { liveScope, targetPermitted } from "../lib/geoAgent/liveScope.js";
+import { initialLiveState, liveSnapshot, liveBudget, liveActionBudget, directLiveNavigation, liveFingerprint, reasonLive, targetIdentity, semanticTargetIdentity, verifiedLiveGoal } from "../lib/geoAgent/liveExecution.js";
 import { loadExecutionPolicy, policyOperation, policyCurrent, deniedByPolicy, policyAllowsRule } from "../lib/geoAgent/executionPolicy.js";
 import { retrieveSkills } from "../lib/skills/retrieval.js";
 import { explicitNumericValue } from "../lib/geoAgent/task.js";
@@ -131,9 +133,12 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
         function approvedPage(connection, runtime, url) {
             return currentInterfacePage(connection, { orgId: runtime.agent.site.orgId, siteId: runtime.agent.site.id }, new URL(url), !!runtime.claims.identity);
         }
+        const scopeOf = (runtime) => ({ orgId: runtime.agent.site.orgId, siteId: runtime.agent.site.id });
+        const currentLivePage = (tx, runtime, url) => liveScope(tx, scopeOf(runtime), new URL(url), !!runtime.claims.identity);
+        const liveView = (page) => page && { page: page.route, revision: page.revision };
         async function availableScreen(runtime, url) {
             const page = await approvedPage(db, runtime, url);
-            return page?.active.liveEnabled ? { page: page.route, revision: page.revision } : undefined;
+            return page?.active.liveEnabled ? { page: page.route, revision: page.revision } : liveView(await currentLivePage(db, runtime, url));
         }
         const screenPath = "/conversations/:conversationId/screen-access";
         routes.post(screenPath, { config: { rateLimit: { max: 15, timeWindow: "1 minute" } } }, async (request) => {
@@ -144,11 +149,13 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 const runtime = await authorize(request, false, tx);
                 const conversation = await loadConversation(tx, runtime, conversationId);
                 const page = !conversation.guidanceRevokedAt && await approvedPage(tx, runtime, url);
-                if (!page || !page.active.liveEnabled || page.revision !== input.revision)
+                const live = !conversation.guidanceRevokedAt && await currentLivePage(tx, runtime, url);
+                const selected = page && page.active.liveEnabled && page.revision === input.revision ? page : live && live.revision === input.revision ? live : undefined;
+                if (!selected)
                     throw new GeoError(403, "screen_unavailable");
                 const consent = randomUUID();
                 const expiresAt = Math.min(Date.now() + SCREEN_CONSENT_MS, runtime.claims.exp * 1000, conversation.expiresAt.getTime());
-                await tx.update(conversations).set({ screenAccess: { consent, pageId: page.id, revision: page.revision, expiresAt, ...(input.scope && { scope: input.scope }) } })
+                await tx.update(conversations).set({ screenAccess: { consent, pageId: selected.id, revision: selected.revision, expiresAt, ...(input.scope && { scope: input.scope }) } })
                     .where(eq(conversations.id, conversation.id));
                 return { consent, expiresAt };
             });
@@ -160,10 +167,29 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
             await db.update(conversations).set({ screenAccess: null, adaptiveTask: sql `case when ${conversations.adaptiveTask} is null then null else json_remove(${conversations.adaptiveTask}, '$.pendingValue') end` }).where(and(conversationScope(runtime, conversationId), sql `json_extract(${conversations.screenAccess}, '$.consent') = ${consent}`));
             return reply.code(204).send();
         });
-        routes.post(screenPath + "/ticket", { config: { rateLimit: { max: 24, timeWindow: "1 minute" } } }, async (request) => {
+        routes.post(screenPath + "/ticket", { config: { rateLimit: { max: 120, timeWindow: "1 minute" } } }, async (request) => {
             const { conversationId } = request.params;
             const { url } = z.object({ url: pageSchema }).parse(request.query);
             const input = z.object({ consent: z.uuid(), requestId: requestIdSchema, question: questionSchema.optional() }).strict().parse(request.body);
+            const liveTicket = await runEntitlementTransaction(db, async (tx) => {
+                const runtime = await authorize(request, false, tx);
+                const conversation = await loadConversation(tx, runtime, conversationId);
+                const registered = await approvedPage(tx, runtime, url);
+                if (!conversation.adaptiveTask?.live && registered?.active.liveEnabled)
+                    return;
+                const page = await currentLivePage(tx, runtime, url);
+                const access = conversation.screenAccess;
+                if (!page || conversation.guidanceRevokedAt || !access || access.scope !== "site" || access.consent !== input.consent || access.expiresAt <= Date.now())
+                    return;
+                if (conversation.adaptiveTask?.live && conversation.adaptiveTask.live.policyRevision !== page.policy.revision)
+                    throw new GeoError(403, "screen_unavailable");
+                const ticket = randomUUID();
+                await tx.update(conversations).set({ screenAccess: { ...access, pageId: page.id, revision: page.revision, ticket, requestId: input.requestId, ticketExpiresAt: Date.now() + SCREEN_TICKET_MS } })
+                    .where(eq(conversations.id, conversation.id));
+                return { ticket, policy: { page: page.route, revision: page.revision, mode: "live", elements: [], live: true } };
+            });
+            if (liveTicket)
+                return liveTicket;
             const check = async (tx) => {
                 const runtime = await authorize(request, false, tx);
                 const conversation = await loadConversation(tx, runtime, conversationId);
@@ -389,7 +415,317 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
             const clarification = allowed ? taskClarification(task, allowed.view.value, allowed.rule) : undefined;
             return { automatic: !!allowed && !clarification, ...(clarification && { clarification }) };
         }
-        routes.post("/conversations/:conversationId/task", { config: { rateLimit: { max: 30, timeWindow: "1 minute" } } }, async (request) => {
+        const liveConsent = (conversation, task, page) => !!page && !conversation.guidanceRevokedAt && conversation.screenAccess?.scope === "site" &&
+            conversation.screenAccess.expiresAt > Date.now() && conversation.screenAccess.consent === task.executionConsent &&
+            page.policy.revision === task.live.policyRevision;
+        function livePresentation(task, conversation, page, observe = false) {
+            const state = task.live;
+            const clarification = state.clarification && { id: task.id + ":" + task.revision, prompt: state.clarification, choices: [{ id: "manual", label: "Take control" }], input: { type: "text", maxLength: 160 } };
+            return { id: task.id, revision: task.revision, status: taskStatus(task), expiresAt: task.expiresAt, execution: true,
+                instruction: state.instruction ?? "Inspecting the interface.", step: state.actions + 1,
+                automatic: task.status === "guiding" && !!state.pending && !task.operation && !state.reasoning,
+                ...(clarification && { clarification }), canConfirm: !!state.review, uncertain: !!state.uncertain,
+                ...(observe && { needsObservation: true }), screen: liveView(page), screenConsent: siteScreenConsent(conversation.screenAccess, conversation.guidanceRevokedAt) };
+        }
+        async function saveLive(tx, runtime, conversationId, task, priorRevision, increment = true) {
+            if (increment)
+                task.revision = priorRevision + 1;
+            const [saved] = await tx.update(conversations).set({ adaptiveTask: task }).where(and(conversationScope(runtime, conversationId), sql `json_extract(${conversations.adaptiveTask}, '$.id') = ${task.id}`, sql `json_extract(${conversations.adaptiveTask}, '$.revision') = ${priorRevision}`)).returning({ id: conversations.id });
+            if (!saved)
+                throw new GeoError(409, "task_revision_changed");
+        }
+        function appendLiveReceipt(task, pending) {
+            const state = task.live;
+            state.actions++;
+            task.step = state.actions;
+            state.lastActionMs = Date.now() - (state.startedAt ?? Date.now());
+            state.actionLatencyMsTotal = (state.actionLatencyMsTotal ?? 0) + (Date.now() - (task.operation?.claimedAt ?? Date.now()));
+            state.firstActionMs ??= state.lastActionMs;
+            state.history.push({ route: pending.route, label: pending.target.label, action: pending.action.action, destination: pending.target.destination,
+                value: pending.action.value, key: targetIdentity(pending.target) });
+            state.history = state.history.slice(-40);
+            delete task.operation;
+            delete state.pending;
+            state.instruction = "Checking the result and the next action.";
+        }
+        async function allowedLiveAction(tx, runtime, page, task, target, action) {
+            if (!targetPermitted(page, runtime.agent.site.id, target, action, task.request ?? task.goal, task.live.answers))
+                return false;
+            if (action.action === "navigate" && target.destination) {
+                const destination = runtime.agent.origin + target.destination;
+                if (runtime.agent.definition.targeting.pageRules.length && !matchesRules(target.destination, runtime.agent.definition.targeting.pageRules))
+                    return false;
+                const next = await currentLivePage(tx, runtime, destination);
+                if (!next || next.policy.revision !== page.policy.revision)
+                    return false;
+            }
+            return true;
+        }
+        async function prepareLiveAction(tx, runtime, page, task, snapshot, action, target) {
+            if (!snapshot.complete || Date.now() - snapshot.capturedAt > 30_000 || snapshot.controls.filter(c => semanticTargetIdentity(c) === semanticTargetIdentity(target)).length !== 1 || !await allowedLiveAction(tx, runtime, page, task, target, action))
+                return false;
+            const key = liveFingerprint(page.route, snapshot, target, action);
+            if ((task.live.seen[key] ?? 0) >= 1)
+                return false;
+            task.live.seen[key] = (task.live.seen[key] ?? 0) + 1;
+            task.live.pending = { action, target, route: page.route, revision: page.revision, observedAt: snapshot.capturedAt };
+            task.live.instruction = `Working with “${target.label}”.`;
+            return true;
+        }
+        async function handleLiveEvent(tx, runtime, conversation, previous, input, url) {
+            const task = structuredClone(previous);
+            const state = task.live;
+            const status = taskStatus(task);
+            const page = await currentLivePage(tx, runtime, url);
+            if (["expired", "completed", "cancelled"].includes(status))
+                return livePresentation(task, conversation, page);
+            if (input.event === "located" || input.event === "observe")
+                throw new GeoError(409, "task_conflict");
+            if (input.event !== "accept" && input.event !== "cancel" && input.event !== "sync" && input.revision !== task.revision) {
+                if (input.event === "arrive")
+                    return { ...livePresentation(task, conversation, page), refreshRequired: true };
+                throw new GeoError(409, "task_revision_changed");
+            }
+            if (input.event === "sync")
+                return { ...livePresentation(task, conversation, page), automatic: false, status: task.operation || state.reasoning ? "paused" : status };
+            if (input.event === "cancel" || input.event === "take_control" || input.event === "pause") {
+                task.status = input.event === "cancel" ? "cancelled" : "paused";
+                if (input.event === "take_control")
+                    delete task.executionConsent;
+                state.uncertain = !!task.operation || state.uncertain;
+                delete state.pending;
+                delete task.operation;
+                delete state.queue;
+                delete state.reasoning;
+                state.instruction = task.status === "cancelled" ? "Execution cancelled." : state.uncertain ? "Geo cannot verify the last action. Inspect the result manually." : "Execution paused.";
+                await saveLive(tx, runtime, conversation.id, task, previous.revision);
+                return livePresentation(task, conversation, page);
+            }
+            if (input.event === "accept") {
+                if (status !== "ready" || !input.executionConsent || !page || !conversation.screenAccess || conversation.screenAccess.scope !== "site")
+                    throw new GeoError(403, "execution_unavailable");
+                task.executionConsent = conversation.screenAccess.consent;
+                state.startedAt = Date.now();
+                task.expiresAt = Math.min(task.expiresAt, state.startedAt + page.config.timeoutSeconds * 1000);
+                task.status = "guiding";
+            }
+            else if (status === "ready")
+                throw new GeoError(409, "task_conflict");
+            if (!liveConsent(conversation, task, page) || !page || (await activeVisitorGuide(tx, runtime)).length)
+                throw new GeoError(403, "execution_unavailable");
+            if (input.event === "claim_operation") {
+                const pending = state.pending;
+                if (task.status !== "guiding" || !pending || task.operation || state.reasoning || state.uncertain || pending.route !== page.route || pending.revision !== page.revision || Date.now() - pending.observedAt > 30_000 ||
+                    state.actions >= page.config.maxActions || !await allowedLiveAction(tx, runtime, page, task, pending.target, pending.action))
+                    throw new GeoError(409, "execution_unavailable");
+                const operationId = randomUUID();
+                task.operation = { id: operationId, claimedAt: Date.now(), expiresAt: Math.min(Date.now() + 8000, task.expiresAt, conversation.screenAccess.expiresAt), revision: task.revision,
+                    step: task.step, page: page.id, pageRevision: page.revision, target: pending.target.id, action: pending.action.action,
+                    consent: conversation.screenAccess.consent, policyRevision: page.policy.revision, state: "claimed",
+                    binding: createHmac("sha256", env.JWT_SECRET).update(JSON.stringify([operationId, runtime.agent.site.id, conversation.id, conversation.owner, task.id, task.step, task.revision, page.id, page.revision, pending.target.id, pending.action.action, pending.action.value ?? null, page.policy.revision, conversation.screenAccess.consent])).digest("hex") };
+                await saveLive(tx, runtime, conversation.id, task, previous.revision, false);
+                return { id: task.operation.id, expiresAt: task.operation.expiresAt, action: pending.action.action, target: pending.target, expected: pending.target,
+                    completion: "local_value", value: pending.action.value, live: true, highlightActionId: task.id };
+            }
+            let needsObservation = false;
+            if (input.event === "operation_result" || input.event === "arrive" && task.operation) {
+                const pending = state.pending, claim = task.operation;
+                const valid = !!pending && !!claim && claim.revision === task.revision && claim.step === task.step && claim.state === "claimed" && claim.policyRevision === page.policy.revision && claim.consent === task.executionConsent && claim.expiresAt > Date.now() &&
+                    (input.event === "operation_result" ? claim.id === input.operationId && input.outcome === "verified" && pending.route === page.route && pending.revision === page.revision && pending.action.action !== "navigate" :
+                        pending.action.action === "navigate" && pending.target.destination === page.route);
+                if (!valid) {
+                    state.uncertain = true;
+                    task.status = "paused";
+                    state.instruction = "The last action could not be verified. Inspect it manually; Geo will not retry.";
+                    delete task.operation;
+                    delete state.pending;
+                    delete state.queue;
+                }
+                else {
+                    appendLiveReceipt(task, pending);
+                    needsObservation = true;
+                    task.status = "guiding";
+                }
+            }
+            else if (input.event === "continue" && state.review && !task.operation) {
+                task.status = "completed";
+                state.instruction = "You confirmed the final outcome.";
+                delete state.review;
+            }
+            else if (input.event === "clarify") {
+                if (!state.clarification || input.clarificationId !== task.id + ":" + task.revision || task.operation)
+                    throw new GeoError(409, "clarification_unavailable");
+                if (input.choice !== "visitor" || !input.value?.trim() || state.answers.length >= 5) {
+                    task.status = "paused";
+                    state.instruction = "Please take control to provide the necessary information.";
+                }
+                else {
+                    state.answers.push(input.value.trim());
+                    task.status = "guiding";
+                    needsObservation = true;
+                }
+                delete state.clarification;
+            }
+            else if (input.event === "accept" || input.event === "resume" || input.event === "arrive") {
+                if (state.uncertain || task.operation || state.reasoning) {
+                    task.status = "paused";
+                    state.uncertain = true;
+                    state.instruction = "Inspect the interrupted action before starting another task.";
+                }
+                else {
+                    task.status = "guiding";
+                    delete state.pending;
+                    delete state.queue;
+                    needsObservation = true;
+                }
+            }
+            else if (input.event === "extend") {
+                if (task.status !== "guiding" || task.operation || state.pending || state.reasoning || state.uncertain || state.review || state.clarification)
+                    throw new GeoError(409, "task_conflict");
+                const access = conversation.screenAccess;
+                const parsed = liveSnapshot.safeParse(input.screen);
+                if (!parsed.success || Buffer.byteLength(JSON.stringify(input.screen)) > 32_000 ||
+                    parsed.data.page !== page.route || parsed.data.revision !== page.revision || access.pageId !== page.id || access.revision !== page.revision ||
+                    access.ticket !== parsed.data.ticket || access.requestId !== input.requestId || (access.ticketExpiresAt ?? 0) <= Date.now() ||
+                    parsed.data.capturedAt < Date.now() - SCREEN_TICKET_MS || parsed.data.capturedAt > Date.now() + 1000)
+                    throw new GeoError(409, "screen_changed");
+                const snapshot = parsed.data;
+                const consumed = await tx.update(conversations).set({ screenAccess: { consent: access.consent, scope: "site", pageId: page.id, revision: page.revision, expiresAt: access.expiresAt } })
+                    .where(and(eq(conversations.id, conversation.id), sql `json_extract(${conversations.screenAccess}, '$.ticket') = ${access.ticket}`)).returning({ id: conversations.id });
+                if (!consumed.length)
+                    throw new GeoError(409, "screen_changed");
+                if (snapshot.complete && verifiedLiveGoal(task.request ?? task.goal, state, snapshot)) {
+                    task.status = "completed";
+                    state.instruction = "The requested page was reached and verified.";
+                }
+                else if (!snapshot.complete || !liveActionBudget(state, page.config)) {
+                    task.status = "blocked";
+                    state.instruction = !snapshot.complete ? "The live interface is incomplete; Geo cannot safely resolve targets." : "The task budget was reached. Review the progress and take control.";
+                }
+                else {
+                    const queued = state.queue?.shift();
+                    if (queued) {
+                        const matches = snapshot.controls.filter(c => targetIdentity(c) === targetIdentity(queued.target));
+                        if (matches.length === 1 && await prepareLiveAction(tx, runtime, page, task, snapshot, { ...queued.action, target: matches[0].id }, matches[0])) {
+                            await saveLive(tx, runtime, conversation.id, task, previous.revision);
+                            return livePresentation(task, conversation, page);
+                        }
+                        delete state.queue;
+                    }
+                    const direct = directLiveNavigation(task.request ?? task.goal, snapshot);
+                    if (direct && await prepareLiveAction(tx, runtime, page, task, snapshot, { action: "navigate", target: direct.id }, direct)) {
+                        await saveLive(tx, runtime, conversation.id, task, previous.revision);
+                        return livePresentation(task, conversation, page);
+                    }
+                    if (!liveBudget(state, page.config)) {
+                        task.status = "blocked";
+                        state.instruction = "Geo reached its model-call budget.";
+                    }
+                    else if (!provider) {
+                        task.status = "blocked";
+                        state.instruction = "Live reasoning is unavailable.";
+                    }
+                    else {
+                        const usageDay = day(new Date());
+                        const [available] = await tx.insert(usage).values({ siteId: runtime.agent.site.id, day: usageDay, tokens: RESERVATION })
+                            .onConflictDoUpdate({ target: [usage.siteId, usage.day], set: { tokens: sql `${usage.tokens} + ${RESERVATION}` }, setWhere: lte(usage.tokens, env.GEO_AGENT_DAILY_TOKEN_LIMIT - RESERVATION) }).returning({ tokens: usage.tokens });
+                        if (!available) {
+                            task.status = "blocked";
+                            state.instruction = "Geo reached its reasoning budget.";
+                        }
+                        else {
+                            const marker = randomUUID();
+                            state.reasoning = marker;
+                            state.modelCalls++;
+                            await saveLive(tx, runtime, conversation.id, task, previous.revision);
+                            return { liveReason: { runtime, conversationId: conversation.id, task, marker, page, snapshot, consent: access.consent, usageDay } };
+                        }
+                    }
+                }
+            }
+            else
+                throw new GeoError(409, "task_conflict");
+            await saveLive(tx, runtime, conversation.id, task, previous.revision);
+            return livePresentation(task, conversation, page, needsObservation && task.status === "guiding");
+        }
+        async function finishLiveReason(request, lease, url, identityToken) {
+            const { runtime, conversationId, task, marker, page, snapshot, usageDay } = lease;
+            let result;
+            let knowledgeCache = task.live.knowledgeCache;
+            try {
+                if (provider) {
+                    const signal = AbortSignal.timeout(20_000);
+                    // Use the existing scoped, public knowledge retrieval; no parallel index.
+                    const scope = { ...scopeOf(runtime), sourceIds: runtime.agent.definition.geoAgent.sourceIds };
+                    let snippets = [];
+                    if (scope.sourceIds.length) {
+                        const revision = await knowledgeRevisionKey(db, scope);
+                        if (knowledgeCache?.revision === revision) {
+                            const current = await currentKnowledgeMatches(db, scope, knowledgeCache.chunks);
+                            snippets = current.map(item => item.content.slice(0, 500));
+                        }
+                        else {
+                            const knowledge = await retrieveGeoKnowledge(db, null, { ...scope, publicOnly: true, question: task.request ?? task.goal, topK: 3, signal }, false, () => { }).catch(() => undefined);
+                            snippets = knowledge?.matches.map(item => item.content.slice(0, 500)) ?? [];
+                            knowledgeCache = { revision, chunks: knowledge?.matches.map(item => item.chunkId) ?? [] };
+                        }
+                    }
+                    result = await reasonLive(provider, task.request ?? task.goal, task.live, snapshot, snippets, signal);
+                }
+            }
+            catch { /* uncertain reasoning is not an authorization */ }
+            // Settle the reserved usage even if the task was cancelled or access
+            // was revoked while the provider was responding.
+            await db.update(usage).set({ tokens: sql `max(0, ${usage.tokens}-${RESERVATION}+${result?.usage.totalTokens ?? RESERVATION})` }).where(and(eq(usage.siteId, runtime.agent.site.id), eq(usage.day, usageDay)));
+            return runEntitlementTransaction(db, async (tx) => {
+                const freshRuntime = await authorize(request, false, tx);
+                verifyFreshIdentity(freshRuntime, identityToken);
+                const conversation = await loadConversation(tx, freshRuntime, conversationId);
+                const fresh = conversation.adaptiveTask;
+                const current = await currentLivePage(tx, freshRuntime, url);
+                if (!fresh?.live || fresh.id !== task.id || fresh.revision !== task.revision || fresh.live.reasoning !== marker || !current || current.revision !== page.revision ||
+                    !liveConsent(conversation, fresh, current) || conversation.screenAccess?.consent !== lease.consent || taskStatus(fresh) !== "guiding")
+                    throw new GeoError(409, "task_revision_changed");
+                const state = fresh.live;
+                delete state.reasoning;
+                state.knowledgeCache = knowledgeCache;
+                state.promptTokens += result?.usage.promptTokens ?? 0;
+                state.completionTokens += result?.usage.completionTokens ?? 0;
+                const choice = result?.decision;
+                if (choice?.kind === "act") {
+                    const action = choice.actions[0], target = snapshot.controls.find(c => c.id === action.target);
+                    if (target && await prepareLiveAction(tx, freshRuntime, current, fresh, snapshot, action, target)) {
+                        // Only independent draft value operations may be batched. Each is rebound
+                        // against a new ticketed snapshot and authorized again before dispatch.
+                        if (["type", "select"].includes(action.action) && target.form === "draft")
+                            state.queue = choice.actions.slice(1).flatMap(next => {
+                                const control = snapshot.controls.find(c => c.id === next.target);
+                                return control?.form === "draft" && control.id !== target.id && ["type", "select"].includes(next.action) ? [{ action: next, target: control }] : [];
+                            });
+                    }
+                    else {
+                        fresh.status = "blocked";
+                        state.instruction = "The next action is restricted, ambiguous, repeated, or unverifiable. Please take control.";
+                    }
+                }
+                else if (choice?.kind === "clarify" && state.answers.length < 5 && !/\b(?:password|credential|secret|token|otp|payment|card number|security code)\b/i.test(choice.question)) {
+                    state.followupQuestions = (state.followupQuestions ?? 0) + 1;
+                    state.clarification = choice.question.replace(/[<>]/g, "");
+                    state.instruction = "Geo needs a value to continue.";
+                }
+                else if (choice?.kind === "finish" && state.history.length && choice.evidence.every(id => snapshot.controls.some(c => c.id === id))) {
+                    state.review = true;
+                    state.instruction = "The authorized steps are verified. Review the original objective and confirm only if it is satisfied.";
+                }
+                else {
+                    fresh.status = "blocked";
+                    state.instruction = "Geo cannot verify another authorized action. Please review the progress and take control.";
+                }
+                await saveLive(tx, freshRuntime, conversation.id, fresh, task.revision);
+                return livePresentation(fresh, conversation, current);
+            });
+        }
+        routes.post("/conversations/:conversationId/task", { config: { rateLimit: { max: 240, timeWindow: "1 minute" } } }, async (request) => {
             const { conversationId } = request.params;
             const { url } = z.object({ url: pageSchema }).parse(request.query);
             const input = taskEvent.parse(request.body);
@@ -400,6 +736,8 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                 const previous = conversation.adaptiveTask;
                 if (conversation.guidanceRevokedAt || !previous || previous.id !== input.taskId)
                     throw new GeoError(404, "task_not_found");
+                if (previous.live)
+                    return handleLiveEvent(tx, runtime, conversation, previous, input, url);
                 if (previous.plan.kind === "workflow" && previous.plan.location) {
                     if (input.event !== "located")
                         throw new GeoError(404, "task_not_found");
@@ -813,6 +1151,8 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                     highlight: !stale && page?.active.liveEnabled && element ? taskHighlight(runtime, task, page, element) : undefined,
                     screen: page?.active.liveEnabled ? { page: page.route, revision: page.revision } : undefined };
             });
+            if ("liveReason" in prepared && prepared.liveReason)
+                return finishLiveReason(request, prepared.liveReason, url, input.identityToken);
             if (!("claim" in prepared) || !prepared.claim)
                 return prepared;
             const { claim, ...view } = prepared;
@@ -1031,8 +1371,9 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
             if (!await visitorIsEligible(db, agent, identity ?? undefined))
                 throw new GeoError(403, "geo_agent_ineligible");
             const screen = await currentInterfacePage(db, { orgId: agent.site.orgId, siteId: agent.site.id }, new URL(url), !!identity);
+            const availability = screen?.active.liveEnabled ? { page: screen.route, revision: screen.revision } : liveView(await liveScope(db, { orgId: agent.site.orgId, siteId: agent.site.id }, new URL(url), !!identity));
             return { token: issueVisitorToken(agent, identity ?? undefined), versionId: agent.version.id, verified: Boolean(identity),
-                ...(screen?.active.liveEnabled && { screen: { page: screen.route, revision: screen.revision } }) };
+                ...(availability && { screen: availability }) };
         });
         routes.post("/conversations", { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }, async (request, reply) => {
             const runtime = await authorize(request);
@@ -1306,6 +1647,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                     const current = interfacePage ? { ...interfacePage,
                         definition: { ...interfacePage.active, elements: [...interfacePage.active.elements, ...temporary] },
                         discoveredIds: new Set(temporary.map(element => element.id)), grounding: observed?.data.grounding } : undefined;
+                    const livePage = !revoked ? await currentLivePage(db, runtime, browserUrl) : undefined;
                     const taskActive = !!adaptiveTask && !acceptsNewTask(adaptiveTask);
                     const localTrace = request.headers["x-geo-local-trace"] === "1" && isInterfaceDevUrl(new URL(browserUrl))
                         ? createGeoLocalTrace() : undefined;
@@ -1316,10 +1658,10 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                         navigation: current ? async () => buildNavigationGraph(await taskPages(db, runtime, current.route)) : undefined,
                         task: !revoked && !workflow && taskActive && adaptiveTask ? async () => {
                             const next = await taskInstruction(db, runtime, adaptiveTask, interfacePage);
-                            const total = adaptiveTask.plan.kind !== "document" ? adaptiveTask.plan.steps.length : undefined;
+                            const total = !adaptiveTask.live && adaptiveTask.plan.kind !== "document" ? adaptiveTask.plan.steps.length : undefined;
                             return { status: taskStatus(adaptiveTask), objective: adaptiveTask.goal, step: adaptiveTask.step + 1,
                                 total, completed: adaptiveTask.step, remaining: total === undefined ? undefined : Math.max(0, total - adaptiveTask.step),
-                                instruction: next.valid ? next.instruction : undefined };
+                                instruction: adaptiveTask.live?.instruction ?? (next.valid ? next.instruction : undefined) };
                         } : undefined,
                         async currentProgress() {
                             if (workflow && productContext) {
@@ -1348,7 +1690,7 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                             },
                         },
                         access: { origin: agent.origin, pageUrl: browserUrl, siteName: agent.site.domain ?? undefined, verifiedIdentity: runtime.claims.identity,
-                            permitted: !revoked, canStart: !revoked && !workflow && !taskActive, hasActiveGuidance: !!workflow || taskActive },
+                            permitted: !revoked, canStart: !revoked && !workflow && !taskActive, adaptiveExecution: !!livePage, hasActiveGuidance: !!workflow || taskActive },
                         onDelta() { },
                     });
                     signal.throwIfAborted();
@@ -1385,19 +1727,21 @@ export function registerGeoAgentRoutes(app, db, provider, embedder) {
                             const initial = plan.kind !== "document" ? plan.steps[0] : undefined;
                             const routeCurrent = initial && freshPage && initial.page === freshPage.id && initial.revision === freshPage.revision
                                 && (await taskInstruction(tx, runtime, { plan, step: 0 }, freshPage, conversation.screenAccess)).valid;
+                            const adaptivePage = plan.kind === "workflow" && plan.adaptive ? await currentLivePage(tx, runtime, browserUrl) : undefined;
+                            const adaptiveCurrent = !!adaptivePage && plan.kind === "workflow" && !!plan.execution && policyCurrent(adaptivePage.policy, plan.execution);
                             const documentCurrent = plan.kind === "document" && (await activeDocumentSteps(tx, {
                                 orgId: agent.site.orgId, siteId: agent.site.id, sourceIds: agent.definition.geoAgent.sourceIds,
                             }, plan.chunk)).length > 1;
-                            if (!conversation.guidanceRevokedAt && permitted && (routeCurrent || documentCurrent) && acceptsNewTask(conversation.adaptiveTask)
+                            if (!conversation.guidanceRevokedAt && permitted && (routeCurrent || documentCurrent || adaptiveCurrent) && acceptsNewTask(conversation.adaptiveTask)
                                 && !(await activeVisitorGuide(tx, runtime)).length) {
                                 const locationOnly = plan.kind === "workflow" && plan.location;
                                 const expiresAt = Math.min(Date.now() + (locationOnly ? recommendationDurationMs : 20 * 60_000), conversation.expiresAt.getTime());
                                 const task = { schemaVersion: 1, id: randomUUID(), goal: result.objective ?? question, ...(result.objective && result.objective !== question && { request: question }), plan: result.taskPlan,
-                                    revision: 1, step: 0, status: "ready", expiresAt };
+                                    revision: 1, step: 0, status: "ready", expiresAt, ...(adaptiveCurrent && adaptivePage && { live: initialLiveState(adaptivePage.policy.revision) }) };
                                 await tx.update(conversations).set({ adaptiveTask: task }).where(eq(conversations.id, conversation.id));
                                 answer.actions = locationOnly && initial && freshPage ? [taskHighlight(runtime, task, freshPage, initial.control)]
                                     : [taskOffer.parse({ type: "start_task", actionId: task.id, label: plan.kind === "workflow" && plan.execution ? "Allow Geo to act" : "Guide me through this", expiresAt })];
-                                if (freshPage?.active.liveEnabled)
+                                if (freshPage?.active.liveEnabled || adaptiveCurrent)
                                     answer.requiresScreen = true;
                             }
                         }

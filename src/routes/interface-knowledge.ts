@@ -18,7 +18,7 @@ import { autoApproveScan, pageScope, rescan, restrictActive, summarizePage, type
 import { loadPagePathStats } from "../lib/pages/pageAggregation.js";
 import type { PageRule } from "../lib/pages/types.js";
 import { prepareExecutionControlReviews, reviewKey } from "../lib/skills/execution.js";
-import { inheritedDefaults, loadExecutionPolicy, policyOperation, policySchema, v2Enabled } from "../lib/geoAgent/executionPolicy.js";
+import { adaptivePolicySummary, inheritedDefaults, loadExecutionPolicy, policyOperation, policySchema, v2Enabled } from "../lib/geoAgent/executionPolicy.js";
 import { env } from "../config.js";
 
 const adminPrefix = "/orgs/:orgId/sites/:siteId/knowledge/interface";
@@ -145,8 +145,9 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
     routes.get("/execution-policy", async request => {
       const { orgId, siteId } = request.params as Params;
       const [row] = await db.select().from(geoExecutionPolicies).where(eq(geoExecutionPolicies.orgId, orgId)).limit(1);
+      const policy=row?.policy??{enabled:false,controls:[],denied:[]};
       return { available: v2Enabled(siteId), revision: row?.revision ?? null,
-        policy: row?.policy ?? { enabled: false, controls: [], denied: [] } };
+        policy, adaptiveEffective:adaptivePolicySummary(policy,siteId,v2Enabled(siteId)) };
     });
     routes.put("/execution-policy", async (request, reply) => {
       const { orgId, siteId } = request.params as Params;
@@ -154,6 +155,9 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
       const input = z.object({ revision: z.string().nullable(), policy: policySchema }).strict().parse(request.body);
       const [prior] = await db.select().from(geoExecutionPolicies).where(eq(geoExecutionPolicies.orgId, orgId)).limit(1);
       if ((prior?.revision ?? null) !== input.revision) return reply.code(409).send({ error: "policy_conflict" });
+      // A website policy must not change adaptive permissions for another site.
+      const foreign = (policy:typeof input.policy|undefined) => (policy?.websites??[]).filter(item=>item.siteId!==siteId).map(item=>[item.siteId,item.adaptive??null]).sort((a,b)=>String(a[0]).localeCompare(String(b[0])));
+      if(JSON.stringify(foreign(prior?.policy))!==JSON.stringify(foreign(input.policy))) return reply.code(403).send({error:"invalid_policy_site"});
       const changed = input.policy.controls.filter(entry => !prior?.policy.controls.some(old => JSON.stringify(old) === JSON.stringify(entry)));
       // Only the current site's administrator can change its controls. Never accept
       // a client-supplied proof for a changed rule, including a copied older proof.
@@ -207,7 +211,7 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
         const revision = randomUUID();
         await tx.insert(geoExecutionPolicies).values({ orgId, revision, policy: input.policy })
           .onConflictDoUpdate({ target: geoExecutionPolicies.orgId, set: { revision, policy: input.policy } });
-        return { available: true, revision, policy: input.policy };
+        return { available: true, revision, policy: input.policy, adaptiveEffective:adaptivePolicySummary(input.policy,siteId,true) };
       });
       return saved === null ? reply.code(422).send({ error: "invalid_policy_target" }) : saved ?? reply.code(409).send({ error: "policy_conflict" });
     });

@@ -398,6 +398,15 @@ export function agentTools(options, signal) {
         actionEvidence.set(plan.evidence, { type: "start_task", target: reference });
         return { ref: reference, evidence: plan.evidence, instruction: plan.instruction };
     });
+    register("plan_live_task", "Offer closed-loop execution for an actionable visitor objective. No precomputed steps, Skill, or scanned page required. Runtime observes and authorizes each action after visitor consent.", empty, "interface", "prepare", async () => {
+        const snapshot = await getPolicy();
+        if (!access.canStart || !access.adaptiveExecution || !snapshot?.policy.enabled || options.continuation)
+            return errors("execution_unavailable");
+        const proof = evidence.add("live-task", { text: "Geo can inspect the live interface after consent and attempt authorized steps, then request human review for restricted actions." });
+        const reference = plans.add("live-task", { task: { kind: "workflow", steps: [], execution: policyReference(snapshot), adaptive: true }, evidence: proof, instruction: "Inspect the live interface." });
+        actionEvidence.set(proof, { type: "start_task", target: reference });
+        return { verifiedPlan: reference, evidence: proof };
+    });
     register("plan_workflow", "Build a bounded workflow from approved control references in order. For a temporary control supply its exact knowledgeEvidence reference as knowledge. Set reveal to a verified dependent control (next step or final completion evidence) named in the approved description or parent relationship. For a specific option or tab, selected:true verifies selection. Use autonomous:true only when the context explicitly permits skill-independent execution and all selected controls have approved execution operations. Otherwise use an Execute Skill reference as skill only when the visitor asks Geo to act and the workflow matches. Set expanded:true for a verified expandable control. For visitor-value policies the runtime reads the original request and asks only for missing values. Never pass a value. For authorized preparation followed by a manual final action set autonomous:true and handoff:true. Exclude that final action and explain the handoff in the offer. For an Execute fixed input step, set confirmValue:true if it is unclear whether the visitor wants the Skill’s approved fixed value or to supply their own manually. For a terminal read-only review use reviewPage (approved page ref) with the last navigation link, even if its destination is not registered; only visitor-controlled arrival can confirm that page. For Guide-only numeric inputs use visitorValue with the exact visitor-supplied number and valueSkill for its approved input control. Never use visitorValue for Execute. Partial steps request fresh observation.", z.object({ steps: z.array(z.object({ element: ref, knowledge: ref.optional(), reveal: ref.optional(), selected: z.boolean().optional(), expanded: z.boolean().optional(), confirmValue: z.boolean().optional(), valueSkill: ref.optional(), visitorValue: z.string().max(20).optional() }).strict()).min(1).max(6), partial: z.boolean().optional(), autonomous: z.boolean().optional(), handoff: z.boolean().optional(), skill: ref.optional(), reviewPage: ref.optional() }).strict(), "interface", "prepare", async (input) => {
         if (!access.canStart || !page)
             return errors("workflow_unavailable");
@@ -742,7 +751,7 @@ export function agentTools(options, signal) {
         const capabilityText = access.permitted ? `${config.sourceIds.length ? "I can answer questions using the published help content. " : ""}I can guide you through verified controls on eligible pages. ${policy?.policy.enabled ? "Automatic execution can use administrator-reviewed interface operations without a Skill, with separate visitor consent. Unverified or restricted actions require manual guidance." : "Automatic execution is limited to reviewed Skill operations and approved values, with separate visitor consent."}` : undefined;
         const agentCapabilities = capabilityText ? { text: capabilityText,
             evidence: evidence.add("agent-capabilities", { text: capabilityText, renderedFact: capabilityText }) } : undefined;
-        return { ...(policy?.policy.enabled && { autonomousExecution: true }), currentPage, reachableOperations, relevantKnowledge: knowledge, relevantSkills: skills, progress: progressResult, agentCapabilities };
+        return { ...(access.adaptiveExecution && { liveExecution: true }), ...(policy?.policy.enabled && { autonomousExecution: true }), currentPage, reachableOperations, relevantKnowledge: knowledge, relevantSkills: skills, progress: progressResult, agentCapabilities };
     }
     function bounded(result, size, start) {
         // Omit undefined optional properties before checking the JSON result boundary.
@@ -801,7 +810,7 @@ export function agentTools(options, signal) {
                 error: typeof result.error === "string" ? result.error : undefined });
         return result;
     }
-    const definitions = [...tools.values()].filter(tool => allowed(tool.permission) && (config.skillIds?.length || !["search_skills", "list_guides", "get_guide_details"].includes(tool.definition.name)) && !["highlight_element", "start_guide", "start_task", "continue_task", "cancel_guidance"].includes(tool.definition.name)).map(tool => {
+    const definitions = [...tools.values()].filter(tool => allowed(tool.permission) && (tool.definition.name !== "plan_live_task" || access.adaptiveExecution) && (config.skillIds?.length || !["search_skills", "list_guides", "get_guide_details"].includes(tool.definition.name)) && !["highlight_element", "start_guide", "start_task", "continue_task", "cancel_guidance"].includes(tool.definition.name)).map(tool => {
         if (tool.definition.name !== "create_guidance_plan")
             return tool.definition;
         const parameters = z.toJSONSchema(z.object({ kind: z.literal("document"), document: ref }).strict(), { io: "input" });

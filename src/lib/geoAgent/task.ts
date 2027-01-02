@@ -8,7 +8,7 @@ import { clipEvidence } from "./evidence.js";
 type LinkStep = { page: string; revision: string; control: string; destination: string };
 export type WorkflowStep = { page: string; revision: string; control: string; instruction: string; confirmValue?: true; knowledge?: string; pendingReveal?: { label: string; role: string; action: number; completion: "selected" | "manual" | "observe" }; temporary?: Pick<import("../interfaceKnowledge/contracts.js").InterfaceElement, "label" | "role" | "container" | "selectors">;
   completion: { type: "manual" | "observe" | "selected" | "expanded" | "local_value" } | { type: "visitor_value"; skill: import("../skills/execution.js").ExecutionSkill; value: string } | { type: "review_arrival"; destination: string; destinationRevision: string } | { type: "reviewed_value"; skill: import("../skills/execution.js").ExecutionSkill } | { type: "visible"; target: string } | { type: "route"; destination: string } };
-export type TaskPlan = { kind: "workflow"; steps: WorkflowStep[]; execution?: import("../skills/execution.js").ExecutionSkill; partial?: boolean; location?: boolean; review?: { page?: string; revision?: string; instruction: string } } | { kind: "route"; destination: string; steps: LinkStep[] } | { kind: "document"; chunk: string };
+export type TaskPlan = { kind: "workflow"; steps: WorkflowStep[]; execution?: import("../skills/execution.js").ExecutionSkill; adaptive?: true; partial?: boolean; location?: boolean; review?: { page?: string; revision?: string; instruction: string } } | { kind: "route"; destination: string; steps: LinkStep[] } | { kind: "document"; chunk: string };
 export type AdaptiveTask = {
   schemaVersion: 1;
   id: string;
@@ -24,7 +24,8 @@ export type AdaptiveTask = {
   executionConsent?: string;
   pendingValue?: { step: number; target: string; pageRevision: string; consent: string; value: string };
   operation?: { id: string; step: number; revision: number; page: string; pageRevision: string; target: string;
-    action: "click" | "type" | "select" | "navigate"; consent: string; policyRevision?: string; binding?: string; expiresAt: number; state: "claimed" | "unknown" };
+    action: "click" | "type" | "select" | "navigate" | "clear"; claimedAt?:number; consent: string; policyRevision?: string; binding?: string; expiresAt: number; state: "claimed" | "unknown" };
+  live?: import("./liveExecution.js").LiveState;
   extension?: { attempts: number; pending?: string; until?: number };
 };
 export function explicitNumericValue(question: string, value: string) {

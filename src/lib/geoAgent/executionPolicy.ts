@@ -1,3 +1,4 @@
+import { liveSettings } from "./liveExecution.js";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import type { DbExecutor } from "../../db/client.js";
@@ -12,7 +13,7 @@ const id = z.string().min(1).max(100);
 const defaults = z.object({ autoApprove: z.boolean(), navigation: z.boolean(), inputs: z.boolean() }).strict();
 export const policySchema = z.object({
   enabled: z.boolean(),
-  websites: z.array(defaults.extend({ siteId: id })).max(250).optional(),
+  websites: z.array(defaults.extend({ siteId: id, adaptive: liveSettings.optional() })).max(250).optional(),
   pages: z.array(defaults.partial().extend({ siteId: id, pageId: id })).max(250).optional(),
   controls: z.array(z.object({
     siteId: id, pageId: id, risk, rule: interactionScope,
@@ -107,4 +108,20 @@ export function policyAllowsRule(snapshot: PolicySnapshot | undefined, siteId: s
   const current = policyOperation(snapshot, siteId, page, target);
   return !!current && current.operation === rule.operation && current.valuePolicy === rule.valuePolicy &&
     JSON.stringify(current.allowedValues) === JSON.stringify(rule.allowedValues);
+}
+
+/** Effective category permissions are server-owned; dashboard renders these
+ * rather than deriving them from current interface labels. */
+export function adaptivePolicySummary(policy:ExecutionPolicy,siteId:string,available:boolean) {
+  const config=policy.websites?.find(item=>item.siteId===siteId)?.adaptive;
+  const enabled=available&&policy.enabled&&!!config?.enabled;
+  return {
+    enabled, categories:[
+      {risk:"low",mode:enabled&&config?.low?"automatic":"restricted",reason:"Verified same-origin navigation and explicitly supplied native search values within allowed routes."},
+      {risk:"moderate",mode:enabled&&config?.moderate?"automatic":"restricted",reason:"Supported reversible controls and draft preparation on administrator-attested draft routes only."},
+      {risk:"high",mode:"human",reason:"Persistent changes require visitor review and human submission; automatic dispatch is not supported."},
+      {risk:"critical",mode:"human",reason:"Destructive, financial, deployment, communication and security actions remain human-controlled."},
+      {risk:"unknown",mode:"restricted",reason:"Ambiguous, stale, unsupported or unverifiable effects are blocked."},
+    ],
+  };
 }
