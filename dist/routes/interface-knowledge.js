@@ -49,6 +49,9 @@ function scannerProof(sessionHash, page, id, description, semantic) {
 // Track only newly staged controls, scoped to this scanner session and exact
 // draft version. Rotate after every write; a stale or forged token cannot
 // promote an older excluded control. No new persistent state is needed.
+function pendingScope(session) {
+    return session.parentHash ?? session.tokenHash;
+}
 function pendingProof(session, pageId, version, ids) {
     const payload = Buffer.from(JSON.stringify(ids)).toString("base64url");
     const mac = createHmac("sha256", env.JWT_SECRET).update(JSON.stringify(["interface-pending-v1", session, pageId, version, payload])).digest("hex");
@@ -107,7 +110,7 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
                 .where(and(eq(geoAgentUsage.siteId, page.siteId), eq(geoAgentUsage.day, day)));
         }
     }
-    async function learningPage(tx, scope, sample, name) {
+    async function learningPage(tx, scope, sample, name, create = true) {
         const origin = new URL(sample.url).origin;
         const rows = await tx.select().from(pages).where(pageScope(scope)).limit(100);
         const matches = rows.filter(page => matchInterfaceRoute(page.route, sample.route));
@@ -119,6 +122,8 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
         }
         if (rows.length >= 100 || rows.some(page => routeOverlaps(page.route, sample.route)))
             return;
+        if (!create)
+            return "new";
         const [created] = await tx.insert(pages).values({
             id: randomUUID(), orgId: scope.orgId, siteId: scope.siteId, route: sample.route, launchUrl: sample.url,
             name: name || sample.route.split("/").at(-1)?.replaceAll("-", " ") || "Home", updatedAt: new Date(),
@@ -366,7 +371,7 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
             if (!sample)
                 return reply.code(400).send({ error: "invalid_interface_page_url" });
             const page = await runEntitlementTransaction(db, tx => learningPage(tx, scope, sample, undefined));
-            if (!page)
+            if (!page || page === "new")
                 return reply.code(409).send({ error: "interface_route_conflict" });
             return launchScanner(page, request.user.id, true, reply);
         });
@@ -450,6 +455,10 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
                     .where(and(pageScope(record.page), eq(pages.enabled, true), eq(pages.archived, false))).limit(100);
                 const patterns = routes.filter(page => page.route.includes(":") && new URL(page.launchUrl).origin === changed.origin)
                     .map(page => page.route);
+                // An explicitly launched admin scan may inspect its own disabled root page.
+                // Never make another disabled page discoverable or enable visitor access.
+                if (!record.page.enabled && record.page.route.includes(":"))
+                    patterns.push(record.page.route);
                 return { continuous: true, token: access, patterns, expiresAt: changed.expiresAt.toISOString() };
             }
             return scanAccess(record.page, access, changed.expiresAt);
@@ -462,7 +471,7 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
         }
         routes.post("/resume", { config: { rateLimit: { max: 120, timeWindow: "1 minute" } } }, async (request, reply) => {
             const record = await editorAccess(request);
-            const input = z.object({ siteId: z.string().max(100), path: z.string().max(180), name: z.string().max(100).optional() }).strict().parse(request.body);
+            const input = z.object({ siteId: z.string().max(100), path: z.string().max(180), name: z.string().max(100).optional(), save: z.literal(true).optional() }).strict().parse(request.body);
             if (!record?.session.continuous || !await db.query.sites.findFirst({
                 where: and(eq(sites.id, record.page.siteId), eq(sites.publicId, input.siteId)), columns: { id: true },
             }))
@@ -475,8 +484,13 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
             const token = randomBytes(32).toString("base64url");
             const page = await runEntitlementTransaction(db, async (tx) => {
                 // A parameterized route can only reuse an approved pattern, never register a raw record identifier.
-                const page = sample ? await learningPage(tx, record.page, sample, name.success ? name.data : undefined)
+                const ownDisabledRoot = !record.page.enabled && (sample
+                    ? matchInterfaceRoute(record.page.route, sample.route)
+                    : record.page.route === input.path);
+                const page = ownDisabledRoot ? record.page : sample ? await learningPage(tx, record.page, sample, name.success ? name.data : undefined, input.save === true)
                     : await tx.query.interfacePages.findFirst({ where: and(pageScope(record.page), eq(pages.route, input.path), eq(pages.enabled, true), eq(pages.archived, false)) });
+                if (page === "new")
+                    return page;
                 if (page && new URL(page.launchUrl).origin !== record.session.origin)
                     return;
                 if (!page)
@@ -487,6 +501,8 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
             });
             if (!page)
                 return reply.code(409).send({ error: "interface_route_conflict" });
+            if (page === "new")
+                return { newPage: true };
             return { ...await scanAccess(page, token, record.session.expiresAt), pageId: page.id };
         });
         routes.post("/stop", async (request, reply) => {
@@ -507,10 +523,8 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
             const input = z.object({ version, ids: batchIds, regenerate: z.literal(true).optional() }).strict().parse(request.body);
             if (input.version !== record.page.version)
                 return reply.code(409).send({ error: "interface_conflict" });
-            if (input.regenerate && input.ids.length !== 1)
-                return reply.code(400).send({ error: "invalid_interface_request" });
             const ids = new Set(input.ids);
-            const elements = record.page.draft.elements.filter(element => ids.has(element.id) && (input.regenerate || needsDescription(element)));
+            const elements = record.page.draft.elements.filter(element => ids.has(element.id) && (needsDescription(element) || input.regenerate && (ids.size === 1 || !element.descriptionEdited && !!currentSemantics(element))));
             return enrich(reply, record.page, elements, async (result) => {
                 const current = await editorAccess(request);
                 if (!current)
@@ -529,7 +543,7 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
             const input = z.object({ version, changes: z.array(scannerChange).min(1).max(8), pending: z.string().max(10000).optional() }).strict().parse(request.body);
             if (input.version !== record.page.version)
                 return reply.code(409).send({ error: "interface_conflict" });
-            const pending = pendingIds(input.pending, record.session.tokenHash, record.page);
+            const pending = pendingIds(input.pending, pendingScope(record.session), record.page);
             if (!pending)
                 return reply.code(400).send({ error: "invalid_interface_pending" });
             const byId = new Map(record.page.draft.elements.map(element => [element.id, element]));
@@ -551,7 +565,7 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
                 .where(and(eq(pages.id, record.page.id), eq(pages.version, input.version))).returning({ version: pages.version });
             if (!updated)
                 return reply.code(409).send({ error: "interface_conflict" });
-            return { version: updated.version, pending: pendingProof(record.session.parentHash ?? record.session.tokenHash, record.page.id, updated.version, [...pending]), elements: [...changes.values()].map(scannerDescription) };
+            return { version: updated.version, pending: pendingProof(pendingScope(record.session), record.page.id, updated.version, [...pending]), elements: [...changes.values()].map(scannerDescription) };
         });
         routes.post("/preview", { bodyLimit: 132_000, config: { rateLimit: { max: 8, timeWindow: "1 minute" } } }, async (request, reply) => {
             const record = await editorAccess(request);
@@ -582,7 +596,7 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
             const input = scanElements.parse(request.body);
             if (input.version !== record.page.version)
                 return reply.code(409).send({ error: "interface_conflict" });
-            const pending = pendingIds(input.pending, record.session.tokenHash, record.page);
+            const pending = pendingIds(input.pending, pendingScope(record.session), record.page);
             if (!pending)
                 return reply.code(400).send({ error: "invalid_interface_pending" });
             const now = new Date();
@@ -666,7 +680,7 @@ export function registerInterfaceKnowledge(app, db, provider, embedder) {
                 for (const element of draft.elements)
                     if (element.readable)
                         pending.delete(element.id);
-            return { version: updated.version, automatic, pending: pendingProof(record.session.parentHash ?? record.session.tokenHash, record.page.id, updated.version, [...pending]), differences, matches: matched.map(({ index, id }) => ({ index, element: scannerDescription(byId.get(id)) })) };
+            return { version: updated.version, automatic, pending: pendingProof(pendingScope(record.session), record.page.id, updated.version, [...pending]), differences, matches: matched.map(({ index, id }) => ({ index, element: scannerDescription(byId.get(id)) })) };
         });
     }, { prefix: editorPrefix });
 }

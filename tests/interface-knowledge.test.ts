@@ -49,21 +49,59 @@ describe("continuous interface learning", () => {
       expect((await resume("/projects", "other")).statusCode).toBe(404);
       expect((await resume("/projects", ctx.site.siteId, "https://other.test")).statusCode).toBe(404);
       expect((await resume("/projects?secret=private")).statusCode).toBe(400);
-      const first = (await resume("/projects")).json();
+      expect((await resume("/projects")).json()).toEqual({ newPage: true });
+      expect((await ctx.app.inject({ url: ctx.base, headers: ctx.headers })).json().pages.map((page: { route: string }) => page.route)).toEqual(["/workspace"]);
+      const first = (await post("resume", root.token, { path: "/projects", siteId: ctx.site.siteId, save: true })).json();
       const elements = [{ ...button, selectors: ['[id="create-project"]'] }];
       const saved = (await post("draft", first.token, { version: first.version, elements })).json();
       expect(saved.differences.added).toBe(1);
       const again = (await resume("/projects/")).json();
       expect(again.pageId).toBe(first.pageId);
       expect(again.elements).toHaveLength(1);
-      const unchanged = (await post("draft", again.token, { version: again.version, elements })).json();
+      const unchanged = (await post("draft", again.token, { version: again.version, elements, pending: saved.pending })).json();
       expect(unchanged.version).toBe(saved.version);
+      const changes = [{ id: saved.matches[0].element.id, description: "Open the project form." }];
+      const invalid = await post("descriptions", again.token, { version: again.version, changes, pending: saved.pending + "x" });
+      expect(invalid.json().error).toBe("invalid_interface_pending");
+      const edited = await post("descriptions", again.token, { version: again.version, changes, pending: unchanged.pending });
+      expect(edited.statusCode, edited.body).toBe(200);
+      expect(edited.json().elements[0].description).toBe(changes[0].description);
       expect((await post("draft", first.token, { version: first.version, elements })).statusCode).toBe(409);
       expect((await post("stop", root.token, {})).statusCode).toBe(204);
       expect((await post("draft", again.token, { version: again.version, elements })).statusCode).toBe(404);
       expect((await resume("/another")).statusCode).toBe(404);
     } finally { await ctx.app.close(); ctx.cleanup(); }
   });
+  it("scans an explicitly launched disabled page without enabling it or accessing disabled siblings", async () => {
+    const ctx = await setup();
+    try {
+      const create = async (route: string) => {
+        const created = await ctx.app.inject({ method: "POST", url: ctx.base, headers: ctx.headers,
+          payload: { name: route.slice(1), url: origin + route } });
+        expect(created.statusCode).toBe(201);
+        const page = created.json().page;
+        const endpoint = ctx.base + "/" + page.id;
+        expect((await ctx.app.inject({ method: "PATCH", url: endpoint, headers: ctx.headers,
+          payload: { version: page.version, enabled: false } })).statusCode).toBe(200);
+        return { page, endpoint };
+      };
+      const own = await create("/reports");
+      await create("/private");
+      const launch = await ctx.app.inject({ method: "POST", url: own.endpoint + "/scan", headers: ctx.headers, payload: { continuous: true } });
+      expect(launch.statusCode).toBe(201);
+      const token = new URL(launch.json().launchUrl).searchParams.get("movcues_editor_token");
+      const root = (await ctx.app.inject({ method: "POST", url: "/public/interface-editor/exchange",
+        headers: { origin }, payload: { token } })).json();
+      const resume = (path: string) => ctx.app.inject({ method: "POST", url: "/public/interface-editor/resume",
+        headers: { origin, authorization: "Bearer " + root.token }, payload: { siteId: ctx.site.siteId, path } });
+      expect((await resume("/reports")).json().pageId).toBe(own.page.id);
+      expect((await resume("/private")).statusCode).toBe(409);
+      const persisted = (await ctx.app.inject({ url: own.endpoint, headers: ctx.headers })).json().page;
+      expect(persisted.enabled).toBe(false);
+      expect(persisted.active).toBeNull();
+    } finally { await ctx.app.close(); ctx.cleanup(); }
+  });
+
 });
 
 describe("approved interface registry", () => {
@@ -364,6 +402,9 @@ describe("approved interface registry", () => {
       const active = (await admin("GET", url)).json().page.active;
       expect(active.elements).toHaveLength(1);
       expect(active.elements[0]).toMatchObject({ id: ids[0], description: changes[0].description, semantic: changes[0].ai.semantic, readable: true });
+      const regenerated = await editor("enrich", { version: 4, ids: ids.slice(0, 2), regenerate: true });
+      expect(regenerated.statusCode, regenerated.body).toBe(200);
+      expect(regenerated.json().suggestions.map((item: { id: string }) => item.id)).toContain(ids[0]);
     } finally {
       [env.GEO_EXECUTION_ENABLED, env.GEO_EXECUTION_V2_ENABLED, env.GEO_EXECUTION_SITE_IDS] = prior;
       await ctx.app.close(); ctx.cleanup();
