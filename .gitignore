@@ -4,3 +4,4 @@ node_modules/
 
 # Local SQLite database and runtime sidecar files
 dev.db*
+.geo-debug/
