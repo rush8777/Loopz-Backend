@@ -1,4 +1,4 @@
-import { discoveredOperation, loadExecutionPolicy, policyOperation, policyReference, policyCurrent, deniedByPolicy, policyAllowsRule, type PolicySnapshot } from "../executionPolicy.js";
+import { exploration, discoveredOperation, loadExecutionPolicy, policyOperation, policyReference, policyCurrent, deniedByPolicy, policyAllowsRule, type PolicySnapshot } from "../executionPolicy.js";
 import { explicitNumericValue } from "../task.js";
 import { currentExecutionSkill, operationFor } from "../../skills/execution.js";
 import { groundedFor, objectiveKey, verifiedReveal } from "../../interfaceKnowledge/trusted.js";
@@ -137,7 +137,8 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
       ...(permittedOperation && { execution: { operation: permittedOperation.operation, valuePolicy: permittedOperation.valuePolicy, inputName: permittedOperation.inputName, choices: permittedOperation.valuePolicy === "visitor_choice" ? permittedOperation.allowedValues : undefined } }),
       description, parent: element.parentLabel, region: element.region, highlightable, ...(discovered && { source: "temporary_live", ...(knowledgeEvidence && { knowledgeEvidence, operation: documented!.operation, entity: documented!.entity, terminology: documented!.kind, ...(nextCandidates?.length && { nextCandidates }) }) }) };
     return { ...details, ...(initial ? {} : { page: pageData(page) }),
-      destination: destination ? { verified: true, ...pageData(destination) } : element.role === "link" ? { verified: false } : undefined,
+      destination: destination ? { verified: true, ...pageData(destination) } : element.role === "link" ? { verified: false,
+        ...(permittedOperation?.operation === "navigate" && { explore: true }) } : undefined,
       ...(observation && liveText && { live: { observed: true, position: observation.position, enabled: observation.enabled,
         expanded: observation.expanded, required: observation.required, selected: observation.selected,
         evidence: evidence.add(key + "/observed", { text: liveText, live: true, current: liveAllowed }) } }),
@@ -481,6 +482,8 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
         if (target.element.destination) {
           if (!destination || next && next.page.id !== destination.id || !next && reviewPage && destination.id !== reviewPage.id) return errors("unverified_transition");
           completion = { type: "route", destination: destination.id };
+        } else if (!next && execution?.policy && rule?.operation === "navigate" && exploration(snapshot, scope.siteId, target.page, target.element)) {
+          completion = { type: "explore" };
         } else if (!next && reviewPage && target.element.role === "link" && target.page.id !== reviewPage.id) {
           completion = { type: "review_arrival", destination: reviewPage.id, destinationRevision: reviewPage.revision };
         } else if (!next && reviewPage && target.page.id !== reviewPage.id) return errors("invalid_review_page");
@@ -509,11 +512,13 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
         } else if (input.partial && !next && ["button", "menuitem", "tab", "combobox", "link", "option", "checkbox", "radio", "switch"].includes(target.element.role)) {
           completion = { type: "observe" };
         }
-        if (execution?.policy && (!rule || (rule.operation === "navigate" ? completion.type !== "route" :
+        if (execution?.policy && (!rule || (rule.operation === "navigate" ? !["route", "explore"].includes(completion.type) :
           rule.operation === "click" ? !["visible", "expanded"].includes(completion.type) : completion.type !== "local_value"))) return errors("unverified_execution_outcome");
         steps.push({ page: target.page.id, revision: target.page.revision, control: target.element.id,
           instruction: completion.type === "visitor_value" ? `Enter ${completion.value} in ${target.element.label}.` : completion.type === "reviewed_value" && valueRule ? `${valueRule.operation === "select" ? "Select" : "Enter"} “${valueRule.allowedValues[0]}” in “${target.element.label}”.` : `Use “${target.element.label}” on ${target.page.name}.`, completion,
-          ...(completion.type === "local_value" && input.steps[i].confirmValue && { confirmValue: true }), ...(knowledge && { knowledge: knowledge.chunk, temporary: { label: target.element.label, role: target.element.role, container: target.element.container, selectors: target.element.selectors } }) });
+          ...((completion.type === "local_value" && input.steps[i].confirmValue ||
+            completion.type === "explore" && exploration(snapshot, scope.siteId, target.page, target.element)?.mode === "ask") && { confirmValue: true }),
+          ...(knowledge && { knowledge: knowledge.chunk, temporary: { label: target.element.label, role: target.element.role, container: target.element.container, selectors: target.element.selectors } }) });
       }
       const navigationPages = steps.filter(step => step.completion.type === "route").map(step => step.page);
       if (new Set(navigationPages).size !== navigationPages.length) return errors("repeated_route");
@@ -699,7 +704,8 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
         const rule = policyOperation(policy, scope.siteId, source, element);
         if (!rule || !element.selectors.length || element.role === "button" || !eligibleHighlight({ page: source, element })) continue;
         const destination = verifiedDestination({ page: source, element }, navigation);
-        if (rule.operation === "navigate" && (!destination?.definition.liveEnabled || visited.has(destination.id))) continue;
+        const explore = rule.operation === "navigate" && !destination && exploration(policy, scope.siteId, source, element);
+        if (rule.operation === "navigate" && !explore && (!destination?.definition.liveEnabled || visited.has(destination.id))) continue;
         if (destination && rule.operation === "navigate") {
           visited.add(destination.id);
           queue.push(destination.id);
@@ -707,7 +713,7 @@ export function agentTools(options: AgentOptions, signal: AbortSignal) {
         if (source.id === page.id) continue;
         const ref = elements.add(pageRef(source) + "/" + element.id, { page: source, element });
         controls.push({ ref, page: source.route, label: element.label, operation: rule.operation,
-          destination: destination?.route, valuePolicy: rule.valuePolicy,
+          destination: destination?.route, ...(explore && { explore: true }), valuePolicy: rule.valuePolicy,
           choices: rule.valuePolicy === "visitor_choice" ? rule.allowedValues : undefined });
         if (controls.length >= 8 || Buffer.byteLength(JSON.stringify(controls)) > 1600) return controls;
       }

@@ -16,7 +16,7 @@ export const taskEvent = z.discriminatedUnion("event", [
         clarificationId: z.string().max(100), choice: z.enum(["approved", "manual", "visitor"]), value: z.string().max(160).optional(),
         identityToken: z.string().max(5000).optional() }).strict(),
     z.object({ event: z.literal("claim_operation"), taskId: z.uuid(), revision: z.number().int().min(1),
-        identityToken: z.string().max(5000).optional() }).strict(),
+        explorePath: z.string().max(180).optional(), identityToken: z.string().max(5000).optional() }).strict(),
     z.object({ event: z.literal("operation_result"), taskId: z.uuid(), revision: z.number().int().min(1),
         operationId: z.uuid(), outcome: z.enum(["verified", "unknown"]), identityToken: z.string().max(5000).optional() }).strict(),
     z.object({ event: z.literal("observe"), taskId: z.uuid(), revision: z.number().int().min(1),
@@ -38,6 +38,10 @@ export function taskClarification(task, value, rule) {
     if (!step)
         return;
     const id = `${task.id}:${task.step}:${task.revision}`;
+    if (step.completion.type === "explore" && step.confirmValue) {
+        return { id, prompt: "Follow this link to an unregistered page in the same section?",
+            choices: [{ id: "approved", label: "Follow link" }, { id: "manual", label: "Stop here" }] };
+    }
     if (rule?.valuePolicy?.startsWith("visitor_")) {
         if (typeof value === "string")
             return;

@@ -7,7 +7,7 @@ import { clipEvidence } from "./evidence.js";
 
 type LinkStep = { page: string; revision: string; control: string; destination: string };
 export type WorkflowStep = { page: string; revision: string; control: string; instruction: string; confirmValue?: true; knowledge?: string; pendingReveal?: { label: string; role: string; action: number; completion: "selected" | "manual" | "observe" }; temporary?: Pick<import("../interfaceKnowledge/contracts.js").InterfaceElement, "label" | "role" | "container" | "selectors">;
-  completion: { type: "manual" | "observe" | "selected" | "expanded" | "local_value" } | { type: "visitor_value"; skill: import("../skills/execution.js").ExecutionSkill; value: string } | { type: "review_arrival"; destination: string; destinationRevision: string } | { type: "reviewed_value"; skill: import("../skills/execution.js").ExecutionSkill } | { type: "visible"; target: string } | { type: "route"; destination: string } };
+  completion: { type: "manual" | "observe" | "selected" | "expanded" | "local_value" | "explore" } | { type: "visitor_value"; skill: import("../skills/execution.js").ExecutionSkill; value: string } | { type: "review_arrival"; destination: string; destinationRevision: string } | { type: "reviewed_value"; skill: import("../skills/execution.js").ExecutionSkill } | { type: "visible"; target: string } | { type: "route"; destination: string } };
 export type TaskPlan = { kind: "workflow"; steps: WorkflowStep[]; execution?: import("../skills/execution.js").ExecutionSkill; partial?: boolean; location?: boolean; review?: { page?: string; revision?: string; instruction: string } } | { kind: "route"; destination: string; steps: LinkStep[] } | { kind: "document"; chunk: string };
 export type AdaptiveTask = {
   schemaVersion: 1;
@@ -24,7 +24,7 @@ export type AdaptiveTask = {
   executionConsent?: string;
   pendingValue?: { step: number; target: string; pageRevision: string; consent: string; value: string };
   operation?: { id: string; step: number; revision: number; page: string; pageRevision: string; target: string;
-    action: "click" | "type" | "select" | "navigate"; consent: string; policyRevision?: string; binding?: string; expiresAt: number; state: "claimed" | "unknown" };
+    action: "click" | "type" | "select" | "navigate"; consent: string; policyRevision?: string; binding?: string; explorePath?: string; expiresAt: number; state: "claimed" | "unknown" };
   extension?: { attempts: number; pending?: string; until?: number };
 };
 export function explicitNumericValue(question: string, value: string) {
@@ -43,7 +43,7 @@ export const taskEvent = z.discriminatedUnion("event", [
     clarificationId: z.string().max(100), choice: z.enum(["approved", "manual", "visitor"]), value: z.string().max(160).optional(),
     identityToken: z.string().max(5000).optional() }).strict(),
   z.object({ event: z.literal("claim_operation"), taskId: z.uuid(), revision: z.number().int().min(1),
-    identityToken: z.string().max(5000).optional() }).strict(),
+    explorePath: z.string().max(180).optional(), identityToken: z.string().max(5000).optional() }).strict(),
   z.object({ event: z.literal("operation_result"), taskId: z.uuid(), revision: z.number().int().min(1),
     operationId: z.uuid(), outcome: z.enum(["verified", "unknown"]), identityToken: z.string().max(5000).optional() }).strict(),
   z.object({ event: z.literal("observe"), taskId: z.uuid(), revision: z.number().int().min(1),
@@ -65,6 +65,10 @@ export function taskClarification(task: AdaptiveTask, value: string | undefined,
   const step = task.plan.kind === "workflow" && task.plan.steps[task.step];
   if (!step) return;
   const id = `${task.id}:${task.step}:${task.revision}`;
+  if (step.completion.type === "explore" && step.confirmValue) {
+    return { id, prompt: "Follow this link to an unregistered page in the same section?",
+      choices: [{ id: "approved", label: "Follow link" }, { id: "manual", label: "Stop here" }] };
+  }
   if (rule?.valuePolicy?.startsWith("visitor_")) {
     if (typeof value === "string") return;
     const choices: { id: string; label: string; value?: string }[] = [];

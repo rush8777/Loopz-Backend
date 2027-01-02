@@ -15,8 +15,9 @@ const id = z.string().min(1).max(100);
 const defaults = z.object({ autoApprove: z.boolean(), navigation: z.boolean(), inputs: z.boolean() }).strict();
 export const policySchema = z.object({
   enabled: z.boolean(),
-  websites: z.array(defaults.extend({ siteId: id })).max(250).optional(),
-  pages: z.array(defaults.partial().extend({ siteId: id, pageId: id, access: z.enum(["read", "execute"]).optional() })).max(250).optional(),
+  websites: z.array(defaults.extend({ siteId: id, navigationMode: z.enum(["verified", "explore", "ask"]).optional() })).max(250).optional(),
+  pages: z.array(defaults.partial().extend({ siteId: id, pageId: id, access: z.enum(["read", "execute"]).optional(),
+    navigationMode: z.enum(["verified", "explore", "ask"]).optional() })).max(250).optional(),
   controls: z.array(z.object({
     siteId: id, pageId: id, risk, rule: interactionScope, liveMatch: z.literal(true).optional(),
   }).strict()).max(500),
@@ -73,10 +74,25 @@ export function inheritedDefaults(snapshot: PolicySnapshot | undefined, siteId: 
     navigation: !!site?.navigation && page?.navigation !== false,
     inputs: !!site?.inputs && page?.inputs !== false };
 }
+export function exploration(snapshot: PolicySnapshot | undefined, siteId: string, page: Page, target: InterfaceElement) {
+  const setting = snapshot?.policy.pages?.find(item => item.siteId === siteId && item.pageId === page.id);
+  const website = snapshot?.policy.websites?.find(item => item.siteId === siteId);
+  const mode = website?.navigationMode;
+  const enabled = setting?.access === "execute" || !setting?.access && !!website?.navigation && setting?.navigation !== false;
+  if (!snapshot || !enabled || !mode || mode === "verified" ||
+    deniedByPolicy(snapshot, siteId, page, target) || !target.readable || target.role !== "link" || target.destination ||
+    !target.selectors.length || !target.description.trim() || target.semantic && currentSemantics(target)?.suggestedRisk !== "low" ||
+    hasRestrictedActionWording([target.label, target.parentLabel, target.description].join(" "))) return;
+  // Never infer an origin-wide scope from a root route or a parameterized page.
+  const scope = page.route.slice(0, page.route.lastIndexOf("/") + 1);
+  if (scope === "/" || !/^\/(?:[a-z][a-z-]{0,29}\/)+$/i.test(scope)) return;
+  return { mode, scope };
+}
 export function inheritedOperation(snapshot: PolicySnapshot, siteId: string, page: Page, target: InterfaceElement): ExecutionScope | undefined {
   const settings = inheritedDefaults(snapshot, siteId, page.id);
   const pageAccess = snapshot.policy.pages?.find(item => item.siteId === siteId && item.pageId === page.id)?.access;
   const common = { page: page.route, interfaceRevision: page.revision, targetId: target.id, allowedValues: [], reviewed: true as const };
+  if (target.role === "link" && !target.destination && exploration(snapshot, siteId, page, target)) return { ...common, operation: "navigate" };
   // The explicit page default adds reversible inputs. Legacy website defaults
   // remain limited to verified links, search fields and tabs.
   let rule: ExecutionScope | undefined;

@@ -10,6 +10,22 @@ const snapshot: PolicySnapshot = { revision: "policy-rev", policy: { enabled: tr
   rule: { page: page.route, interfaceRevision: page.revision, targetId: target.id, operation: "type", valuePolicy: "visitor_text", inputName: target.label, allowedValues: [] },
 }] } };
 describe("independent execution policy", () => {
+  it("only offers unregistered navigation for approved links within an explicit page setting", () => {
+    const source = { ...page, route: "/reports/overview" };
+    const link: InterfaceElement = { ...target, label: "View history", description: "Opens the report history.",
+      role: "link", selectors: ['[data-testid="history"]'] };
+    const settings: PolicySnapshot = { ...snapshot, policy: { enabled: true, denied: [], controls: [],
+      websites: [{ siteId: "site", navigation: true, inputs: false, autoApprove: false, navigationMode: "explore" }],
+      pages: [{ siteId: "site", pageId: page.id, access: "execute" }] } };
+    expect(policyOperation(settings, "site", source, link)?.operation).toBe("navigate");
+    expect(policyOperation(settings, "site", page, link)).toBeUndefined();
+    expect(policyOperation(settings, "site", source, { ...link, role: "button" })).toBeUndefined();
+    expect(policyOperation(settings, "site", source, { ...link, readable: false })).toBeUndefined();
+    expect(policyOperation(settings, "site", source, { ...link, label: "Delete report" })).toBeUndefined();
+    expect(policyOperation(settings, "site", source, { ...link, selectors: [] })).toBeUndefined();
+    settings.policy.websites![0].navigationMode = "verified";
+    expect(policyOperation(settings, "site", source, link)).toBeUndefined();
+  });
   it("requires a readable dependent control before allowing a disclosure", () => {
     const button: InterfaceElement = { ...target, label: "Filters", role: "button", selectors: [] };
     button.semantic = { basis: descriptionBasis(button), goals: [], suggestedRisk: "low", evidence: { kind: "documentation", id: "doc" } };

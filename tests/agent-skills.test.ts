@@ -417,6 +417,36 @@ describe("Agent skills", () => {
       const turns = await ctx.db.select().from(geoAgentTurns).where(eq(geoAgentTurns.conversationId, conversationId));
       expect(turns).toHaveLength(1);
       expect(agentTurn).toHaveBeenCalledTimes(modelCalls);
+      const history = { ...field("View history", "view-history"), role: "link", description: "Opens the report history." };
+      const source = await approvePage("/reports/overview", [history]);
+      await approvePage("/reports/private", []);
+      const settings = await send("PUT", "/knowledge/interface/execution-policy", { revision: policy.json().revision,
+        policy: { enabled: true, controls: [], denied: [{ siteId, routePrefix: "/reports/restricted" }],
+          websites: [{ siteId, navigation: true, inputs: false, autoApprove: false, navigationMode: "ask" }],
+          pages: [{ siteId, pageId: source.id, access: "execute" }] } });
+      expect(settings.statusCode, settings.body).toBe(200);
+      route = source.route;
+      expect((await visit("POST", endpoint + "/screen-access", { revision: source.revision, scope: "site" })).statusCode).toBe(200);
+      const explorationId = randomUUID();
+      await ctx.db.update(geoAgentConversations).set({ adaptiveTask: {
+        schemaVersion: 1, id: explorationId, revision: 1, step: 0, status: "ready", goal: "Open history", expiresAt: Date.now() + 60000,
+        plan: { kind: "workflow", execution: { id: "organization-policy", revision: settings.json().revision, policy: true },
+          steps: [{ page: source.id, revision: source.revision, control: history.id, instruction: "Open history.",
+            completion: { type: "explore" }, confirmValue: true }] },
+      } }).where(eq(geoAgentConversations.id, conversationId));
+      const explore = (event: string, data: object) => task(event, { taskId: explorationId, ...data });
+      const offered = (await explore("accept", { executionConsent: true })).json();
+      expect(offered).toMatchObject({ automatic: false, explore: { scope: "/reports/" }, clarification: { choices: [{ id: "approved" }, { id: "manual" }] } });
+      const approved = (await explore("clarify", { revision: offered.revision, clarificationId: offered.clarification.id, choice: "approved" })).json();
+      expect(approved.automatic).toBe(true);
+      const claimLink = (explorePath: string) => explore("claim_operation", { revision: approved.revision, explorePath });
+      for (const unsafe of ["/reports/private", "/reports/restricted", "/reports/delete", "/other/history", "/reports/history?user=1"]) {
+        expect((await claimLink(unsafe)).statusCode).toBe(409);
+      }
+      expect((await claimLink("/reports/history")).json()).toMatchObject({ action: "navigate", target: { destination: "/reports/history" } });
+      route = "/reports/history";
+      expect((await explore("arrive", { revision: approved.revision })).json()).toMatchObject({ status: "completed", step: 2 });
+      expect(agentTurn).toHaveBeenCalledTimes(modelCalls);
       process.stdout.write("ERP API progression (scripted model, simulated browser outcomes): " + JSON.stringify({ steps: 3, progressionMs: Math.round(performance.now() - at), chatTurns: turns.length, planningModelCalls: modelCalls, progressionModelCalls: 0 }) + "\n");
     } finally {
       [env.GEO_EXECUTION_ENABLED, env.GEO_EXECUTION_V2_ENABLED, env.GEO_EXECUTION_SITE_IDS] = previous;

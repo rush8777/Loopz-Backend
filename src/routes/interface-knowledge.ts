@@ -184,7 +184,11 @@ export function registerInterfaceKnowledge(app: FastifyInstance, db: Db, provide
       const changed = input.policy.controls.filter(entry => !prior?.policy.controls.some(old => isDeepStrictEqual(old, entry)));
       // Only the current site's administrator can change its controls. Never accept
       // a client-supplied proof for a changed rule, including a copied older proof.
-      if (changed.some(entry => entry.siteId !== siteId) || prior?.policy.controls.some(old =>
+      const otherPages = (policy?: typeof input.policy) => (policy?.pages ?? []).filter(entry => entry.siteId !== siteId);
+      const otherWebsites = (policy?: typeof input.policy) => (policy?.websites ?? []).filter(entry => entry.siteId !== siteId);
+      if (!isDeepStrictEqual(otherWebsites(input.policy), otherWebsites(prior?.policy)) ||
+        !isDeepStrictEqual(otherPages(input.policy), otherPages(prior?.policy)) ||
+        changed.some(entry => entry.siteId !== siteId) || prior?.policy.controls.some(old =>
         old.siteId !== siteId && !input.policy.controls.some(entry => isDeepStrictEqual(old, entry)))) {
         return reply.code(403).send({ error: "invalid_policy_site" });
       }
